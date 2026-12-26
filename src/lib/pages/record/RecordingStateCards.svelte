@@ -1,12 +1,13 @@
 <script lang="ts">
   import { audio } from '../../stores/audio.svelte';
-  import { settings } from '../../stores/settings.svelte';
+  import { pipeline } from '../../stores/pipeline.svelte';
 
   interface Props {
     importedRecordingId: string | null;
     importedFilename: string | null;
     importing: boolean;
     importError: string | null;
+    processLaunching?: boolean;
     onProcessRecording: () => void;
     onUploadAudio: () => Promise<void> | void;
   }
@@ -15,25 +16,37 @@
     importedFilename,
     importing,
     importError,
+    processLaunching = false,
     onProcessRecording,
     onUploadAudio,
   }: Props = $props();
 </script>
 
 {#if importedRecordingId && audio.state.state === 'idle'}
-  <!-- Imported file, pipeline not yet started -->
+  <!-- Imported file, pipeline not yet started or dismissed/cancelled -->
   <div class="state-message">
     <div class="state-icon">✓</div>
     <h2>Audio File Imported</h2>
     <p><strong>{importedFilename}</strong> has been added to your recordings.</p>
 
-    {#if !settings.state.auto_generate_soap}
-      <div class="post-actions">
+    <div class="post-actions">
+      {#if !processLaunching && !pipeline.isActive?.(importedRecordingId)}
         <button class="btn-primary" onclick={onProcessRecording} disabled={audio.busy}>
           {audio.busy ? 'Saving recording…' : 'Process Recording'}
         </button>
-      </div>
-    {/if}
+      {/if}
+      <button
+        class="btn-upload"
+        onclick={onUploadAudio}
+        disabled={importing}
+      >
+        {#if importing}
+          <span class="spinner"></span> Importing...
+        {:else}
+          Upload Audio File
+        {/if}
+      </button>
+    </div>
 
     {#if importError}
       <div class="error-text">{importError}</div>
@@ -85,7 +98,7 @@
     <h2>Recording Complete</h2>
     <p>Your recording has been saved.</p>
 
-    {#if !settings.state.auto_generate_soap && audio.state.lastRecordingId}
+    {#if audio.state.lastRecordingId && !processLaunching && !pipeline.isActive?.(audio.state.lastRecordingId)}
       <div class="post-actions">
         <button class="btn-primary" onclick={onProcessRecording} disabled={audio.busy}>
           {audio.busy ? 'Saving recording…' : 'Process Recording'}

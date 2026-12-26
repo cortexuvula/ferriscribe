@@ -157,7 +157,7 @@ Clinical details, medication dosages, follow-up timing, and red-flag warnings ar
 ///
 /// # Template Selection (precedence)
 ///
-/// 1. `config.custom_prompt` (`Some` and non-empty) — the user's free-text
+/// 1. `config.custom_prompt` (`Some` and non-blank) — the user's free-text
 ///    override replaces everything wholesale, verbatim (no safety block
 ///    appended; unchanged historical behaviour for custom prompts).
 /// 2. `config.specialty_prompt` (`Some`) — a specialty pack's
@@ -180,7 +180,11 @@ pub fn build_peer_discussion_prompt(config: &PeerDiscussionPromptConfig) -> Stri
     let placeholders =
         peer_discussion_placeholders(&config.physician_name, &config.specialty, &config.reason);
 
-    if let Some(custom) = config.custom_prompt.as_deref().filter(|s| !s.is_empty()) {
+    if let Some(custom) = config
+        .custom_prompt
+        .as_deref()
+        .filter(|s| !s.trim().is_empty())
+    {
         return resolve_prompt(custom, &placeholders);
     }
 
@@ -294,6 +298,45 @@ mod tests {
         let prompt = build_peer_discussion_prompt(&config);
         // Empty string should not be treated as a real custom prompt
         assert!(prompt.contains("You are a physician creating a peer discussion note"));
+    }
+
+    /// Regression (#28.4): whitespace-only custom peer-discussion prompts must
+    /// fall back to the specialty pack (+ `SAFETY_BLOCK`) or built-in default.
+    #[test]
+    fn whitespace_only_custom_prompt_falls_back_to_specialty_or_default() {
+        for blank in [" ", "\n", "\t  \r\n"] {
+            let default_cfg = PeerDiscussionPromptConfig {
+                physician_name: "Smith".into(),
+                specialty: "Cardiology".into(),
+                reason: "chest pain".into(),
+                custom_prompt: Some(blank.into()),
+                specialty_prompt: None,
+            };
+            let default_prompt = build_peer_discussion_prompt(&default_cfg);
+            assert!(
+                default_prompt.contains("You are a physician creating a peer discussion note"),
+                "blank custom prompt {blank:?} must fall back to default peer discussion prompt"
+            );
+
+            let specialty_cfg = PeerDiscussionPromptConfig {
+                physician_name: "Smith".into(),
+                specialty: "Cardiology".into(),
+                reason: "chest pain".into(),
+                custom_prompt: Some(blank.into()),
+                specialty_prompt: Some(
+                    "Specialty peer discussion for Dr. {physician_name} ({specialty})".into(),
+                ),
+            };
+            let specialty_prompt = build_peer_discussion_prompt(&specialty_cfg);
+            assert!(
+                specialty_prompt.contains("Specialty peer discussion for Dr. Smith (Cardiology)"),
+                "blank custom prompt {blank:?} must fall back to specialty pack prompt"
+            );
+            assert!(
+                specialty_prompt.contains(crate::specialty::SAFETY_BLOCK),
+                "specialty fallback for blank custom prompt {blank:?} must append SAFETY_BLOCK"
+            );
+        }
     }
 
     #[test]

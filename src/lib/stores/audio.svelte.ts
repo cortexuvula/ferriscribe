@@ -48,6 +48,7 @@ class AudioStore {
   private waveformUnlisten: UnlistenFn | null = null;
   private healthUnlisten: UnlistenFn | null = null;
   private listenerEpoch = 0;
+  private transitionEpoch = 0;
   private _busy = $state(false);
 
   private clearTimer() {
@@ -116,6 +117,7 @@ class AudioStore {
    * call when idle — everything is null-checked.
    */
   destroy() {
+    ++this.transitionEpoch;
     this.clearTimer();
     this.teardownListeners();
   }
@@ -130,12 +132,26 @@ class AudioStore {
   async startRecording(device: string | null = null) {
     if (this._busy) return;
     this._busy = true;
+    const epoch = ++this.transitionEpoch;
     try {
       // Subscribe to waveform + health events BEFORE starting recording.
       const subscribed = await this.subscribeCaptureEvents();
-      if (!subscribed) return;
+      if (!subscribed || epoch !== this.transitionEpoch) {
+        if (subscribed) this.teardownListeners();
+        return;
+      }
+      const listenerEpochAfterSub = this.listenerEpoch;
 
       const recordingId = await audioApi.startRecording();
+      if (
+        epoch !== this.transitionEpoch ||
+        listenerEpochAfterSub !== this.listenerEpoch
+      ) {
+        // destroy() or another transition raced startRecording() — never
+        // mutate state or launch a leaked 1s timer after teardown.
+        this.teardownListeners();
+        return;
+      }
       log.info('Recording started', { recordingId, device: device ?? 'default' });
       this.state = {
         ...this.state,
@@ -152,6 +168,7 @@ class AudioStore {
       };
       this.startTimer();
     } catch (e) {
+      if (epoch !== this.transitionEpoch) return;
       const message = formatError(e);
       log.error('Failed to start recording', {
         error: sanitizedErr(e),
@@ -169,30 +186,42 @@ class AudioStore {
   }
 
   async pause() {
-    if (this._busy) return;
+    if (this._busy || this.state.state !== 'recording') return;
+    this._busy = true;
+    const epoch = ++this.transitionEpoch;
     try {
       await audioApi.pauseRecording();
+      if (epoch !== this.transitionEpoch) return;
       this.clearTimer();
       this.state = { ...this.state, state: 'paused' };
     } catch (e) {
+      if (epoch !== this.transitionEpoch) return;
       this.state = {
         ...this.state,
         error: formatError(e) || 'Failed to pause',
       };
+    } finally {
+      this._busy = false;
     }
   }
 
   async resume() {
-    if (this._busy) return;
+    if (this._busy || this.state.state !== 'paused') return;
+    this._busy = true;
+    const epoch = ++this.transitionEpoch;
     try {
       await audioApi.resumeRecording();
+      if (epoch !== this.transitionEpoch) return;
       this.state = { ...this.state, state: 'recording' };
       this.startTimer();
     } catch (e) {
+      if (epoch !== this.transitionEpoch) return;
       this.state = {
         ...this.state,
         error: formatError(e) || 'Failed to resume',
       };
+    } finally {
+      this._busy = false;
     }
   }
 
@@ -204,6 +233,7 @@ class AudioStore {
   async stop(): Promise<string | null> {
     if (this._busy) return null;
     this._busy = true;
+    const epoch = ++this.transitionEpoch;
     this.clearTimer();
     // Stop listening for capture events immediately so the visualizer
     // freezes and health alerts stop.
@@ -227,12 +257,14 @@ class AudioStore {
         isSilent: result.is_silent,
         signalSecs: result.signal_secs,
       });
-      // Reconcile with the actual recording ID from the backend.
-      this.state = {
-        ...this.state,
-        lastRecordingId: result.recording_id,
-        lastRecordingHealth: result,
-      };
+      if (epoch === this.transitionEpoch) {
+        // Reconcile with the actual recording ID from the backend.
+        this.state = {
+          ...this.state,
+          lastRecordingId: result.recording_id,
+          lastRecordingHealth: result,
+        };
+      }
       return result.recording_id;
     } catch (e) {
       const message = formatError(e);
@@ -240,17 +272,19 @@ class AudioStore {
         error: sanitizedErr(e),
         ...(isTauriError(e) ? { errorKind: e.kind } : {}),
       });
-      // Signal failure: the backend inserts the recording row at stop time, so
-      // a failed stop means no row exists. Clear lastRecordingId / verdict and
-      // return to 'idle' so RecordingStateCards never offers "Process Recording"
-      // against a nonexistent recording.
-      this.state = {
-        ...this.state,
-        state: 'idle',
-        lastRecordingId: null,
-        lastRecordingHealth: null,
-        error: message || 'Failed to stop recording',
-      };
+      if (epoch === this.transitionEpoch) {
+        // Signal failure: the backend inserts the recording row at stop time, so
+        // a failed stop means no row exists. Clear lastRecordingId / verdict and
+        // return to 'idle' so RecordingStateCards never offers "Process Recording"
+        // against a nonexistent recording.
+        this.state = {
+          ...this.state,
+          state: 'idle',
+          lastRecordingId: null,
+          lastRecordingHealth: null,
+          error: message || 'Failed to stop recording',
+        };
+      }
       return null;
     } finally {
       this._busy = false;
@@ -260,19 +294,24 @@ class AudioStore {
   async cancel() {
     if (this._busy) return;
     this._busy = true;
+    const epoch = ++this.transitionEpoch;
     this.clearTimer();
     try {
       await audioApi.cancelRecording();
     } catch (_e) {
       // Best-effort — even if backend fails, reset the frontend state
+    } finally {
+      this.teardownListeners();
+      if (epoch === this.transitionEpoch) {
+        this.state = { ...initialState };
+      }
+      this._busy = false;
     }
-    this.teardownListeners();
-    this.state = { ...initialState };
-    this._busy = false;
   }
 
   reset() {
     if (this._busy) return;
+    ++this.transitionEpoch;
     this.clearTimer();
     this.teardownListeners();
     this.state = { ...initialState };
@@ -312,14 +351,20 @@ class AudioStore {
    *  its paused state (and its timer stays stopped) so elapsed doesn't
    *  drift from the pause-aware duration the backend will persist. */
   async rehydrate() {
+    if (this._busy) return;
+    const epoch = this.transitionEpoch;
     try {
       const snap = await audioApi.getRecordingState();
+      if (epoch !== this.transitionEpoch || this._busy) return;
       if (!snap.active || !snap.recording_id) return;
 
       // Re-subscribe to capture events (waveform + health) — the backend
       // emitter task keeps running across webview reloads.
       const subscribed = await this.subscribeCaptureEvents();
-      if (!subscribed) return;
+      if (!subscribed || epoch !== this.transitionEpoch || this._busy) {
+        if (subscribed) this.teardownListeners();
+        return;
+      }
 
       const initialElapsed = Math.floor(snap.elapsed_secs ?? 0);
       this.state = {
@@ -340,6 +385,7 @@ class AudioStore {
         paused: snap.paused,
       });
     } catch (e) {
+      if (epoch !== this.transitionEpoch) return;
       this.teardownListeners();
       log.warn('Could not query recording state on startup', {
         error: sanitizedErr(e),

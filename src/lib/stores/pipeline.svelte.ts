@@ -25,6 +25,16 @@ export function isPipelineInFlight(stage: PipelineStage | undefined): boolean {
   return stage === 'transcribing' || stage === 'generating_soap';
 }
 
+export function isPipelineTerminal(stage: PipelineStage | undefined): boolean {
+  return (
+    stage === 'completed' ||
+    stage === 'cancelled' ||
+    stage === 'failed' ||
+    stage === 'draft_retained' ||
+    stage === 'preservation_failed'
+  );
+}
+
 export interface PipelineEntry {
   recordingId: string;
   stage: PipelineStage;
@@ -425,6 +435,32 @@ class PipelineStore {
   /** Clear the current pipeline display (e.g., when starting a new recording). */
   clearCurrent() {
     this.state = { ...this.state, current: null };
+  }
+
+  /** Transition a `preservation_failed` entry to `draft_retained` after
+   *  `generatedDrafts.retrySaveRecording(recordingId)` succeeds (backend
+   *  `retry_preserve_generated_draft` emits no `pipeline-progress` event). */
+  markDraftRetained(recordingId: string) {
+    const activeEntry = this.state.active[recordingId];
+    const currentEntry =
+      this.state.current?.recordingId === recordingId ? this.state.current : null;
+    const base = activeEntry ?? currentEntry;
+    if (!base || base.stage !== 'preservation_failed') return;
+
+    const updated: PipelineEntry = {
+      ...base,
+      stage: 'draft_retained',
+      error: null,
+      progress: null,
+      finishedAt: base.finishedAt ?? Date.now(),
+    };
+    this.state = {
+      ...this.state,
+      current: currentEntry ? updated : this.state.current,
+      active: activeEntry
+        ? { ...this.state.active, [recordingId]: updated }
+        : this.state.active,
+    };
   }
 
   /** Reset the store to its initial state. Primarily useful in tests; also

@@ -343,15 +343,21 @@ async fn get_recording_display_name(state: &AppState, recording_id: &str) -> Str
     tokio::task::spawn_blocking(move || {
         let conn = db
             .conn()
-            .map_err(|e| {
-                tracing::warn!(error = %e, "could not get DB conn for display name lookup");
-                e
+            .inspect_err(|e| {
+                tracing::warn!(
+                    error_kind = crate::phi_safe_log::db_error_kind(e),
+                    sqlite_extended_code = crate::phi_safe_log::db_error_sqlite_code(e),
+                    "could not get DB conn for display name lookup"
+                );
             })
             .ok()?;
         let rec = RecordingsRepo::get_by_id(&conn, &uuid)
-            .map_err(|e| {
-                tracing::warn!(error = %e, "could not load recording for display name lookup");
-                e
+            .inspect_err(|e| {
+                tracing::warn!(
+                    error_kind = crate::phi_safe_log::db_error_kind(e),
+                    sqlite_extended_code = crate::phi_safe_log::db_error_sqlite_code(e),
+                    "could not load recording for display name lookup"
+                );
             })
             .ok()?;
         Some(rec.patient_name.unwrap_or(rec.filename))
@@ -526,6 +532,12 @@ mod tests {
             !code_before_tests.contains("error!(error = %msg"),
             "pipeline.rs must not log raw error text via `error!(error = %msg`"
         );
+        for banned in ["error = %", "error = ?", "err = %", "err = ?"] {
+            assert!(
+                !code_before_tests.contains(banned),
+                "pipeline.rs production code must not contain raw `{banned}` logging"
+            );
+        }
     }
 
     /// Decision #1 / High #12-5 regression: re-processing via `process_recording`

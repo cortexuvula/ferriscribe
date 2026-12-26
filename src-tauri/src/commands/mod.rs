@@ -289,38 +289,70 @@ pub fn swap_sse_cancel_token(
     Ok(())
 }
 
+/// Ensure a custom user-configured recordings directory exists without
+/// clobbering permissions on an already-existing user directory (or rejecting
+/// a symlinked `storage_path`). Newly created directories use `0700` on Unix.
+fn ensure_custom_recordings_dir(dir: &Path) -> std::io::Result<()> {
+    match std::fs::symlink_metadata(dir) {
+        Ok(_) => Ok(()),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::DirBuilderExt;
+                std::fs::DirBuilder::new()
+                    .recursive(true)
+                    .mode(0o700)
+                    .create(dir)
+            }
+            #[cfg(not(unix))]
+            {
+                std::fs::create_dir_all(dir)
+            }
+        }
+        Err(e) => Err(e),
+    }
+}
+
 /// Resolve the recordings directory from settings using an already-checked-out
 /// SQLite connection, avoiding a re-entrant `r2d2` pool checkout.
 ///
 /// If the user has configured a custom `storage_path`, use it.
-/// Otherwise fall back to `{data_dir}/recordings`.
+/// Otherwise fall back to `{data_dir}/recordings` (enforced `0700` on Unix).
 pub fn resolve_recordings_dir_with_conn(
     conn: &medical_db::Connection,
     data_dir: &Path,
 ) -> AppResult<PathBuf> {
-    let dir = medical_db::settings::SettingsRepo::load_config(conn)
+    let custom = medical_db::settings::SettingsRepo::load_config(conn)
         .ok()
         .map(|mut c| {
             c.migrate();
             c
         })
         .and_then(|cfg| cfg.storage_path.filter(|s| !s.is_empty()))
-        .map(PathBuf::from)
-        .unwrap_or_else(|| data_dir.join("recordings"));
-    std::fs::create_dir_all(&dir)?;
-    Ok(dir)
+        .map(PathBuf::from);
+    match custom {
+        Some(dir) => {
+            ensure_custom_recordings_dir(&dir)?;
+            Ok(dir)
+        }
+        None => {
+            let dir = data_dir.join("recordings");
+            medical_security::secure_fs::ensure_private_dir(&dir)?;
+            Ok(dir)
+        }
+    }
 }
 
 /// Resolve the recordings directory from settings.
 ///
 /// If the user has configured a custom `storage_path`, use it.
-/// Otherwise fall back to `{data_dir}/recordings`.
+/// Otherwise fall back to `{data_dir}/recordings` (enforced `0700` on Unix).
 pub fn resolve_recordings_dir(db: &Database, data_dir: &Path) -> AppResult<PathBuf> {
     if let Ok(conn) = db.conn() {
         return resolve_recordings_dir_with_conn(&conn, data_dir);
     }
     let dir = data_dir.join("recordings");
-    std::fs::create_dir_all(&dir)?;
+    medical_security::secure_fs::ensure_private_dir(&dir)?;
     Ok(dir)
 }
 
@@ -520,5 +552,21 @@ mod tests {
             validate_user_path(&dangling_link.to_string_lossy()).is_err(),
             "dangling symlink pointing into a blocked directory must be rejected"
         );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn resolve_recordings_dir_creates_owner_only_0700_default_directory() {
+        use std::os::unix::fs::PermissionsExt;
+        let db = Database::open_in_memory().expect("db");
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let dir = resolve_recordings_dir(&db, tmp.path()).expect("resolve recordings dir");
+        assert_eq!(dir, tmp.path().join("recordings"));
+        let mode = std::fs::symlink_metadata(&dir)
+            .expect("metadata")
+            .permissions()
+            .mode()
+            & 0o777;
+        assert_eq!(mode, 0o700, "default recordings dir must be 0700 on Unix");
     }
 }

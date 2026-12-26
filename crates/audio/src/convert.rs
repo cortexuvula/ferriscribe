@@ -1,11 +1,12 @@
 //! Audio format conversion — decode any supported format to WAV.
 
 use std::fs::File;
-use std::io::BufReader;
+use std::io::{BufReader, BufWriter, Write};
 use std::path::Path;
 
 use rodio::{Decoder, Source};
 
+use crate::capture::create_private_wav_file;
 use crate::{AudioError, AudioResult};
 
 /// Maximum payload bytes for a standard 32-bit RIFF WAV file, leaving 1 KiB of
@@ -16,8 +17,66 @@ const MAX_WAV_DATA_BYTES: u64 = (u32::MAX as u64) - 1024;
 /// Maximum number of 32-bit float samples that fit within [`MAX_WAV_DATA_BYTES`].
 const MAX_WAV_SAMPLES: u64 = MAX_WAV_DATA_BYTES / std::mem::size_of::<f32>() as u64;
 
-/// RAII cleanup guard that removes a partially written output file if an error
-/// occurs before `finalize()` completes.
+/// Overwrite a single-link regular file's bytes with zeros and `sync_all()`
+/// without following symlinks. Used before unlinking partial PHI WAV outputs
+/// when conversion fails mid-stream.
+fn shred_partial_file_bytes(path: &Path) -> std::io::Result<()> {
+    let meta = std::fs::symlink_metadata(path)?;
+    if meta.file_type().is_symlink() || !meta.is_file() {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::InvalidInput,
+            "refusing to shred symlink or non-regular file",
+        ));
+    }
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt;
+        if meta.nlink() > 1 {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::InvalidInput,
+                "refusing to shred hard-linked file",
+            ));
+        }
+    }
+    let len = meta.len();
+    if len == 0 {
+        return Ok(());
+    }
+    let mut file = std::fs::OpenOptions::new().write(true).open(path)?;
+    let opened_meta = file.metadata()?;
+    let same_regular = opened_meta.is_file() && {
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::MetadataExt;
+            opened_meta.dev() == meta.dev()
+                && opened_meta.ino() == meta.ino()
+                && opened_meta.nlink() <= 1
+        }
+        #[cfg(not(unix))]
+        {
+            true
+        }
+    };
+    if !same_regular {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::InvalidData,
+            "target file changed before shred overwrite",
+        ));
+    }
+    let chunk_size = (len as usize).min(1024 * 1024);
+    let zeros = vec![0u8; chunk_size];
+    let mut written = 0u64;
+    while written < len {
+        let to_write = ((len - written) as usize).min(zeros.len());
+        file.write_all(&zeros[..to_write])?;
+        written += to_write as u64;
+    }
+    file.sync_all()
+}
+
+/// RAII cleanup guard that shreds (zero-overwrite + `sync_all`) and removes a
+/// partially written output file if an error occurs before `finalize()`
+/// completes.
 struct PartialOutputGuard<'a> {
     path: &'a Path,
     active: bool,
@@ -26,6 +85,7 @@ struct PartialOutputGuard<'a> {
 impl Drop for PartialOutputGuard<'_> {
     fn drop(&mut self) {
         if self.active {
+            let _ = shred_partial_file_bytes(self.path);
             let _ = std::fs::remove_file(self.path);
         }
     }
@@ -69,15 +129,21 @@ where
     };
 
     // Declared BEFORE `writer` so Rust's reverse drop order closes the file
-    // handle before `PartialOutputGuard::drop` unlinks `output` on error.
+    // handle before `PartialOutputGuard::drop` shreds and unlinks `output` on
+    // error.
     let mut guard = PartialOutputGuard {
         path: output,
         active: false,
     };
 
-    let mut writer = hound::WavWriter::create(output, spec)
+    let file = create_private_wav_file(output)
         .map_err(|e| AudioError::Encoding(format!("Cannot create WAV: {e}")))?;
+    // Activate the guard only AFTER exclusive creation succeeded so a failed
+    // open against an existing file or symlink can never touch the pre-existing
+    // target.
     guard.active = true;
+    let mut writer = hound::WavWriter::new(BufWriter::new(file), spec)
+        .map_err(|e| AudioError::Encoding(format!("Cannot create WAV: {e}")))?;
 
     writer
         .write_sample(first_sample)
@@ -215,6 +281,90 @@ mod tests {
         assert_eq!(decoded.len(), input_samples.len());
         for (a, b) in decoded.iter().zip(input_samples.iter()) {
             assert!((a - b).abs() < 1e-4, "sample mismatch: {a} vs {b}");
+        }
+    }
+
+    #[test]
+    fn write_samples_to_wav_creates_private_exclusive_file_and_rejects_collisions_and_symlinks() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let out = dir.path().join("private.wav");
+
+        write_samples_to_wav([0.1_f32, -0.2], 16_000, 1, &out, MAX_WAV_SAMPLES)
+            .expect("initial write succeeds");
+
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let mode = std::fs::symlink_metadata(&out)
+                .expect("metadata")
+                .permissions()
+                .mode()
+                & 0o777;
+            assert_eq!(mode, 0o600, "converted WAV must be owner-only 0600");
+        }
+
+        // Exclusive creation: writing to an existing path must fail AND leave
+        // the existing file untouched (guard must not delete it).
+        let original_bytes = std::fs::read(&out).expect("read original");
+        assert!(
+            write_samples_to_wav([0.5_f32], 16_000, 1, &out, MAX_WAV_SAMPLES).is_err(),
+            "existing file must be rejected by O_CREAT|O_EXCL"
+        );
+        assert_eq!(
+            std::fs::read(&out).expect("existing preserved"),
+            original_bytes
+        );
+
+        #[cfg(unix)]
+        {
+            let victim = dir.path().join("victim.wav");
+            std::fs::write(&victim, b"untouched-patient-audio").expect("seed victim");
+            let live_link = dir.path().join("live_link.wav");
+            std::os::unix::fs::symlink(&victim, &live_link).expect("live symlink");
+            assert!(
+                write_samples_to_wav([0.5_f32], 16_000, 1, &live_link, MAX_WAV_SAMPLES).is_err(),
+                "live symlink must be rejected"
+            );
+            assert_eq!(
+                std::fs::read(&victim).expect("victim intact"),
+                b"untouched-patient-audio"
+            );
+
+            let missing_target = dir.path().join("never_created.wav");
+            let dangling_link = dir.path().join("dangling_link.wav");
+            std::os::unix::fs::symlink(&missing_target, &dangling_link).expect("dangling symlink");
+            assert!(
+                write_samples_to_wav([0.5_f32], 16_000, 1, &dangling_link, MAX_WAV_SAMPLES)
+                    .is_err(),
+                "dangling symlink must be rejected"
+            );
+            assert!(!missing_target.exists());
+        }
+    }
+
+    #[test]
+    fn shred_partial_file_bytes_overwrites_with_zeros_and_refuses_symlinks() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let partial = dir.path().join("partial.wav");
+        let payload = vec![0xA5u8; 4096];
+        std::fs::write(&partial, &payload).expect("seed partial wav");
+
+        shred_partial_file_bytes(&partial).expect("shred overwrites bytes");
+        let after = std::fs::read(&partial).expect("read shredded bytes");
+        assert_eq!(after.len(), payload.len());
+        assert!(
+            after.iter().all(|&b| b == 0),
+            "every byte of partial output must be overwritten with zeros before unlink"
+        );
+
+        #[cfg(unix)]
+        {
+            let victim = dir.path().join("victim.bin");
+            std::fs::write(&victim, b"keep-me").expect("seed victim");
+            let link = dir.path().join("link.wav");
+            std::os::unix::fs::symlink(&victim, &link).expect("symlink");
+            assert!(shred_partial_file_bytes(&link).is_err());
+            assert_eq!(std::fs::read(&victim).unwrap(), b"keep-me");
         }
     }
 }

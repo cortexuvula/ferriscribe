@@ -3,7 +3,7 @@
   import { translation } from '../stores/translation.svelte';
   import { settings } from '../stores/settings.svelte';
   import { pipeline } from '../stores/pipeline.svelte';
-  import { recordings } from '../stores/recordings.svelte';
+  import { recordings, selectRecording } from '../stores/recordings.svelte';
   import { generatedDrafts } from '../stores/generatedDrafts.svelte';
   import { importAudioFile, getRecording } from '../api/recordings';
   import type { PatientContext, Recording } from '../types';
@@ -252,8 +252,14 @@
     hydratedSnapshot = null;
   }
 
-  /** Combine notes + OCR text into the pipeline context string. */
-  function combinePipelineContext(notesText: string, ocrText: string): string | undefined {
+  type PipelineContextResult =
+    | { ok: true; context: string | undefined }
+    | { ok: false };
+
+  /** Combine notes + OCR text into the pipeline context string. Returns
+   *  `{ ok: false }` when the combined text exceeds `MAX_CONTEXT_CHARS` so
+   *  callers abort cleanly instead of launching with silently dropped notes. */
+  function combinePipelineContext(notesText: string, ocrText: string): PipelineContextResult {
     const combined = [notesText.trim(), ocrText.trim()]
       .filter(Boolean)
       .join('\n\n') || undefined;
@@ -261,12 +267,12 @@
       toasts.error(
         `Supporting context is ${combined.length.toLocaleString()} characters (max ${MAX_CONTEXT_CHARS.toLocaleString()}). Please trim the OCR preview or notes.`,
       );
-      return undefined;
+      return { ok: false };
     }
-    return combined;
+    return { ok: true, context: combined };
   }
 
-  function buildPipelineContext(): string | undefined {
+  function buildPipelineContext(): PipelineContextResult {
     return combinePipelineContext(contextText, ocr.ocrTextDisplay);
   }
 
@@ -422,13 +428,14 @@
       const info = await resolveSilenceInfo(recordingId);
       if (destroyed || epochAtStart !== encounterEpoch) return;
 
-      const snapPipelineContext = combinePipelineContext(snapNotesText, ocr.ocrTextDisplay);
+      const ctxResult = combinePipelineContext(snapNotesText, ocr.ocrTextDisplay);
+      if (!ctxResult.ok) return;
       if (info?.is_silent) {
-        silenceDialogContext = { context: snapPipelineContext, patientContext: snapPatientContext };
+        silenceDialogContext = { context: ctxResult.context, patientContext: snapPatientContext };
         openSilenceDialog(recordingId, info);
         return;
       }
-      pipeline.launch(recordingId, snapPipelineContext, undefined, snapPatientContext);
+      pipeline.launch(recordingId, ctxResult.context, undefined, snapPatientContext);
     } finally {
       if (launchSeq === processLaunchSeq) {
         processLaunching = false;
@@ -443,8 +450,10 @@
     const info = await resolveSilenceInfo(recordingId);
     if (destroyed || epochAtStart !== encounterEpoch) return;
     if (info?.is_silent) {
+      const ctxResult = combinePipelineContext(snapNotesText, ocr.ocrTextDisplay);
+      if (!ctxResult.ok) return;
       silenceDialogContext = {
-        context: combinePipelineContext(snapNotesText, ocr.ocrTextDisplay),
+        context: ctxResult.context,
         patientContext: snapPatientContext,
       };
       openSilenceDialog(recordingId, info);
@@ -458,10 +467,18 @@
     silenceDialogRecordingId = null;
     silenceDialogContext = null;
     if (id) {
+      let context: string | undefined;
+      if (snap) {
+        context = snap.context;
+      } else {
+        const ctxResult = buildPipelineContext();
+        if (!ctxResult.ok) return;
+        context = ctxResult.context;
+      }
       localPipelineRecordingId = id;
       pipeline.launch(
         id,
-        snap ? snap.context : buildPipelineContext(),
+        context,
         undefined,
         snap ? snap.patientContext : buildPatientContext(medicationsText, allergiesText, conditionsText),
       );
@@ -508,20 +525,32 @@
   function handleRetry() {
     const rid = activePipelineRecordingId;
     if (!rid) return;
-    pipeline.retry(rid, buildPipelineContext(), undefined, buildPatientContext(medicationsText, allergiesText, conditionsText));
+    const ctxResult = buildPipelineContext();
+    if (!ctxResult.ok) return;
+    pipeline.retry(rid, ctxResult.context, undefined, buildPatientContext(medicationsText, allergiesText, conditionsText));
   }
 
   // W1 (R6): a preservation_failed "Retry Save Draft" persists the held
   // output WITHOUT re-running inference/full pipeline. It routes to the same
   // retry-preserve command the drafts banner uses, for the draft matching the
   // pipeline's recording.
+  let retryingSave = $state(false);
   async function handleRetrySave() {
+    if (retryingSave) return;
     const rid = activePipelineRecordingId;
     if (!rid) {
       toasts.error('No unsaved pipeline recording is available. Nothing was saved.');
       return;
     }
-    await generatedDrafts.retrySaveRecording(rid);
+    retryingSave = true;
+    try {
+      const saved = await generatedDrafts.retrySaveRecording(rid);
+      if (saved) {
+        pipeline.markDraftRetained?.(rid);
+      }
+    } finally {
+      if (!destroyed) retryingSave = false;
+    }
   }
 
   // Regenerate the SOAP note using the current Patient Context, without
@@ -531,13 +560,22 @@
   let regenerating = $state(false);
   async function handleRegenerateSoap() {
     const rid = activePipelineRecordingId;
-    if (!rid || regenerating || generation.state.generating) return;
+    if (
+      !rid ||
+      regenerating ||
+      generation.state.generating ||
+      pipeline.isActive?.(rid) ||
+      pipeline.state.current?.stage !== 'completed'
+    ) {
+      return;
+    }
+    const ctxResult = buildPipelineContext();
+    if (!ctxResult.ok) return;
     regenerating = true;
     const runId = generation.startGenerating('soap', rid);
     try {
-      const ctx = buildPipelineContext();
       const pc = buildPatientContext(medicationsText, allergiesText, conditionsText);
-      const outcome = await generateSoap(rid, undefined, ctx, pc);
+      const outcome = await generateSoap(rid, undefined, ctxResult.context, pc);
       generation.finish(runId);
       try {
         await recordings.load();
@@ -548,6 +586,16 @@
       // applied note. A retained draft / preservation failure must never
       // claim success or fire the completion chime.
       if (outcome.outcome === 'applied') {
+        if (recordings.selectedRecording?.id === rid) {
+          try {
+            await selectRecording(rid);
+          } catch (selectErr) {
+            console.error(
+              'Failed to refresh selected recording after SOAP regeneration:',
+              sanitizedErr(selectErr),
+            );
+          }
+        }
         try {
           const rec = await getRecording(rid);
           if (!destroyed && activePipelineRecordingId === rid) {
@@ -574,15 +622,14 @@
         );
       }
     } catch (e) {
+      generation.finish(runId);
       if (e instanceof OfflineCancelled) {
-        generation.finish(runId);
         return;
       }
       if (isTauriError(e) && e.kind === 'Cancelled') {
-        generation.finish(runId);
         return;
       }
-      generation.setError(sanitizedErr(e) || 'Failed to regenerate SOAP note', rid, runId);
+      toasts.error(`Failed to regenerate SOAP note: ${sanitizedErr(e)}`);
     } finally {
       if (!destroyed) regenerating = false;
     }
@@ -762,12 +809,14 @@
           metadata={pipelineMetadata}
           tokensPerSecond={pipelineTokensPerSecond}
           {regenerating}
+          {retryingSave}
           onCancel={handleCancelPipeline}
           onRetry={handleRetry}
           onRetrySave={handleRetrySave}
           onCopySoap={handleCopySoap}
           onSpeedRead={handleSpeedRead}
           onRegenerate={handleRegenerateSoap}
+          onNewEncounter={handleNewRecording}
         />
       {:else}
         <RecordingStateCards
@@ -775,6 +824,7 @@
           {importedFilename}
           {importing}
           {importError}
+          {processLaunching}
           onProcessRecording={handleProcessRecording}
           onUploadAudio={handleUploadAudio}
         />

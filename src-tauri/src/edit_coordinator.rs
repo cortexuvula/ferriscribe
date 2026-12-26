@@ -1764,7 +1764,9 @@ impl EditCoordinator {
     /// Called immediately after permanent purge commits (`purge_trash_now`,
     /// `retention_sweep_tick`) so purged PHI is not retained in RAM and
     /// unpersisted drafts for gone recordings cannot deadlock close/quit/restart
-    /// barriers.
+    /// barriers. Async callers MUST also invoke
+    /// [`Self::evict_purged_edit_operations`] to evict unsettled edit
+    /// operations from the async registry.
     pub fn evict_purged_recordings(&self, purged_ids: &[Uuid]) -> usize {
         if purged_ids.is_empty() {
             return 0;
@@ -1780,6 +1782,77 @@ impl EditCoordinator {
             );
         }
         evicted
+    }
+
+    /// Evict all in-memory edit operations and per-recording tracking state
+    /// belonging to permanently purged recordings from the async registry and
+    /// admission maps (#28.1).
+    ///
+    /// Dropping removed [`OpEntry`] values runs `OpEntry::drop`, zeroizing any
+    /// retained plaintext PHI in `Pending`/`Failed` operations and closing any
+    /// in-flight completion channel. Removing their IDs from `non_settled_ops`
+    /// ensures `has_unsettled` / `prepare_exit` / `commit_frontier` cannot
+    /// permanently deadlock Quit, Window Close, or Update Restart after a
+    /// recording with unsettled edit operations is permanently purged.
+    ///
+    /// Called immediately after permanent purge commits from both
+    /// `purge_trash_now` and the async post-tick block in `sweeps.rs`,
+    /// alongside [`Self::evict_purged_recordings`] and
+    /// `clear_pending_edit_for_purged`. Returns the number of evicted edit
+    /// operations.
+    pub async fn evict_purged_edit_operations(&self, purged_ids: &[Uuid]) -> usize {
+        if purged_ids.is_empty() {
+            return 0;
+        }
+        let purged_set: HashSet<Uuid> = purged_ids.iter().copied().collect();
+
+        let evicted_ops = {
+            let mut registry = self.inner.registry.lock().await;
+            let mut evicted_op_ids = HashSet::new();
+            registry.ops.retain(|op_id, entry| {
+                if purged_set.contains(&entry.operation.recording_id) {
+                    evicted_op_ids.insert(*op_id);
+                    false
+                } else {
+                    true
+                }
+            });
+            if !evicted_op_ids.is_empty() {
+                registry
+                    .non_settled_ops
+                    .retain(|op_id| !evicted_op_ids.contains(op_id));
+            }
+            registry
+                .highwater
+                .retain(|key, _| !purged_set.contains(&key.recording_id));
+            registry
+                .target_sequences
+                .retain(|key, _| !purged_set.contains(&key.recording_id));
+            registry
+                .max_applied_seq
+                .retain(|key, _| !purged_set.contains(&key.recording_id));
+            evicted_op_ids.len()
+        };
+
+        // Prune per-recording admission entries outside the registry lock to
+        // preserve lock discipline. Any in-flight worker holding a cloned Arc
+        // keeps its mutex alive until completion.
+        {
+            let mut admissions = self.inner.admissions.lock().unwrap();
+            admissions.retain(|key, _| !purged_set.contains(&key.recording_id));
+        }
+        {
+            let mut shared = self.inner.shared_admissions.lock().unwrap();
+            shared.retain(|key, _| !purged_set.contains(&key.recording_id));
+        }
+
+        if evicted_ops > 0 {
+            tracing::info!(
+                evicted = evicted_ops,
+                "edit_coordinator: evicted edit operation(s) for purged recordings"
+            );
+        }
+        evicted_ops
     }
 
     /// Retry preservation of an in-memory draft by job_id.
@@ -3019,5 +3092,360 @@ mod tests {
                 "retryable Failed entry must retain payload for retry"
             );
         }
+    }
+
+    /// #28.1 regression: permanently purging a recording that has `Pending`,
+    /// `Failed`, `Conflict`, or `Refused` edit operations in the coordinator's
+    /// async registry must evict them (plus per-recording maps and admission
+    /// entries) so `has_unsettled` returns `false` and `start_frontier_flush`
+    /// + `commit_frontier` (Quit / Window Close / Update Restart) succeed
+    /// cleanly instead of permanently deadlocking.
+    #[tokio::test]
+    async fn evict_purged_edit_operations_unblocks_frontier_for_all_unsettled_states() {
+        let db = Arc::new(medical_db::Database::open_in_memory().unwrap());
+        let mut rec = medical_core::types::recording::Recording::new(
+            "purge-unsettled.wav",
+            std::path::PathBuf::from("/tmp/purge-unsettled.wav"),
+        );
+        rec.soap_note = Some("initial soap".into());
+        let incarnation = {
+            let conn = db.conn().unwrap();
+            medical_db::recordings::RecordingsRepo::insert(&conn, &rec).unwrap();
+            ContentIdentityRepo::snapshot(&conn, &rec.id)
+                .unwrap()
+                .incarnation
+        };
+
+        let co = EditCoordinator::new(Arc::clone(&db));
+        let ctx = TrustedContext {
+            webview_label: "main".into(),
+        };
+        let session = co.begin_session(&ctx).await.unwrap();
+        co.ready_frontier(&ctx, session.session_id).await.unwrap();
+
+        // 1. Applied op on Chat (populates `max_applied_seq`).
+        let op_applied = Uuid::new_v4();
+        co.register_operation(
+            &ctx,
+            RegisterRequest {
+                operation_id: op_applied,
+                app_epoch: session.app_epoch,
+                session_id: session.session_id,
+                recording_id: rec.id,
+                incarnation,
+                field: ContentField::Chat,
+                sequence: "1".into(),
+                expected_generation: "0".into(),
+                value: "applied chat edit".into(),
+            },
+        )
+        .await
+        .unwrap();
+        assert!(matches!(
+            co.save_operation(&ctx, &op_applied).await.unwrap(),
+            SaveOutcome::Applied(_)
+        ));
+
+        // 2. Conflict op on Letter (stale expected_generation).
+        let op_conflict = Uuid::new_v4();
+        co.register_operation(
+            &ctx,
+            RegisterRequest {
+                operation_id: op_conflict,
+                app_epoch: session.app_epoch,
+                session_id: session.session_id,
+                recording_id: rec.id,
+                incarnation,
+                field: ContentField::Letter,
+                sequence: "1".into(),
+                expected_generation: "99".into(),
+                value: "conflicting letter PHI".into(),
+            },
+        )
+        .await
+        .unwrap();
+        assert!(matches!(
+            co.save_operation(&ctx, &op_conflict).await.unwrap(),
+            SaveOutcome::Conflict { .. }
+        ));
+
+        // 3. Pending op on SoapNote (retains plaintext PHI).
+        let op_pending = Uuid::new_v4();
+        co.register_operation(
+            &ctx,
+            RegisterRequest {
+                operation_id: op_pending,
+                app_epoch: session.app_epoch,
+                session_id: session.session_id,
+                recording_id: rec.id,
+                incarnation,
+                field: ContentField::SoapNote,
+                sequence: "1".into(),
+                expected_generation: "0".into(),
+                value: "pending soap PHI".into(),
+            },
+        )
+        .await
+        .unwrap();
+
+        // 4. Failed op on Referral (retains plaintext PHI).
+        let op_failed = Uuid::new_v4();
+        co.register_operation(
+            &ctx,
+            RegisterRequest {
+                operation_id: op_failed,
+                app_epoch: session.app_epoch,
+                session_id: session.session_id,
+                recording_id: rec.id,
+                incarnation,
+                field: ContentField::Referral,
+                sequence: "1".into(),
+                expected_generation: "0".into(),
+                value: "failed referral PHI".into(),
+            },
+        )
+        .await
+        .unwrap();
+        co.settle(
+            op_failed,
+            OpState::Failed {
+                reason: "simulated transient db failure".into(),
+            },
+            None,
+        )
+        .await;
+
+        // 5. Refused op on Transcript: permanently purge the recording in DB
+        //    so saving hits ContentIdentityError::Missing -> OpState::Refused.
+        let op_refused = Uuid::new_v4();
+        co.register_operation(
+            &ctx,
+            RegisterRequest {
+                operation_id: op_refused,
+                app_epoch: session.app_epoch,
+                session_id: session.session_id,
+                recording_id: rec.id,
+                incarnation,
+                field: ContentField::Transcript,
+                sequence: "1".into(),
+                expected_generation: "0".into(),
+                value: "transcript PHI before purge".into(),
+            },
+        )
+        .await
+        .unwrap();
+        {
+            let conn = db.conn().unwrap();
+            medical_db::recordings::RecordingsRepo::soft_delete(&conn, &rec.id).unwrap();
+            let (snapshot, _) =
+                medical_db::recordings::RecordingsRepo::list_soft_deleted_snapshot(&conn).unwrap();
+            medical_db::recordings::RecordingsRepo::purge_soft_deleted_snapshot_with_ledger_qualified(
+                &conn,
+                &snapshot,
+                &[],
+            )
+            .unwrap();
+        }
+        assert!(matches!(
+            co.save_operation(&ctx, &op_refused).await.unwrap(),
+            SaveOutcome::Refused(_)
+        ));
+
+        // Pre-eviction: the frontier flush & commit MUST refuse (demonstrating
+        // the exact #28.1 Quit/Close/Restart deadlock before eviction).
+        let (attempt1, owner1) = co.begin_frontier().await.unwrap();
+        assert!(owner1);
+        co.acknowledge_frontier(&ctx, attempt1).await.unwrap();
+        let mut flush_rx1 = co.start_frontier_flush(attempt1).await.unwrap();
+        let settled1 = flush_rx1.wait_for(|v| v.is_some()).await.unwrap().unwrap();
+        assert!(
+            !settled1,
+            "before eviction, purged recording's unsettled ops block frontier flush"
+        );
+        assert!(
+            co.commit_frontier(attempt1).await.is_err(),
+            "before eviction, commit_frontier must refuse"
+        );
+        assert!(co.resume_frontier(attempt1).await);
+
+        // Evict purged recording's edit operations.
+        let evicted = co.evict_purged_edit_operations(&[rec.id]).await;
+        assert_eq!(evicted, 5, "all 5 ops for purged recording must be evicted");
+
+        // All registry & admission maps for the purged recording must be empty.
+        {
+            let registry = co.inner.registry.lock().await;
+            assert!(registry.ops.is_empty());
+            assert!(registry.non_settled_ops.is_empty());
+            assert!(registry.highwater.is_empty());
+            assert!(registry.target_sequences.is_empty());
+            assert!(registry.max_applied_seq.is_empty());
+        }
+        assert!(co.inner.admissions.lock().unwrap().is_empty());
+        assert!(co.inner.shared_admissions.lock().unwrap().is_empty());
+
+        // Post-eviction: frontier flush settles cleanly (`has_unsettled == false`)
+        // and `commit_frontier` succeeds so Quit / Close / Restart unblocks.
+        let (attempt2, owner2) = co.begin_frontier().await.unwrap();
+        assert!(owner2);
+        co.acknowledge_frontier(&ctx, attempt2).await.unwrap();
+        let mut flush_rx2 = co.start_frontier_flush(attempt2).await.unwrap();
+        let settled2 = flush_rx2.wait_for(|v| v.is_some()).await.unwrap().unwrap();
+        assert!(
+            settled2,
+            "after eviction, frontier flush must report settled"
+        );
+        co.commit_frontier(attempt2)
+            .await
+            .expect("commit_frontier must succeed once purged recording ops are evicted");
+    }
+
+    /// #28.1 regression: `evict_purged_edit_operations` must ONLY remove ops
+    /// and tracking maps belonging to `purged_ids`, leaving unrelated
+    /// recordings' unsettled operations and admission state intact.
+    #[tokio::test]
+    async fn evict_purged_edit_operations_preserves_unrelated_recordings() {
+        let db = Arc::new(medical_db::Database::open_in_memory().unwrap());
+        let purged_rec = medical_core::types::recording::Recording::new(
+            "purged-one.wav",
+            std::path::PathBuf::from("/tmp/purged-one.wav"),
+        );
+        let active_rec = medical_core::types::recording::Recording::new(
+            "active-one.wav",
+            std::path::PathBuf::from("/tmp/active-one.wav"),
+        );
+        let (purged_inc, active_inc) = {
+            let conn = db.conn().unwrap();
+            medical_db::recordings::RecordingsRepo::insert(&conn, &purged_rec).unwrap();
+            medical_db::recordings::RecordingsRepo::insert(&conn, &active_rec).unwrap();
+            (
+                ContentIdentityRepo::snapshot(&conn, &purged_rec.id)
+                    .unwrap()
+                    .incarnation,
+                ContentIdentityRepo::snapshot(&conn, &active_rec.id)
+                    .unwrap()
+                    .incarnation,
+            )
+        };
+
+        let co = EditCoordinator::new(Arc::clone(&db));
+        let ctx = TrustedContext {
+            webview_label: "main".into(),
+        };
+        let session = co.begin_session(&ctx).await.unwrap();
+        co.ready_frontier(&ctx, session.session_id).await.unwrap();
+
+        let purged_op = Uuid::new_v4();
+        co.register_operation(
+            &ctx,
+            RegisterRequest {
+                operation_id: purged_op,
+                app_epoch: session.app_epoch,
+                session_id: session.session_id,
+                recording_id: purged_rec.id,
+                incarnation: purged_inc,
+                field: ContentField::SoapNote,
+                sequence: "1".into(),
+                expected_generation: "0".into(),
+                value: "purged recording pending PHI".into(),
+            },
+        )
+        .await
+        .unwrap();
+
+        let active_pending_op = Uuid::new_v4();
+        co.register_operation(
+            &ctx,
+            RegisterRequest {
+                operation_id: active_pending_op,
+                app_epoch: session.app_epoch,
+                session_id: session.session_id,
+                recording_id: active_rec.id,
+                incarnation: active_inc,
+                field: ContentField::SoapNote,
+                sequence: "1".into(),
+                expected_generation: "0".into(),
+                value: "active recording pending PHI".into(),
+            },
+        )
+        .await
+        .unwrap();
+
+        let active_conflict_op = Uuid::new_v4();
+        co.register_operation(
+            &ctx,
+            RegisterRequest {
+                operation_id: active_conflict_op,
+                app_epoch: session.app_epoch,
+                session_id: session.session_id,
+                recording_id: active_rec.id,
+                incarnation: active_inc,
+                field: ContentField::Letter,
+                sequence: "1".into(),
+                expected_generation: "99".into(),
+                value: "active recording conflicting PHI".into(),
+            },
+        )
+        .await
+        .unwrap();
+        assert!(matches!(
+            co.save_operation(&ctx, &active_conflict_op).await.unwrap(),
+            SaveOutcome::Conflict { .. }
+        ));
+
+        let evicted = co.evict_purged_edit_operations(&[purged_rec.id]).await;
+        assert_eq!(evicted, 1);
+
+        {
+            let registry = co.inner.registry.lock().await;
+            assert!(!registry.ops.contains_key(&purged_op));
+            assert!(!registry.non_settled_ops.contains(&purged_op));
+
+            assert!(registry.ops.contains_key(&active_pending_op));
+            assert!(registry.ops.contains_key(&active_conflict_op));
+            assert!(registry.non_settled_ops.contains(&active_pending_op));
+            assert!(registry.non_settled_ops.contains(&active_conflict_op));
+            assert_eq!(
+                registry.ops[&active_pending_op].value.as_deref(),
+                Some("active recording pending PHI")
+            );
+            assert!(
+                registry
+                    .highwater
+                    .keys()
+                    .all(|k| k.recording_id == active_rec.id)
+            );
+            assert!(
+                registry
+                    .target_sequences
+                    .keys()
+                    .all(|k| k.recording_id == active_rec.id)
+            );
+        }
+        assert!(
+            co.inner
+                .admissions
+                .lock()
+                .unwrap()
+                .keys()
+                .all(|k| k.recording_id == active_rec.id)
+        );
+        assert!(
+            co.inner
+                .shared_admissions
+                .lock()
+                .unwrap()
+                .keys()
+                .all(|k| k.recording_id == active_rec.id)
+        );
+
+        // Unrelated active recording's unsettled conflict still holds the exit
+        // frontier (we must not silently clear another recording's work).
+        let (attempt, _) = co.begin_frontier().await.unwrap();
+        co.acknowledge_frontier(&ctx, attempt).await.unwrap();
+        assert!(
+            co.commit_frontier(attempt).await.is_err(),
+            "unrelated recording's unsettled ops must continue to hold commit_frontier"
+        );
     }
 }

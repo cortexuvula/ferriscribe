@@ -499,4 +499,35 @@ describe('pipeline live generation progress stats', () => {
     vi.advanceTimersByTime(30_000);
     expect(pipeline.state.active['rec-cancel-rej']).toBeUndefined();
   });
+
+  it('#27.6: markDraftRetained transitions preservation_failed -> draft_retained both before and after 30s active cleanup', () => {
+    vi.useFakeTimers();
+    pipeline.launch('rec-pf-1');
+    capturedHandler!({ payload: { recording_id: 'rec-pf-1', stage: 'preservation_failed', error: 'disk full' } });
+    expect(pipeline.state.current?.stage).toBe('preservation_failed');
+    expect(pipeline.state.active['rec-pf-1']?.stage).toBe('preservation_failed');
+
+    // Immediate transition updates both current and active.
+    pipeline.markDraftRetained('rec-pf-1');
+    expect(pipeline.state.current?.stage).toBe('draft_retained');
+    expect(pipeline.state.current?.error).toBeNull();
+    expect(pipeline.state.active['rec-pf-1']?.stage).toBe('draft_retained');
+
+    // Also works after 30s cleanup removed active[id] while current remains.
+    pipeline.launch('rec-pf-2');
+    capturedHandler!({ payload: { recording_id: 'rec-pf-2', stage: 'preservation_failed', error: 'disk full' } });
+    vi.advanceTimersByTime(30_000);
+    expect(pipeline.state.active['rec-pf-2']).toBeUndefined();
+    expect(pipeline.state.current?.stage).toBe('preservation_failed');
+
+    pipeline.markDraftRetained('rec-pf-2');
+    expect(pipeline.state.current?.stage).toBe('draft_retained');
+    expect(pipeline.state.current?.error).toBeNull();
+
+    // No-op on non-preservation_failed stages.
+    pipeline.launch('rec-done');
+    capturedHandler!({ payload: { recording_id: 'rec-done', stage: 'completed' } });
+    pipeline.markDraftRetained('rec-done');
+    expect(pipeline.state.current?.stage).toBe('completed');
+  });
 });

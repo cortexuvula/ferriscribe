@@ -106,11 +106,40 @@ struct HealthInner {
     peak: f32,
     sum_sq: f64,
     total_samples: u64,
-    first_sound_at: Option<Instant>,
-    last_sound_at: Option<Instant>,
-    last_data_at: Option<Instant>,
+    /// Active (pause-excluded) elapsed offset when the first sound-qualifying
+    /// chunk arrived.
+    first_sound_active: Option<Duration>,
+    /// Active (pause-excluded) elapsed offset when the most recent
+    /// sound-qualifying chunk arrived.
+    last_sound_active: Option<Duration>,
+    /// Active (pause-excluded) elapsed offset when the device last delivered
+    /// any samples.
+    last_data_active: Option<Duration>,
+    /// When the current pause began, if paused.
+    paused_at: Option<Instant>,
+    /// Total time spent in completed pause intervals.
+    accumulated_pause: Duration,
+    /// Wall-clock timestamp of the most recent resume.
+    resumed_at: Option<Instant>,
+    /// Active (pause-excluded) elapsed offset at the most recent resume —
+    /// resets staleness grace for data/sound recorded before the pause so
+    /// resuming never fires an immediate false silence/dead-mic banner.
+    resumed_active: Option<Duration>,
     stream_error: Option<String>,
     write_error: Option<String>,
+}
+
+impl HealthInner {
+    /// Active (pause-excluded) time elapsed between `started_at` and `now`.
+    fn active_elapsed(&self, started_at: Instant, now: Instant) -> Duration {
+        let wall = now.saturating_duration_since(started_at);
+        let current_pause = self
+            .paused_at
+            .map(|p| now.saturating_duration_since(p))
+            .unwrap_or(Duration::ZERO);
+        let total_pause = self.accumulated_pause.saturating_add(current_pause);
+        wall.saturating_sub(total_pause)
+    }
 }
 
 /// Point-in-time view of a capture's signal health.
@@ -118,11 +147,12 @@ struct HealthInner {
 pub struct CaptureHealthSnapshot {
     /// True while the user has capture paused (suppresses data/silence alerts).
     pub paused: bool,
-    /// Wall-clock time since capture start (includes pauses).
+    /// Active wall-clock time since capture start (excludes pauses).
     pub elapsed_secs: f64,
     /// Sample-derived audio duration (excludes pauses — no samples flow then).
     pub duration_secs: f64,
-    /// Span between the first and last chunk that qualified as signal.
+    /// Active (pause-excluded) span between the first and last chunk that
+    /// qualified as signal.
     pub signal_secs: Option<f64>,
     /// Maximum absolute sample so far (0.0–1.0 for float PCM).
     pub peak: f32,
@@ -131,9 +161,11 @@ pub struct CaptureHealthSnapshot {
     pub total_samples: u64,
     /// Whether any chunk has qualified as signal yet.
     pub has_signal: bool,
-    /// Seconds since the device last delivered ANY samples (None = never).
+    /// Active seconds since the device last delivered ANY samples (excludes
+    /// pauses and resets grace on resume; None = never).
     pub secs_since_last_data: Option<f64>,
-    /// Seconds since the last chunk that qualified as signal (None = never).
+    /// Active seconds since the last chunk that qualified as signal (excludes
+    /// pauses and resets grace on resume; None = never).
     pub secs_since_last_sound: Option<f64>,
     /// First OS-level stream error, if the capture callback reported one.
     pub stream_error: Option<String>,
@@ -157,11 +189,37 @@ impl CaptureHealth {
         }
     }
 
+    /// Record that capture paused at `now` (idempotent if already paused).
+    pub(crate) fn note_pause(&self, now: Instant) {
+        if let Ok(mut inner) = self.inner.lock()
+            && inner.paused_at.is_none()
+        {
+            inner.paused_at = Some(now);
+        }
+    }
+
+    /// Record that capture resumed at `now`, folding the finished pause
+    /// interval into `accumulated_pause` and anchoring the post-resume
+    /// freshness grace window. Idempotent no-op if not currently paused.
+    pub(crate) fn note_resume(&self, now: Instant) {
+        if let Ok(mut inner) = self.inner.lock()
+            && let Some(paused_at) = inner.paused_at.take()
+        {
+            inner.accumulated_pause = inner
+                .accumulated_pause
+                .saturating_add(now.saturating_duration_since(paused_at));
+            let active = inner.active_elapsed(self.started_at, now);
+            inner.resumed_at = Some(now);
+            inner.resumed_active = Some(active);
+        }
+    }
+
     /// Record that the device delivered samples (any content, including
     /// digital silence) at `now`.
     fn note_data(&self, now: Instant) {
         if let Ok(mut inner) = self.inner.lock() {
-            inner.last_data_at = Some(now);
+            let active = inner.active_elapsed(self.started_at, now);
+            inner.last_data_active = Some(active);
         }
     }
 
@@ -176,10 +234,11 @@ impl CaptureHealth {
             inner.sum_sq += sum_sq;
             inner.total_samples += chunk.len() as u64;
             if chunk_qualifies_as_sound(chunk) {
-                if inner.first_sound_at.is_none() {
-                    inner.first_sound_at = Some(now);
+                let active = inner.active_elapsed(self.started_at, now);
+                if inner.first_sound_active.is_none() {
+                    inner.first_sound_active = Some(active);
                 }
-                inner.last_sound_at = Some(now);
+                inner.last_sound_active = Some(active);
             }
         }
     }
@@ -239,17 +298,33 @@ impl CaptureHealth {
         // A poisoned lock means the drain thread panicked — report what the
         // default (zeroed) state implies: no signal ever seen.
         let inner = self.inner.lock().unwrap_or_else(|e| e.into_inner());
-        let elapsed_secs = now.duration_since(self.started_at).as_secs_f64();
+        let active_now = inner.active_elapsed(self.started_at, now);
+        let elapsed_secs = active_now.as_secs_f64();
         let duration_secs = inner.total_samples as f64
             / (self.actual_rate as f64 * self.actual_channels.max(1) as f64);
+        // For staleness counters (`secs_since_last_data` / `secs_since_last_sound`),
+        // anchor pre-resume timestamps at `resumed_active` so resuming after a
+        // pause starts with a clean grace window instead of immediately firing
+        // stale silence or dead-mic alerts.
+        let resumed_floor = inner
+            .resumed_at
+            .filter(|&r| now >= r)
+            .and(inner.resumed_active);
+        let active_since = |last_active: Duration| -> f64 {
+            let effective_anchor = match resumed_floor {
+                Some(resumed) if last_active < resumed => resumed,
+                _ => last_active,
+            };
+            active_now.saturating_sub(effective_anchor).as_secs_f64()
+        };
         CaptureHealthSnapshot {
-            paused: self.is_paused.load(Ordering::Relaxed),
+            paused: self.is_paused.load(Ordering::Acquire),
             elapsed_secs,
             duration_secs,
             signal_secs: inner
-                .first_sound_at
-                .zip(inner.last_sound_at)
-                .map(|(first, last)| last.duration_since(first).as_secs_f64()),
+                .first_sound_active
+                .zip(inner.last_sound_active)
+                .map(|(first, last)| last.saturating_sub(first).as_secs_f64()),
             peak: inner.peak,
             rms: if inner.total_samples > 0 {
                 (inner.sum_sq / inner.total_samples as f64).sqrt() as f32
@@ -257,13 +332,9 @@ impl CaptureHealth {
                 0.0
             },
             total_samples: inner.total_samples,
-            has_signal: inner.first_sound_at.is_some(),
-            secs_since_last_data: inner
-                .last_data_at
-                .map(|t| now.duration_since(t).as_secs_f64()),
-            secs_since_last_sound: inner
-                .last_sound_at
-                .map(|t| now.duration_since(t).as_secs_f64()),
+            has_signal: inner.first_sound_active.is_some(),
+            secs_since_last_data: inner.last_data_active.map(active_since),
+            secs_since_last_sound: inner.last_sound_active.map(active_since),
             stream_error: inner.stream_error.clone().or_else(|| {
                 self.stream_error_seen
                     .load(Ordering::Acquire)
@@ -348,10 +419,15 @@ impl CaptureHandle {
     /// Pause audio capture (samples are discarded while paused).
     pub fn pause(&self) {
         self.is_paused.store(true, Ordering::SeqCst);
+        self.health.note_pause(Instant::now());
     }
 
     /// Resume audio capture after a pause.
     pub fn resume(&self) {
+        // Update pause accounting BEFORE clearing `is_paused` so a concurrent
+        // 1 Hz health snapshot cannot observe `paused == false` with stale
+        // pre-pause timers.
+        self.health.note_resume(Instant::now());
         self.is_paused.store(false, Ordering::SeqCst);
     }
 
@@ -781,7 +857,7 @@ where
 
 /// Open a brand-new private WAV file (`0600` on Unix, `O_CREAT | O_EXCL` so
 /// existing files and symlinks — including dangling symlinks — are rejected).
-fn create_private_wav_file(path: &Path) -> std::io::Result<std::fs::File> {
+pub(crate) fn create_private_wav_file(path: &Path) -> std::io::Result<std::fs::File> {
     #[cfg(unix)]
     {
         use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
@@ -815,10 +891,17 @@ fn create_private_wav_file(path: &Path) -> std::io::Result<std::fs::File> {
                 "audio output file already exists",
             ));
         }
-        std::fs::OpenOptions::new()
+        let file = std::fs::OpenOptions::new()
             .write(true)
             .create_new(true)
-            .open(path)
+            .open(path)?;
+        if !file.metadata()?.is_file() {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::InvalidInput,
+                "refusing non-regular audio output file",
+            ));
+        }
+        Ok(file)
     }
 }
 
@@ -890,7 +973,7 @@ pub fn start_capture_with_tap_factory<F>(
 where
     F: FnOnce(u32, u16) -> Option<mpsc::SyncSender<Vec<f32>>>,
 {
-    start_capture_inner(device, config, output_path, false, tap_factory)
+    start_capture_inner(device, config, output_path, true, tap_factory)
 }
 
 fn start_capture_inner<F>(
@@ -1634,6 +1717,125 @@ mod tests {
         health.flush_stream_error_log();
         assert!(!health.stream_error_unlogged.load(Ordering::Acquire));
         assert!(health.stream_error_recorded.load(Ordering::Acquire));
+    }
+
+    #[test]
+    fn capture_health_excludes_pause_intervals_and_resets_staleness_on_resume() {
+        let paused = Arc::new(AtomicBool::new(false));
+        let health = CaptureHealth::new(16_000, 1, Arc::clone(&paused));
+        let t0 = Instant::now();
+        let speech: Vec<f32> = (0..800).map(|i| 0.1 * (i as f32 * 0.05).sin()).collect();
+
+        // 1. Capture speech at t0+2s, then pause for 120s (t0+5s .. t0+125s).
+        health.note_data(t0 + Duration::from_secs(2));
+        health.note_chunk(&speech, t0 + Duration::from_secs(2));
+        paused.store(true, Ordering::SeqCst);
+        health.note_pause(t0 + Duration::from_secs(5));
+        // Double pause is idempotent.
+        health.note_pause(t0 + Duration::from_secs(20));
+
+        // Mid-pause snapshot: elapsed stays frozen at ~5s, not 65s.
+        let mid_pause = health.snapshot(t0 + Duration::from_secs(65));
+        assert!(mid_pause.paused);
+        assert!(
+            (mid_pause.elapsed_secs - 5.0).abs() < 0.1,
+            "elapsed during pause must exclude paused time, got {}",
+            mid_pause.elapsed_secs
+        );
+
+        // Resume at t0+125s (after 120s pause).
+        health.note_resume(t0 + Duration::from_secs(125));
+        // Double resume is idempotent.
+        health.note_resume(t0 + Duration::from_secs(125));
+        paused.store(false, Ordering::SeqCst);
+
+        // Immediately after resume (t0+126s, before next audio buffer arrives):
+        // - elapsed_secs ≈ 6s (not 126s)
+        // - secs_since_last_data ≈ 1s (not 124s -> no false dead-mic alert!)
+        // - secs_since_last_sound ≈ 1s (not 124s -> no false silence alert!)
+        let after_resume = health.snapshot(t0 + Duration::from_secs(126));
+        assert!(!after_resume.paused);
+        assert!(
+            (after_resume.elapsed_secs - 6.0).abs() < 0.1,
+            "elapsed after resume must exclude 120s pause, got {}",
+            after_resume.elapsed_secs
+        );
+        assert!(
+            after_resume.secs_since_last_data.unwrap() < 2.0,
+            "secs_since_last_data after resume must reset grace, got {:?}",
+            after_resume.secs_since_last_data
+        );
+        assert!(
+            after_resume.secs_since_last_sound.unwrap() < 2.0,
+            "secs_since_last_sound after resume must reset grace, got {:?}",
+            after_resume.secs_since_last_sound
+        );
+
+        // If data flows after resume (t0+136s) without new speech for 11s,
+        // silence staleness reflects the 11s since resume (not 134s).
+        health.note_data(t0 + Duration::from_secs(136));
+        let quiet_after_resume = health.snapshot(t0 + Duration::from_secs(136));
+        assert!(
+            quiet_after_resume.secs_since_last_data.unwrap() < 0.1,
+            "fresh data after resume must reset secs_since_last_data"
+        );
+        assert!(
+            (quiet_after_resume.secs_since_last_sound.unwrap() - 11.0).abs() < 0.1,
+            "silence staleness after resume should be ~11s, got {:?}",
+            quiet_after_resume.secs_since_last_sound
+        );
+
+        // Speech arrives again at t0+137s (active time = 17s, first sound at 2s):
+        // signal_secs MUST be 15s (active span), NOT 135s (inflated by 120s pause)!
+        health.note_chunk(&speech, t0 + Duration::from_secs(137));
+        let final_snap = health.snapshot(t0 + Duration::from_secs(138));
+        assert!(
+            (final_snap.signal_secs.unwrap() - 15.0).abs() < 0.1,
+            "signal_secs must exclude the 120s pause, got {:?}",
+            final_snap.signal_secs
+        );
+        assert!(
+            (final_snap.elapsed_secs - 18.0).abs() < 0.1,
+            "final elapsed_secs must exclude the 120s pause, got {}",
+            final_snap.elapsed_secs
+        );
+    }
+
+    #[test]
+    fn capture_health_pause_before_first_speech_does_not_trip_first_signal_grace() {
+        let paused = Arc::new(AtomicBool::new(false));
+        let health = CaptureHealth::new(16_000, 1, Arc::clone(&paused));
+        let t0 = Instant::now();
+
+        // Data arrives for 3s of silence, then pause for 60s before any speech.
+        health.note_data(t0 + Duration::from_secs(3));
+        paused.store(true, Ordering::SeqCst);
+        health.note_pause(t0 + Duration::from_secs(3));
+        health.note_resume(t0 + Duration::from_secs(63));
+        paused.store(false, Ordering::SeqCst);
+
+        // 1s after resume: active elapsed is ~4s (< 15s FIRST_SIGNAL_GRACE_SECS).
+        let snap = health.snapshot(t0 + Duration::from_secs(64));
+        assert!(!snap.has_signal);
+        assert!(
+            snap.elapsed_secs < 5.0,
+            "elapsed_secs before first speech must exclude pause, got {}",
+            snap.elapsed_secs
+        );
+    }
+
+    #[test]
+    fn start_capture_with_tap_factory_uses_private_file_in_source() {
+        let src = include_str!("capture.rs");
+        let body = src
+            .split("pub fn start_capture_with_tap_factory<F>(")
+            .nth(1)
+            .and_then(|s| s.split("fn start_capture_inner<F>(").next())
+            .expect("start_capture_with_tap_factory present");
+        assert!(
+            body.contains("start_capture_inner(device, config, output_path, true, tap_factory)"),
+            "start_capture_with_tap_factory must enable private_file = true"
+        );
     }
 
     #[test]

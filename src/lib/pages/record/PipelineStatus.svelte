@@ -20,6 +20,7 @@
      *  (tokens/sec, from `metadata.generation_stats`); null hides it. */
     tokensPerSecond?: number | null;
     regenerating?: boolean;
+    retryingSave?: boolean;
     onCancel: () => void;
     onRetry: () => void;
     /** Retry Save Draft — persists a held (preservation_failed) output WITHOUT
@@ -28,6 +29,9 @@
     onCopySoap: () => Promise<void> | void;
     onSpeedRead: () => void;
     onRegenerate: () => void;
+    /** Dismiss a terminal pipeline card and start a fresh encounter (enables
+     *  uploading another audio file or starting a new recording). */
+    onNewEncounter?: () => void;
   }
   let {
     copyStatus = $bindable<CopyStatus>('idle'),
@@ -35,12 +39,14 @@
     metadata = null,
     tokensPerSecond = null,
     regenerating = false,
+    retryingSave = false,
     onCancel,
     onRetry,
     onRetrySave,
     onCopySoap,
     onSpeedRead,
     onRegenerate,
+    onNewEncounter,
   }: Props = $props();
 
   // Billing codes for the completed note: from `metadata.icd_codes` when
@@ -187,6 +193,11 @@
         >
           {copyStatus === 'copying' ? 'Copying…' : copyStatus === 'copied' ? 'Copied!' : 'Copy SOAP Note'}
         </button>
+        {#if onNewEncounter}
+          <button class="btn-secondary" onclick={onNewEncounter} disabled={regenerating}>
+            New Encounter
+          </button>
+        {/if}
       </div>
 
       {#if icdCodes.length > 0}
@@ -199,6 +210,9 @@
     {#if pipeline.state.current.stage === 'cancelled'}
       <div class="post-actions">
         <button class="btn-secondary" onclick={onRetry}>Retry</button>
+        {#if onNewEncounter}
+          <button class="btn-secondary" onclick={onNewEncounter}>New Encounter</button>
+        {/if}
       </div>
     {/if}
 
@@ -206,6 +220,9 @@
       <div class="error-text">{pipeline.state.current.error}</div>
       <div class="post-actions">
         <button class="btn-primary" onclick={onRetry}>Retry</button>
+        {#if onNewEncounter}
+          <button class="btn-secondary" onclick={onNewEncounter}>New Encounter</button>
+        {/if}
       </div>
     {/if}
 
@@ -213,6 +230,11 @@
       <div class="pipeline-warning">
         Your edits were kept — the generated SOAP note was saved as an encrypted draft for review.
       </div>
+      {#if onNewEncounter}
+        <div class="post-actions">
+          <button class="btn-secondary" onclick={onNewEncounter}>New Encounter</button>
+        </div>
+      {/if}
     {/if}
 
     {#if pipeline.state.current.stage === 'preservation_failed'}
@@ -220,7 +242,15 @@
         The generated note could not be saved to the encrypted store and is held in this session — Retry Save Draft keeps this output without re-running the AI pipeline.
       </div>
       <div class="post-actions">
-        <button class="btn-primary" onclick={onRetrySave}>Retry Save Draft</button>
+        <button class="btn-primary" onclick={onRetrySave} disabled={retryingSave}>
+          {#if retryingSave}<span class="spinner"></span>{/if}
+          {retryingSave ? 'Saving Draft…' : 'Retry Save Draft'}
+        </button>
+        {#if onNewEncounter}
+          <button class="btn-secondary" onclick={onNewEncounter} disabled={retryingSave}>
+            New Encounter
+          </button>
+        {/if}
       </div>
     {/if}
   </div>

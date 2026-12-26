@@ -295,6 +295,81 @@ describe('RecordingsStore.handleRemoteUpdate', () => {
 
     expect(mockGetRecording).not.toHaveBeenCalled();
   });
+
+  it('#27.3: recording-updated emitted during syncNow() is NOT dropped and refreshes selectedRecording after sync settles', async () => {
+    mockGetRecording.mockResolvedValueOnce({ id: 'rec-1', soap_note: 'V1' });
+    const { recordings, selectRecording } = await freshStore();
+    await selectRecording('rec-1');
+    expect(recordings.selectedRecording?.soap_note).toBe('V1');
+
+    mockGetRecording.mockReset();
+    mockGetRecording.mockResolvedValueOnce({ id: 'rec-1', soap_note: 'V2 remote merge' });
+
+    // Backend emits recording-updated WHILE sync_content_now is in flight (syncing === true).
+    mockInvoke.mockImplementationOnce(async () => {
+      expect(recordings.syncing).toBe(true);
+      recordings.handleRemoteUpdate('rec-1');
+      // Must not refetch while sync_content_now is still in flight.
+      expect(mockGetRecording).not.toHaveBeenCalled();
+      return { pulled: 1, pushed: 0, merge_conflicts: 0, push_conflicts: 0, disabled: false };
+    });
+
+    await recordings.syncNow();
+    expect(mockGetRecording).toHaveBeenCalledWith('rec-1');
+    expect(recordings.selectedRecording?.soap_note).toBe('V2 remote merge');
+  });
+
+  it('#27.3: recording-updated during syncNow() still respects editProtected', async () => {
+    mockGetRecording.mockResolvedValueOnce({ id: 'rec-1', soap_note: 'V1' });
+    const { recordings, selectRecording } = await freshStore();
+    await selectRecording('rec-1');
+    recordings.protectFromRemoteUpdate('rec-1');
+    mockGetRecording.mockClear();
+
+    mockInvoke.mockImplementationOnce(async () => {
+      recordings.handleRemoteUpdate('rec-1');
+      return { pulled: 1, pushed: 0, merge_conflicts: 0, push_conflicts: 0, disabled: false };
+    });
+
+    await recordings.syncNow();
+    expect(mockGetRecording).not.toHaveBeenCalled();
+    expect(recordings.selectedRecording?.soap_note).toBe('V1');
+  });
+
+  it('#27.5: handleRemoteUpdate does NOT clear selectedRecording on transient read race or generic DB errors', async () => {
+    const errSpy = vi.spyOn(console, 'error').mockImplementation(() => {});
+    try {
+      mockGetRecording.mockResolvedValueOnce({ id: 'rec-1', soap_note: 'Active note' });
+      const { recordings, selectRecording } = await freshStore();
+      await selectRecording('rec-1');
+      expect(recordings.selectedRecording?.id).toBe('rec-1');
+
+      // 1. Mid-read concurrent write error must NOT clear selectedRecording.
+      mockGetRecording.mockRejectedValueOnce(
+        new Error('Content changed during read. Retry refresh; retained edits are unchanged.'),
+      );
+      recordings.handleRemoteUpdate('rec-1');
+      await vi.advanceTimersByTimeAsync(0);
+      expect(recordings.selectedRecording?.id).toBe('rec-1');
+
+      // 2. Transient SQLite lock error must NOT clear selectedRecording.
+      mockGetRecording.mockRejectedValueOnce({ kind: 'Database', message: 'Database error: database is locked' });
+      recordings.handleRemoteUpdate('rec-1');
+      await vi.advanceTimersByTimeAsync(0);
+      expect(recordings.selectedRecording?.id).toBe('rec-1');
+
+      // 3. Explicit missing/in-Trash refusal DOES clear selectedRecording.
+      mockGetRecording.mockRejectedValueOnce({
+        kind: 'InvalidInput',
+        message: 'EDIT_FRONTIER_REFUSED: recording missing or in Trash',
+      });
+      recordings.handleRemoteUpdate('rec-1');
+      await vi.advanceTimersByTimeAsync(0);
+      expect(recordings.selectedRecording).toBeNull();
+    } finally {
+      errSpy.mockRestore();
+    }
+  });
 });
 
 // ── startBackgroundSync ─────────────────────────────────────────────────────
