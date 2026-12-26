@@ -13,17 +13,22 @@
 //! | [`diar_refine`] | TPST-verified local-LLM diarization seam cleanup and conservative clinical role tagging. |
 //! | [`soap_generator`] | SOAP note system/user prompts and AI-output post-processing. |
 //! | [`document_generator`] | Prompt builders for referrals, letters, and synopses. |
+//! | [`peer_discussion`] | Prompt builder for colleague/peer clinical discussion notes. |
+//! | [`ocr`] | Vision-model OCR invocation, PDF/image ingestion, and echo-artifact cleaning. |
 //! | [`prompt_resolver`] | `{key}` placeholder substitution in user-editable templates. |
 //! | [`specialty`] | Specialty prompt packs: manifest schema, loader, and the locked safety block. |
 //! | [`sanitize`] | Shared prompt-injection filter for user-supplied prompt text. |
+//! | [`transcript_markers`] | Shared speaker attribution markers and prompt attribution legend. |
+//! | [`transcript_post`] | Post-decode repetition filters, hallucination guard, and SRT speaker formatting. |
 //! | [`vocabulary_corrector`] | Word-boundary-aware find-and-replace for medical abbreviations. |
-//! | [`edit_distance`] | Word-level Levenshtein distance and ratio. |
+//! | [`edit_distance`] | Word-level Levenshtein distance (exact and Ukkonen-banded) and ratio. |
 //!
 //! # Error Handling
 //!
-//! All fallible operations return [`ProcessingResult<T>`], a convenience alias
-//! for `Result<T, [`ProcessingError`]>`. The error enum covers pipeline failures,
-//! generation failures, STT failures, database failures, and cancellation.
+//! [`ProcessingError`] and [`ProcessingResult<T>`] provide shared processing
+//! error vocabulary types for orchestration callers. Individual submodules
+//! return either pure transforms or domain-specific error types (such as
+//! `specialty::PackError`, `diar_refine::RefineError`, or `medical_core::error::AppError`).
 //!
 //! # Critical Constraint: SOAP Prompt Precision
 //!
@@ -81,6 +86,4 @@ pub enum ProcessingError {
 }
 
 /// Convenience alias: `Result<T, ProcessingError>`.
-///
-/// All public fallible functions in this crate return this type.
 pub type ProcessingResult<T> = Result<T, ProcessingError>;

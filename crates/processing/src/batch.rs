@@ -49,14 +49,20 @@ pub struct BatchJob {
 }
 
 impl BatchJob {
-    /// Create a new batch job in the `Queued` (pending) state.
+    /// Create a new batch job. Non-empty batches start in `Queued`; an empty
+    /// batch (`recording_ids.is_empty()`) is immediately `Completed`.
     pub fn new(recording_ids: Vec<Uuid>, config: PipelineConfig) -> Self {
         let total_count = recording_ids.len();
+        let status = if total_count == 0 {
+            BatchState::Completed
+        } else {
+            BatchState::Queued
+        };
         Self {
             id: Uuid::new_v4(),
             recording_ids,
             config,
-            status: BatchState::Queued,
+            status,
             total_count,
             completed_count: 0,
             failed_count: 0,
@@ -68,14 +74,22 @@ impl BatchJob {
     // Progress mutators
     // ------------------------------------------------------------------
 
-    /// Record one successful recording.
+    /// Record one successful recording. No-op once [`is_done`] is true so
+    /// over-counting cannot push progress past `1.0` or mutate terminal state.
     pub fn record_success(&mut self) {
+        if self.is_done() {
+            return;
+        }
         self.completed_count += 1;
         self.update_status();
     }
 
-    /// Record one failed recording.
+    /// Record one failed recording. No-op once [`is_done`] is true so
+    /// over-counting cannot flip a `Completed` batch to `Failed`.
     pub fn record_failure(&mut self) {
+        if self.is_done() {
+            return;
+        }
         self.failed_count += 1;
         self.update_status();
     }
@@ -86,15 +100,16 @@ impl BatchJob {
 
     /// Returns `true` when every recording has been processed (success or failure).
     pub fn is_done(&self) -> bool {
-        self.completed_count + self.failed_count >= self.total_count
+        self.completed_count.saturating_add(self.failed_count) >= self.total_count
     }
 
-    /// Returns progress as a fraction in `[0.0, 1.0]`.
+    /// Returns progress as a fraction clamped to `[0.0, 1.0]`.
     pub fn progress_percent(&self) -> f64 {
         if self.total_count == 0 {
             return 1.0;
         }
-        (self.completed_count + self.failed_count) as f64 / self.total_count as f64
+        let processed = self.completed_count.saturating_add(self.failed_count);
+        (processed as f64 / self.total_count as f64).clamp(0.0, 1.0)
     }
 
     // ------------------------------------------------------------------
@@ -107,11 +122,8 @@ impl BatchJob {
             self.status = BatchState::Running;
         } else if self.failed_count == 0 {
             self.status = BatchState::Completed;
-        } else if self.completed_count == 0 {
-            // All recordings failed.
-            self.status = BatchState::Failed;
         } else {
-            // Mixed: some succeeded, some failed — treated as Failed with partial data.
+            // All failed, or mixed success/failure — reported as Failed.
             // (The processing type set does not define a PartiallyCompleted variant.)
             self.status = BatchState::Failed;
         }
@@ -195,13 +207,38 @@ mod tests {
 
     #[test]
     fn empty_batch() {
-        let job = BatchJob::new(vec![], PipelineConfig::default());
+        let mut job = BatchJob::new(vec![], PipelineConfig::default());
 
         assert_eq!(job.total_count, 0);
         assert!(job.is_done());
-        // Empty batch is trivially complete.
+        // Empty batch is immediately complete.
         assert!((job.progress_percent() - 1.0).abs() < f64::EPSILON);
-        // Status starts as Queued; update_status is not called until record_* is invoked.
-        assert_eq!(job.status, BatchState::Queued);
+        assert_eq!(job.status, BatchState::Completed);
+
+        // Over-counting on an already-complete empty batch is a no-op.
+        job.record_failure();
+        assert_eq!(job.failed_count, 0);
+        assert_eq!(job.status, BatchState::Completed);
+    }
+
+    #[test]
+    fn over_counting_is_ignored_and_progress_clamps() {
+        let mut job = BatchJob::new(make_ids(2), PipelineConfig::default());
+        job.record_success();
+        job.record_success();
+        assert_eq!(job.status, BatchState::Completed);
+        assert!((job.progress_percent() - 1.0).abs() < f64::EPSILON);
+
+        // Extra calls after completion must not flip status or exceed 1.0.
+        job.record_failure();
+        job.record_success();
+        assert_eq!(job.completed_count, 2);
+        assert_eq!(job.failed_count, 0);
+        assert_eq!(job.status, BatchState::Completed);
+        assert!((job.progress_percent() - 1.0).abs() < f64::EPSILON);
+
+        // Even if deserialized with corrupted counts, progress_percent stays clamped.
+        job.completed_count = 5;
+        assert!((job.progress_percent() - 1.0).abs() < f64::EPSILON);
     }
 }

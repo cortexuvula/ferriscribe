@@ -44,6 +44,38 @@ fn parse_vocabulary_uuid(id: &str) -> AppResult<Uuid> {
     Uuid::parse_str(id).map_err(|e| AppError::Other(format!("Invalid ID: {e}")))
 }
 
+/// Validate and normalize a vocabulary entry's `find_text` and `replacement`:
+/// - `find_text` is trimmed and rejected if empty/whitespace-only (preventing
+///   malformed `\B \B` rules).
+/// - `replacement` is trimmed and any `\r\n`, `\r`, or blank lines (`\n\n+`
+///   including whitespace-only separator lines) are collapsed so substitutions
+///   cannot inject paragraph breaks that split `TranscriptView` speaker blocks.
+fn normalize_vocabulary_inputs(find_text: &str, replacement: &str) -> AppResult<(String, String)> {
+    let clean_find = find_text.trim();
+    if clean_find.is_empty() {
+        return Err(AppError::InvalidInput(
+            "Vocabulary find text cannot be empty".to_string(),
+        ));
+    }
+    Ok((clean_find.to_string(), sanitize_replacement(replacement)))
+}
+
+fn sanitize_replacement(raw: &str) -> String {
+    let normalized = raw.replace("\r\n", "\n").replace('\r', "\n");
+    let mut out = String::with_capacity(normalized.len());
+    for line in normalized.split('\n') {
+        let trimmed = line.trim();
+        if trimmed.is_empty() {
+            continue;
+        }
+        if !out.is_empty() {
+            out.push('\n');
+        }
+        out.push_str(trimmed);
+    }
+    out
+}
+
 #[derive(Deserialize)]
 #[serde(untagged)]
 enum ImportFile {
@@ -80,7 +112,7 @@ fn parse_import_vocabulary_json(
         .map(|e| VocabularyEntry {
             id: Uuid::new_v4(),
             find_text: e.find_text.trim().to_string(),
-            replacement: e.replacement.trim().to_string(),
+            replacement: sanitize_replacement(&e.replacement),
             category: VocabularyCategory::from_str(&e.category.unwrap_or_default()),
             case_sensitive: e.case_sensitive.unwrap_or(false),
             priority: e.priority.unwrap_or(0),
@@ -149,6 +181,7 @@ pub async fn add_vocabulary_entry(
     priority: Option<i32>,
     enabled: Option<bool>,
 ) -> AppResult<VocabularyEntry> {
+    let (find_text, replacement) = normalize_vocabulary_inputs(&find_text, &replacement)?;
     if let Some((conn, bearer)) = paired_vocab_target(&state.pairing_cache).await {
         let remote = VocabRemote::from(&conn, Some(bearer), state.http_client.clone())
             .ok_or_else(|| AppError::Other("paired vocab target unavailable".into()))?;
@@ -207,6 +240,7 @@ pub async fn update_vocabulary_entry(
     enabled: Option<bool>,
 ) -> AppResult<VocabularyEntry> {
     let uuid = parse_vocabulary_uuid(&id)?;
+    let (find_text, replacement) = normalize_vocabulary_inputs(&find_text, &replacement)?;
     if let Some((conn, bearer)) = paired_vocab_target(&state.pairing_cache).await {
         let remote = VocabRemote::from(&conn, Some(bearer), state.http_client.clone())
             .ok_or_else(|| AppError::Other("paired vocab target unavailable".into()))?;
@@ -428,6 +462,28 @@ mod tests {
             err.to_string().contains("Invalid ID:"),
             "unexpected error: {err}"
         );
+    }
+
+    #[test]
+    fn normalize_vocabulary_inputs_rejects_blank_find_and_strips_blank_lines() {
+        assert!(matches!(
+            normalize_vocabulary_inputs("   ", "replacement"),
+            Err(AppError::InvalidInput(_))
+        ));
+        assert!(matches!(
+            normalize_vocabulary_inputs("", "replacement"),
+            Err(AppError::InvalidInput(_))
+        ));
+
+        let (find, repl) =
+            normalize_vocabulary_inputs("  htn  ", "  hypertension\n\n  high BP  ").unwrap();
+        assert_eq!(find, "htn");
+        assert_eq!(repl, "hypertension\nhigh BP");
+        assert!(!repl.contains("\n\n"));
+
+        let (_, repl_crlf) =
+            normalize_vocabulary_inputs("dm", "line1\r\n   \r\nline2\r\rline3").unwrap();
+        assert_eq!(repl_crlf, "line1\nline2\nline3");
     }
 
     #[test]

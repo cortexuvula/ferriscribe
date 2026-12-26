@@ -17,7 +17,7 @@
 //!   and counted.
 
 use std::borrow::Cow;
-use std::collections::{HashMap, HashSet};
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::sync::{Arc, LazyLock, Mutex};
 
 use regex::Regex;
@@ -59,6 +59,13 @@ const REGEX_CACHE_CAP: usize = 1024;
 static WORD_CHAR_RE: LazyLock<Regex> =
     LazyLock::new(|| Regex::new(r"^\w$").expect("valid word-char regex"));
 
+/// Returns `true` when `ch` matches `\w` under the same Unicode definition as
+/// the compiled vocabulary regexes.
+fn is_word_char(ch: char) -> bool {
+    let mut buf = [0u8; 4];
+    WORD_CHAR_RE.is_match(ch.encode_utf8(&mut buf))
+}
+
 /// Choose the zero-width boundary anchor for an edge character of `find_text`:
 /// - `\b` when the edge char is a word character (`\w`), preventing matches
 ///   adjacent to another word character.
@@ -66,18 +73,31 @@ static WORD_CHAR_RE: LazyLock<Regex> =
 ///   or `+` in `+ve`), which holds iff the outside neighbor is also non-word
 ///   (whitespace, punctuation, or start/end of string) and never a word char.
 fn edge_boundary(ch: char) -> &'static str {
-    let mut buf = [0u8; 4];
-    if WORD_CHAR_RE.is_match(ch.encode_utf8(&mut buf)) {
-        r"\b"
-    } else {
-        r"\B"
+    if is_word_char(ch) { r"\b" } else { r"\B" }
+}
+
+/// Returns `true` when `match_start` is immediately preceded by
+/// `<word-char>['’]` (e.g. `I'm`, `we'll`, `you’re`, `patient's`), so
+/// `\w`-starting rules do not corrupt English contractions or possessives.
+fn is_contraction_suffix(text: &str, match_start: usize) -> bool {
+    let mut chars = text[..match_start].chars().rev();
+    let Some(prev) = chars.next() else {
+        return false;
+    };
+    if prev != '\'' && prev != '\u{2019}' {
+        return false;
     }
+    let Some(before_apos) = chars.next() else {
+        return false;
+    };
+    is_word_char(before_apos)
 }
 
 fn compile_entry_regex(find_text: &str, case_sensitive: bool) -> Option<Regex> {
-    let first = find_text.chars().next()?;
-    let last = find_text.chars().next_back()?;
-    let escaped = regex::escape(find_text);
+    let trimmed = find_text.trim();
+    let first = trimmed.chars().next()?;
+    let last = trimmed.chars().next_back()?;
+    let escaped = regex::escape(trimmed);
     let lead = edge_boundary(first);
     let trail = edge_boundary(last);
     let flags = if case_sensitive { "" } else { "(?i)" };
@@ -86,57 +106,81 @@ fn compile_entry_regex(find_text: &str, case_sensitive: bool) -> Option<Regex> {
 
 /// Pre-sorted, regex-compiled vocabulary rule ready for repeated application
 /// across many transcript segments without re-sorting or re-locking the cache.
+#[derive(Clone)]
 struct CompiledRule<'a> {
     entry: &'a VocabularyEntry,
     regex: Arc<Regex>,
+    starts_with_word_char: bool,
 }
 
-/// Filter to enabled non-empty entries, sort by priority (desc) then match
-/// length (desc), and resolve each rule's `Arc<Regex>` under a single lock
-/// acquisition.
+/// Filter to enabled non-blank entries, sort deterministically by priority
+/// (desc), character count (desc), byte length (desc), text (asc), case
+/// sensitivity, and ID, and resolve each rule's `Arc<Regex>` under a single
+/// lock acquisition.
 fn prepare_rules(entries: &[VocabularyEntry]) -> Vec<CompiledRule<'_>> {
+    let mut cache = REGEX_CACHE
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner());
+    prepare_rules_with_cache(entries, &mut cache)
+}
+
+fn prepare_rules_with_cache<'a>(
+    entries: &'a [VocabularyEntry],
+    cache: &mut RegexCacheBuckets,
+) -> Vec<CompiledRule<'a>> {
     let mut sorted: Vec<&VocabularyEntry> = entries
         .iter()
-        .filter(|e| e.enabled && !e.find_text.is_empty())
+        .filter(|e| e.enabled && !e.find_text.trim().is_empty())
         .collect();
     if sorted.is_empty() {
         return Vec::new();
     }
     sorted.sort_by(|a, b| {
+        let a_trim = a.find_text.trim();
+        let b_trim = b.find_text.trim();
         b.priority
             .cmp(&a.priority)
-            .then_with(|| b.find_text.len().cmp(&a.find_text.len()))
+            .then_with(|| b_trim.chars().count().cmp(&a_trim.chars().count()))
+            .then_with(|| b_trim.len().cmp(&a_trim.len()))
+            .then_with(|| a_trim.cmp(b_trim))
+            .then_with(|| b.case_sensitive.cmp(&a.case_sensitive))
+            .then_with(|| a.id.cmp(&b.id))
     });
 
-    let mut compiled: Vec<CompiledRule<'_>> = Vec::with_capacity(sorted.len());
-    let mut cache = REGEX_CACHE
-        .lock()
-        .unwrap_or_else(|poisoned| poisoned.into_inner());
+    let mut compiled: Vec<CompiledRule<'a>> = Vec::with_capacity(sorted.len());
     for entry in &sorted {
+        let trimmed = entry.find_text.trim();
         let bucket = cache.bucket_mut(entry.case_sensitive);
-        let pattern = if let Some(existing) = bucket.get(entry.find_text.as_str()) {
+        let pattern = if let Some(existing) = bucket.get(trimmed) {
             existing.clone()
         } else {
-            let created = compile_entry_regex(&entry.find_text, entry.case_sensitive).map(Arc::new);
-            bucket.insert(entry.find_text.clone(), created.clone());
+            let created = compile_entry_regex(trimmed, entry.case_sensitive).map(Arc::new);
+            bucket.insert(trimmed.to_string(), created.clone());
             created
         };
         if let Some(regex) = pattern {
-            compiled.push(CompiledRule { entry, regex });
+            let starts_with_word_char = trimmed.chars().next().is_some_and(is_word_char);
+            compiled.push(CompiledRule {
+                entry,
+                regex,
+                starts_with_word_char,
+            });
         }
     }
-    // Bound growth: trim entries outside the current working set in O(C + E)
-    // using borrowed `&str` sets (zero key allocations).
-    if cache.len() > REGEX_CACHE_CAP {
+    // Bound growth without thrashing when the active vocabulary exceeds
+    // REGEX_CACHE_CAP: allow at least 2x the active working set before evicting
+    // stale entries outside the current working set.
+    let eviction_cap = REGEX_CACHE_CAP.max(sorted.len().saturating_mul(2));
+    if cache.len() > eviction_cap {
         let active_cs: HashSet<&str> = sorted
             .iter()
             .filter(|e| e.case_sensitive)
-            .map(|e| e.find_text.as_str())
+            .map(|e| e.find_text.trim())
             .collect();
         let active_ci: HashSet<&str> = sorted
             .iter()
             .filter(|e| !e.case_sensitive)
-            .map(|e| e.find_text.as_str())
+            .map(|e| e.find_text.trim())
             .collect();
         cache
             .case_sensitive
@@ -148,52 +192,97 @@ fn prepare_rules(entries: &[VocabularyEntry]) -> Vec<CompiledRule<'_>> {
     compiled
 }
 
-/// Single-pass count + literal replacement (equivalent to `NoExpand`,
-/// preserving `$` literally). Returns `Cow::Borrowed(text)` with count `0`
-/// when no match is found, avoiding any allocation on non-matching rules.
-fn replace_all_counted<'a>(re: &Regex, text: &'a str, replacement: &str) -> (Cow<'a, str>, u32) {
-    let mut it = re.find_iter(text);
-    let Some(first) = it.next() else {
-        return (Cow::Borrowed(text), 0);
-    };
-    let mut out = String::with_capacity(text.len());
-    out.push_str(&text[..first.start()]);
-    out.push_str(replacement);
-    let mut last_end = first.end();
-    let mut count = 1u32;
-    for m in it {
-        count += 1;
-        out.push_str(&text[last_end..m.start()]);
-        out.push_str(replacement);
-        last_end = m.end();
+/// Match all rules against the *original* `text` in priority order, resolve
+/// overlapping spans in favor of higher-priority rules, guard contraction
+/// boundaries, and splice all accepted replacements into a single output
+/// buffer (preserving `$` literally — no `Regex` expansion).
+///
+/// Matching against the original text eliminates cascading re-substitution
+/// (e.g. `b.i.d.` → `twice daily` → `twice once daily`) and returns
+/// `Cow::Borrowed(text)` with zero allocations when nothing matches.
+fn apply_rules_single_pass<'a>(
+    text: &'a str,
+    rules: &[CompiledRule<'_>],
+) -> (Cow<'a, str>, Vec<(usize, u32)>, u32) {
+    if text.is_empty() || rules.is_empty() {
+        return (Cow::Borrowed(text), Vec::new(), 0);
     }
-    out.push_str(&text[last_end..]);
-    (Cow::Owned(out), count)
+
+    // Non-overlapping accepted spans keyed by `start` -> `(end, rule_idx)`.
+    let mut accepted: BTreeMap<usize, (usize, usize)> = BTreeMap::new();
+    let mut per_rule_counts = vec![0u32; rules.len()];
+
+    for (rule_idx, rule) in rules.iter().enumerate() {
+        for m in rule.regex.find_iter(text) {
+            if rule.starts_with_word_char && is_contraction_suffix(text, m.start()) {
+                continue;
+            }
+            let start = m.start();
+            let end = m.end();
+            // Reject if overlapping any previously accepted higher-priority span.
+            if accepted
+                .range(..=start)
+                .next_back()
+                .is_some_and(|(_, &(prev_end, _))| prev_end > start)
+            {
+                continue;
+            }
+            if accepted
+                .range(start..)
+                .next()
+                .is_some_and(|(&next_start, _)| next_start < end)
+            {
+                continue;
+            }
+            accepted.insert(start, (end, rule_idx));
+            per_rule_counts[rule_idx] += 1;
+        }
+    }
+
+    if accepted.is_empty() {
+        return (Cow::Borrowed(text), Vec::new(), 0);
+    }
+
+    let mut out = String::with_capacity(text.len());
+    let mut cursor = 0usize;
+    let mut total = 0u32;
+    for (start, (end, rule_idx)) in accepted {
+        out.push_str(&text[cursor..start]);
+        out.push_str(&rules[rule_idx].entry.replacement);
+        cursor = end;
+        total += 1;
+    }
+    out.push_str(&text[cursor..]);
+
+    let applied_counts: Vec<(usize, u32)> = per_rule_counts
+        .into_iter()
+        .enumerate()
+        .filter(|(_, count)| *count > 0)
+        .collect();
+
+    for &(rule_idx, count) in &applied_counts {
+        let entry = rules[rule_idx].entry;
+        // PHI: find/replace pairs are often patient names — log
+        // count + category + lengths only.
+        debug!(
+            category = ?entry.category,
+            count,
+            find_len = entry.find_text.len(),
+            replacement_len = entry.replacement.len(),
+            "Applied vocabulary correction"
+        );
+    }
+
+    (Cow::Owned(out), applied_counts, total)
 }
 
-/// Apply pre-compiled rules in place to a mutable `String`, skipping
-/// `original_text` and `AppliedCorrection` allocations (used on the
-/// transcription hot path where only corrected text and total count are used).
+/// Apply pre-compiled rules in place to a mutable `String` in a single
+/// non-cascading pass, skipping `original_text` and `AppliedCorrection`
+/// allocations.
 fn apply_rules_in_place(text: &mut String, rules: &[CompiledRule<'_>]) -> u32 {
-    if text.is_empty() || rules.is_empty() {
-        return 0;
-    }
-    let mut total = 0u32;
-    for rule in rules {
-        let (replaced, count) = replace_all_counted(&rule.regex, text, &rule.entry.replacement);
-        if count > 0 {
-            *text = replaced.into_owned();
-            total += count;
-            // PHI: find/replace pairs are often patient names — log
-            // count + category + lengths only.
-            debug!(
-                category = ?rule.entry.category,
-                count,
-                find_len = rule.entry.find_text.len(),
-                replacement_len = rule.entry.replacement.len(),
-                "Applied vocabulary correction"
-            );
-        }
+    let (replaced, _, total) = apply_rules_single_pass(text, rules);
+    if let Cow::Owned(updated) = replaced {
+        *text = updated;
     }
     total
 }
@@ -206,13 +295,16 @@ fn apply_rules_in_place(text: &mut String, rules: &[CompiledRule<'_>]) -> u32 {
 /// # Behaviour
 ///
 /// - Empty text or empty entries → returns the input unchanged.
-/// - Entries are sorted by priority (desc) then match length (desc) before
-///   application, so "dm type 2" matches before "dm" at the same priority.
-/// - Matching uses word boundaries (`\b...\b`) — "washington" does not match
-///   an entry for "washing".
+/// - Entries are sorted deterministically by priority (desc), character length
+///   (desc), byte length (desc), text, case sensitivity, and ID before matching.
+/// - All rules match against the original text and splice once in a single pass,
+///   so higher-priority replacements are never re-substituted by lower-priority
+///   rules.
+/// - Matching uses word boundaries (`\b...\b` / `\B...\B`) and guards against
+///   matching `\w`-starting rules inside English contractions (`I'm`, `we'll`).
 /// - Regex patterns are compiled once per `(find_text, case_sensitive)` pair
 ///   and cached across calls.
-/// - Entries with `enabled = false` are skipped.
+/// - Entries with `enabled = false` or blank `find_text` are skipped.
 pub fn apply_corrections(text: &str, entries: &[VocabularyEntry]) -> CorrectionResult {
     if text.is_empty() || entries.is_empty() {
         return CorrectionResult {
@@ -233,34 +325,19 @@ pub fn apply_corrections(text: &str, entries: &[VocabularyEntry]) -> CorrectionR
         };
     }
 
-    let mut corrected = Cow::Borrowed(text);
-    let mut applied = Vec::new();
-    let mut total = 0u32;
-
-    for rule in &rules {
-        let (replaced, count) =
-            replace_all_counted(&rule.regex, corrected.as_ref(), &rule.entry.replacement);
-        if count > 0 {
-            corrected = Cow::Owned(replaced.into_owned());
-            total += count;
-            applied.push(AppliedCorrection {
-                find_text: rule.entry.find_text.clone(),
-                replacement: rule.entry.replacement.clone(),
-                category: rule.entry.category.clone(),
+    let (corrected, applied_counts, total) = apply_rules_single_pass(text, &rules);
+    let applied: Vec<AppliedCorrection> = applied_counts
+        .into_iter()
+        .map(|(rule_idx, count)| {
+            let entry = rules[rule_idx].entry;
+            AppliedCorrection {
+                find_text: entry.find_text.clone(),
+                replacement: entry.replacement.clone(),
+                category: entry.category.clone(),
                 count,
-            });
-            // PHI: find/replace pairs are often patient names — log
-            // count + category + lengths only, mirroring the adjacent
-            // info!(total_replacements = …) summary.
-            debug!(
-                category = ?rule.entry.category,
-                count,
-                find_len = rule.entry.find_text.len(),
-                replacement_len = rule.entry.replacement.len(),
-                "Applied vocabulary correction"
-            );
-        }
-    }
+            }
+        })
+        .collect();
 
     if total > 0 {
         info!(total_replacements = total, "Vocabulary corrections applied");
@@ -274,20 +351,15 @@ pub fn apply_corrections(text: &str, entries: &[VocabularyEntry]) -> CorrectionR
     }
 }
 
-/// Apply corrections to BOTH representations of a transcript: every
-/// segment's text AND the flat `text` field.
+/// Apply corrections consistently to a [`Transcript`].
 ///
 /// Rules are sorted and resolved from the regex cache ONCE for the entire
-/// transcript (rather than per segment), and segments are updated in place
-/// without allocating discarded `original_text` or `AppliedCorrection` records.
-///
-/// The stored/displayed transcript is rebuilt from segments when any
-/// speaker label exists, and from the flat `text` otherwise — so
-/// correcting only one representation silently discards every correction
-/// whenever the other is the one stored (the no-speaker case: diarization
-/// off, or it detected no speakers). Returns total replacements across
-/// both representations (informational only — they cover the same audio,
-/// so a word corrected in both counts twice).
+/// transcript. When segments carry text, rules are prefiltered once against
+/// the joined segment text, applied in place to each segment (preserving
+/// speaker labels and segment boundaries), and `transcript.text` is derived
+/// from the updated segments when any replacement occurs — preventing
+/// double-counting or divergence between `segments` and `transcript.text`.
+/// When `segments` are absent/empty, rules apply directly to `transcript.text`.
 pub fn apply_to_transcript(transcript: &mut Transcript, entries: &[VocabularyEntry]) -> u32 {
     if entries.is_empty() {
         return 0;
@@ -297,13 +369,61 @@ pub fn apply_to_transcript(transcript: &mut Transcript, entries: &[VocabularyEnt
         return 0;
     }
 
-    let mut total: u32 = 0;
-    for seg in transcript.segments.iter_mut() {
-        total += apply_rules_in_place(&mut seg.text, &rules);
-    }
-    if !transcript.text.is_empty() {
-        total += apply_rules_in_place(&mut transcript.text, &rules);
-    }
+    let has_segment_text = transcript.segments.iter().any(|s| !s.text.is_empty());
+    let total = if !has_segment_text {
+        apply_rules_in_place(&mut transcript.text, &rules)
+    } else {
+        // Prefilter once across all segments (joined by `\n`, a neutral `\W`
+        // boundary for both `\b` and `\B`) so multi-segment transcripts with
+        // large vocabularies only evaluate rules that actually appear.
+        let filtered: Vec<CompiledRule<'_>>;
+        let active_rules: &[CompiledRule<'_>] = if transcript.segments.len() > 1 {
+            let total_len: usize = transcript
+                .segments
+                .iter()
+                .map(|s| s.text.len().saturating_add(1))
+                .sum();
+            let mut combined = String::with_capacity(total_len);
+            for (idx, seg) in transcript.segments.iter().enumerate() {
+                if idx > 0 {
+                    combined.push('\n');
+                }
+                combined.push_str(&seg.text);
+            }
+            filtered = rules
+                .iter()
+                .filter(|r| r.regex.is_match(&combined))
+                .cloned()
+                .collect();
+            &filtered
+        } else {
+            &rules
+        };
+
+        let mut seg_total = 0u32;
+        for seg in transcript.segments.iter_mut() {
+            seg_total += apply_rules_in_place(&mut seg.text, active_rules);
+        }
+        if seg_total > 0 {
+            if crate::transcript_post::is_cohere_transcript(transcript) {
+                transcript.text = transcript
+                    .segments
+                    .iter()
+                    .map(|s| s.text.as_str())
+                    .collect();
+            } else {
+                transcript.text = transcript
+                    .segments
+                    .iter()
+                    .map(|s| s.text.trim())
+                    .filter(|s| !s.is_empty())
+                    .collect::<Vec<_>>()
+                    .join(" ");
+            }
+        }
+        seg_total
+    };
+
     if total > 0 {
         info!(total_replacements = total, "Vocabulary corrections applied");
     }
@@ -498,7 +618,7 @@ mod tests {
             ],
         );
         let total = apply_to_transcript(&mut t, &entries);
-        assert_eq!(total, 4, "two occurrences in each representation");
+        assert_eq!(total, 2, "two occurrences counted once across derived text");
         assert_eq!(
             t.text,
             "I will do that and call MOA on Monday. I'll book an appointment with MOA."
@@ -659,33 +779,116 @@ mod tests {
                 .collect(),
         );
         let total = apply_to_transcript(&mut transcript, &entries);
-        // 1 ("dm type 2") + 1 ("dm") + 2 ("copay") = 4 in segments, + 4 in flat = 8.
-        assert_eq!(total, 8);
+        // 1 ("dm type 2") + 1 ("dm") + 2 ("copay") = 4 (no double counting).
+        assert_eq!(total, 4);
         let actual_segs: Vec<String> = transcript.segments.iter().map(|s| s.text.clone()).collect();
         assert_eq!(actual_segs, expected_segs);
         assert_eq!(transcript.text, expected_flat);
     }
 
     #[test]
+    fn single_pass_prevents_cascading_resubstitution() {
+        let entries = vec![
+            entry("b.i.d.", "twice daily"),
+            entry("daily", "once daily"),
+            entry("Dr. Smith", "Dr. John Smith"),
+            entry("Dr.", "Doctor"),
+            entry("c diff", "C. difficile"),
+            entry("C.", "Celsius"),
+        ];
+        let result = apply_corrections(
+            "Dr. Smith prescribed amoxicillin 500 mg b.i.d. for c diff; monitor daily.",
+            &entries,
+        );
+        assert_eq!(
+            result.corrected_text,
+            "Dr. John Smith prescribed amoxicillin 500 mg twice daily for C. difficile; monitor once daily."
+        );
+        assert_eq!(result.total_replacements, 4);
+    }
+
+    #[test]
+    fn contraction_boundary_guard_preserves_contractions_and_possessives() {
+        let entries = vec![
+            entry("m", "male"),
+            entry("d", "day"),
+            entry("ll", "lower lobe"),
+            entry("re", "regarding"),
+            entry("s", "seconds"),
+            entry("htn", "hypertension"),
+        ];
+        let result = apply_corrections(
+            "I'm sure we'll check you’re fine, patient's 'htn' and m 45.",
+            &entries,
+        );
+        assert_eq!(
+            result.corrected_text,
+            "I'm sure we'll check you’re fine, patient's 'hypertension' and male 45."
+        );
+        assert_eq!(result.total_replacements, 2);
+    }
+
+    #[test]
+    fn whitespace_only_and_padded_find_text_handled_safely() {
+        let entries = vec![entry("   ", "NOPE"), entry("  htn  ", "hypertension")];
+        let result = apply_corrections("patient has htn today", &entries);
+        assert_eq!(result.corrected_text, "patient has hypertension today");
+        assert_eq!(result.total_replacements, 1);
+    }
+
+    #[test]
+    fn apply_to_transcript_preserves_cohere_spacing_and_no_divergence() {
+        let entries = vec![entry("htn", "hypertension"), entry("dm type 2", "T2DM")];
+        let mut t = transcript_with(
+            "Patient has htn and dm type 2.",
+            vec![
+                segment("Patient has htn ", Some("Speaker 1")),
+                segment("and dm ", Some("Speaker 1")),
+                segment("type 2.", Some("Speaker 2")),
+            ],
+        );
+        t.provider = "cohere-local".to_string();
+        let total = apply_to_transcript(&mut t, &entries);
+        assert_eq!(total, 1);
+        assert_eq!(t.segments[0].text, "Patient has hypertension ");
+        assert_eq!(t.segments[1].text, "and dm ");
+        assert_eq!(t.segments[2].text, "type 2.");
+        // Derived flat text stays consistent with segments (no cross-segment
+        // divergence where flat says "T2DM" while segments say "dm" / "type 2").
+        assert_eq!(t.text, "Patient has hypertension and dm type 2.");
+    }
+
+    #[test]
+    fn char_length_sorting_prefers_longer_unicode_phrase() {
+        // "café" is 4 chars (5 bytes), "abcd" is 4 chars (4 bytes), "caféx" is 5 chars.
+        let e_short = entry("café", "SHORT");
+        let e_long = entry("café au", "LONG");
+        let result = apply_corrections("café au lait", &[e_short, e_long]);
+        assert_eq!(result.corrected_text, "LONG lait");
+    }
+
+    #[test]
     fn regex_cache_eviction_retains_working_set_above_cap() {
-        let _guard = CACHE_TEST_LOCK
-            .lock()
-            .unwrap_or_else(|poisoned| poisoned.into_inner());
-        // Insert > REGEX_CACHE_CAP unique entries to exercise the HashSet-based
-        // retain path and verify the active working set remains intact.
+        // Use an isolated cache bucket so parallel unit tests calling
+        // `prepare_rules` with tiny vocabularies cannot race on the global
+        // cache between assertions.
+        let mut cache = RegexCacheBuckets::default();
+
+        // Insert > REGEX_CACHE_CAP unique entries — cache must not thrash
+        // while the active working set stays within 2x working-set cap.
         let batch: Vec<VocabularyEntry> = (0..(REGEX_CACHE_CAP + 32))
             .map(|i| entry(&format!("evict_probe_term_{i}"), "replaced"))
             .collect();
-        let rules = prepare_rules(&batch);
-        assert_eq!(rules.len(), batch.len());
+        let rules_first = prepare_rules_with_cache(&batch, &mut cache);
+        let rules_second = prepare_rules_with_cache(&batch, &mut cache);
+        assert_eq!(rules_first.len(), batch.len());
+        assert_eq!(cache.len(), batch.len());
+        assert!(Arc::ptr_eq(&rules_first[0].regex, &rules_second[0].regex));
 
         // Subsequent small working set trims the cache back down to <= cap.
         let small = vec![entry("evict_probe_term_0", "replaced")];
-        let kept = prepare_rules(&small);
+        let kept = prepare_rules_with_cache(&small, &mut cache);
         assert_eq!(kept.len(), 1);
-        let cache = REGEX_CACHE
-            .lock()
-            .unwrap_or_else(|poisoned| poisoned.into_inner());
         assert!(cache.len() <= REGEX_CACHE_CAP);
         assert!(cache.case_insensitive.contains_key("evict_probe_term_0"));
     }
