@@ -49,11 +49,15 @@ use crate::diarization::{
     EXPECTED_SAMPLE_RATE, ExitRearmOnDrop, FRAME_SIZE, FRAME_START, HOP_FRAMES, HOP_SAMPLES,
     MIN_CLEAN_EMBED_S, MIN_SEAM_OVERLAP_FRAMES, MIN_TURN_S, NUM_LOCAL_SPEAKERS, OVERLAP_FRAMES,
     SEAM_IN_NEXT, SEAM_IN_PREV, SEGMENTATION_CHANNELS, SEGMENTATION_FRAMES, SILENCE_CLOSE_FRAMES,
-    SLOT_CHANGE_FRAMES, SpeakerTurn, SpeechSegment, assemble_turns, build_cannot_link_pairs,
-    cluster_speakers_ahc, decode_powerset_class, l2_normalize, match_overlap_tracks,
-    push_clean_range, resolve_community1_app_data_dir, resolve_legacy_pyannote_paths,
+    SLOT_CHANGE_FRAMES, SpeakerTurn, SpeechSegment, argmax_powerset_logits, assemble_turns,
+    build_cannot_link_pairs, cluster_speakers_ahc, decode_powerset_class, l2_normalize,
+    match_overlap_tracks, push_clean_range, resolve_community1_app_data_dir,
+    resolve_legacy_pyannote_paths,
 };
-use crate::vbx::{PldaModel, VbxConfig, ahc_cluster, ahc_labels_to_soft_posteriors, vbx_cluster};
+use crate::vbx::{
+    PldaModel, VbxConfig, ahc_cluster, ahc_labels_to_soft_posteriors, select_vbx_natural_columns,
+    vbx_cluster,
+};
 
 /// Target sample rate for all diarization engines (16 kHz mono).
 pub const TARGET_SAMPLE_RATE: u32 = EXPECTED_SAMPLE_RATE;
@@ -61,14 +65,20 @@ pub const TARGET_SAMPLE_RATE: u32 = EXPECTED_SAMPLE_RATE;
 /// Sliding window size in 16 kHz samples (10.0 s = 640 KB of `f32`).
 pub const WINDOW_SAMPLES: usize = (TARGET_SAMPLE_RATE as usize) * 10;
 
-/// Minimum streaming RMS required to trust live diarization output.
+/// Minimum loudest 1-second window RMS required to trust live diarization output.
 ///
-/// Below `0.01`, the offline STT preprocessing pipeline's `boost_quiet_audio`
-/// applies `>2x` gain before segmentation, which can alter speech/silence
+/// Matches [`crate::audio_prep::boost_quiet_audio`]'s `NORMALIZE_TARGET_RMS` (`0.02`):
+/// below `0.02` peak 1-second window RMS, the offline STT preprocessing pipeline
+/// boosts quiet audio before segmentation, which can alter speech/silence
 /// boundaries — so [`LiveDiarizationSession::finish`] returns
 /// [`StreamingDiarizationOutcome::FallbackNeeded`] and lets offline diarization
-/// run on the boosted audio.
-pub const STREAMING_FALLBACK_MIN_RMS: f32 = 0.01;
+/// run on the boosted audio. Recordings with normal speech separated by long
+/// silent pauses still exceed `0.02` in their active 1-second windows and keep
+/// their live diarization results.
+pub const STREAMING_FALLBACK_MIN_RMS: f32 = 0.02;
+
+/// 1-second RMS window size in 16 kHz samples (matching `audio_prep::loudest_window_rms`).
+const RMS_WINDOW_SAMPLES: usize = TARGET_SAMPLE_RATE as usize;
 
 /// Streaming `community-1` hop duration in seconds (2.0 s = 5x overlap, low
 /// ~1% CPU background budget while preserving Hann overlap-add accuracy).
@@ -125,6 +135,9 @@ struct OnlineResampler {
     resample_in_buf: Vec<f32>,
     /// Reusable single-channel input frame for `rubato::SincFixedIn::process`.
     rubato_in_frame: Vec<Vec<f32>>,
+    /// Fractional input-sample phase accumulator for drift-free linear fallback
+    /// resampling across arbitrary chunk boundaries.
+    linear_phase: f64,
     /// Total mono input samples fed at `source_sample_rate`.
     total_mono_in: usize,
     /// Total 16 kHz output samples emitted (after skipping filter delay).
@@ -172,6 +185,7 @@ impl OnlineResampler {
             mono_scratch: Vec::new(),
             resample_in_buf: Vec::new(),
             rubato_in_frame,
+            linear_phase: 0.0,
             total_mono_in: 0,
             total_out_16k: 0,
         })
@@ -251,16 +265,9 @@ impl OnlineResampler {
                 }
             }
         } else {
-            // Linear fallback for extreme sample rates unsupported by rubato.
-            Self::linear_resample_slice(
-                &self.resample_in_buf,
-                self.source_sample_rate,
-                TARGET_SAMPLE_RATE,
-                out_16k,
-                &mut self.total_out_16k,
-            );
-            self.resample_in_buf.zeroize();
-            self.resample_in_buf.clear();
+            // Drift-free linear fallback with fractional phase accumulator for
+            // extreme sample rates unsupported by rubato.
+            self.linear_resample_buffered(false, out_16k);
         }
     }
 
@@ -278,13 +285,8 @@ impl OnlineResampler {
             // If the entire recording was a tiny tail (< 64 samples), use linear
             // interpolation directly so the 256-tap sinc filter doesn't smear it.
             if self.total_mono_in < 64 && self.total_out_16k == 0 {
-                Self::linear_resample_slice(
-                    &self.resample_in_buf,
-                    self.source_sample_rate,
-                    TARGET_SAMPLE_RATE,
-                    out_16k,
-                    &mut self.total_out_16k,
-                );
+                self.linear_phase = 0.0;
+                self.linear_resample_buffered(true, out_16k);
                 self.zeroize_buffers();
                 return;
             }
@@ -325,13 +327,7 @@ impl OnlineResampler {
                 }
             }
         } else if !self.resample_in_buf.is_empty() {
-            Self::linear_resample_slice(
-                &self.resample_in_buf,
-                self.source_sample_rate,
-                TARGET_SAMPLE_RATE,
-                out_16k,
-                &mut self.total_out_16k,
-            );
+            self.linear_resample_buffered(true, out_16k);
         }
 
         self.zeroize_buffers();
@@ -372,31 +368,63 @@ impl OnlineResampler {
         *total_out += take;
     }
 
-    fn linear_resample_slice(
-        src: &[f32],
-        src_rate: u32,
-        dst_rate: u32,
-        dst: &mut Vec<f32>,
-        total_out: &mut usize,
-    ) {
-        if src.is_empty() {
+    /// Resample `self.resample_in_buf` using a continuous fractional phase
+    /// accumulator (`self.linear_phase`) so arbitrary chunk splits produce
+    /// zero cumulative timestamp drift.
+    fn linear_resample_buffered(&mut self, is_flush: bool, dst: &mut Vec<f32>) {
+        let len = self.resample_in_buf.len();
+        if len == 0 {
             return;
         }
-        let ratio = dst_rate as f64 / src_rate as f64;
-        let out_len = ((src.len() as f64) * ratio).round().max(1.0) as usize;
-        let step = src_rate as f64 / dst_rate as f64;
-        for i in 0..out_len {
-            let pos = i as f64 * step;
-            let idx = (pos.floor() as usize).min(src.len() - 1);
-            let frac = (pos - idx as f64) as f32;
-            let s0 = src[idx];
-            let s1 = src[(idx + 1).min(src.len() - 1)];
-            dst.push(s0 + (s1 - s0) * frac);
+        let step = self.source_sample_rate as f64 / TARGET_SAMPLE_RATE as f64;
+
+        if is_flush {
+            let expected_total = ((self.total_mono_in as f64)
+                * (TARGET_SAMPLE_RATE as f64 / self.source_sample_rate as f64))
+                .round()
+                .max(1.0) as usize;
+            while self.total_out_16k < expected_total && self.linear_phase < len as f64 {
+                let idx = (self.linear_phase.floor() as usize).min(len - 1);
+                let frac = (self.linear_phase - idx as f64).clamp(0.0, 1.0) as f32;
+                let s0 = self.resample_in_buf[idx];
+                let s1 = self.resample_in_buf[(idx + 1).min(len - 1)];
+                dst.push(s0 + (s1 - s0) * frac);
+                self.total_out_16k += 1;
+                self.linear_phase += step;
+            }
+            self.resample_in_buf.zeroize();
+            self.resample_in_buf.clear();
+            self.linear_phase = 0.0;
+            return;
         }
-        *total_out += out_len;
+
+        // While both `idx` and `idx + 1` lie inside `resample_in_buf`, emit
+        // linearly interpolated samples and advance `linear_phase` continuously.
+        while self.linear_phase + 1.0 < len as f64 {
+            let idx = self.linear_phase.floor() as usize;
+            let frac = (self.linear_phase - idx as f64) as f32;
+            let s0 = self.resample_in_buf[idx];
+            let s1 = self.resample_in_buf[idx + 1];
+            dst.push(s0 + (s1 - s0) * frac);
+            self.total_out_16k += 1;
+            self.linear_phase += step;
+        }
+
+        // Evict consumed prefix (retaining at least 1 boundary sample for
+        // smooth cross-chunk interpolation when `linear_phase < len`).
+        let consume = (self.linear_phase.floor() as usize).min(len.saturating_sub(1));
+        if consume > 0 {
+            self.resample_in_buf[..consume].zeroize();
+            self.resample_in_buf.drain(..consume);
+            self.linear_phase -= consume as f64;
+        }
     }
 
     fn zeroize_buffers(&mut self) {
+        if let Some(resampler) = self.resampler.as_mut() {
+            resampler.reset();
+        }
+        self.linear_phase = 0.0;
         self.channel_carry.zeroize();
         self.channel_carry.clear();
         self.mono_scratch.zeroize();
@@ -897,6 +925,7 @@ enum EngineBackend {
     },
     Community1 {
         paths: Community1ModelPaths,
+        plda_model: Box<PldaModel>,
         hop_frames: usize,
         seg_session: Option<Session>,
         emb_session: Option<Session>,
@@ -922,8 +951,15 @@ pub struct LiveDiarizationSession {
     ring_base_sample: usize,
     /// Total 16 kHz samples appended into the ring buffer so far.
     total_samples_16k: usize,
-    /// Running sum of squares over 16 kHz samples for RMS fallback detection.
+    /// Running sum of squares over all 16 kHz samples (diagnostic).
     sum_sq_16k: f64,
+    /// Running sum of squares inside the current 1-second (16,000-sample) window.
+    win_sum_sq_16k: f64,
+    /// Number of samples accumulated in the current 1-second window (`0..16_000`).
+    win_count_16k: usize,
+    /// Maximum completed 1-second window RMS observed so far (matches
+    /// `audio_prep::loudest_window_rms` / `boost_quiet_audio`).
+    max_window_rms_16k: f32,
     /// Peak absolute amplitude observed over 16 kHz samples.
     peak_16k: f32,
     /// Count of dropped audio-tap chunks reported by the caller.
@@ -943,7 +979,9 @@ impl LiveDiarizationSession {
     ///
     /// Auto-selects `pyannote/community-1` when all four artifacts are present
     /// under `models_dir` (accepting either `app_data_dir` or `{app_data_dir}/models`),
-    /// otherwise selects legacy `pyannote-3.0` (`segmentation-3.0 + CAM++`).
+    /// validating and loading [`PldaModel`] upfront so corrupt `.npz` files fail
+    /// fast instead of burning background CPU for an entire visit before failing
+    /// at `finish()`. Otherwise selects legacy `pyannote-3.0` (`segmentation-3.0 + CAM++`).
     ///
     /// ONNX sessions are loaded lazily on the first 10 s window using
     /// `intra_threads = 2` so recording startup is instantaneous.
@@ -958,8 +996,13 @@ impl LiveDiarizationSession {
         let backend = if let Some(c1_root) = resolve_community1_app_data_dir(&models_dir) {
             let paths = Community1ModelPaths::from_app_data_dir(&c1_root);
             let hop_frames = community1::compute_hop_frames(COMMUNITY1_STREAMING_HOP_S)?;
+            let plda_model = Box::new(PldaModel::from_npz_files(
+                &paths.xvec_transform_path,
+                &paths.plda_path,
+            )?);
             EngineBackend::Community1 {
                 paths,
+                plda_model,
                 hop_frames,
                 seg_session: None,
                 emb_session: None,
@@ -984,6 +1027,9 @@ impl LiveDiarizationSession {
             ring_base_sample: 0,
             total_samples_16k: 0,
             sum_sq_16k: 0.0,
+            win_sum_sq_16k: 0.0,
+            win_count_16k: 0,
+            max_window_rms_16k: 0.0,
             peak_16k: 0.0,
             dropped_chunks: 0,
             seg_window_buf: vec![0.0_f32; WINDOW_SAMPLES],
@@ -1020,6 +1066,18 @@ impl LiveDiarizationSession {
         } else {
             (self.sum_sq_16k / self.total_samples_16k as f64).sqrt() as f32
         }
+    }
+
+    /// Loudest 1-second (16,000-sample) window RMS observed across 16 kHz
+    /// samples ingested so far (including any trailing partial window),
+    /// matching [`crate::audio_prep::boost_quiet_audio`].
+    pub fn peak_window_rms(&self) -> f32 {
+        let partial = if self.win_count_16k > 0 {
+            (self.win_sum_sq_16k / self.win_count_16k as f64).sqrt() as f32
+        } else {
+            0.0
+        };
+        self.max_window_rms_16k.max(partial)
     }
 
     /// Maximum absolute sample amplitude observed across 16 kHz samples so far.
@@ -1112,10 +1170,11 @@ impl LiveDiarizationSession {
             }));
         }
 
-        let rms = self.streaming_rms();
-        if rms < STREAMING_FALLBACK_MIN_RMS {
+        let peak_rms = self.peak_window_rms();
+        if peak_rms < STREAMING_FALLBACK_MIN_RMS {
             info!(
-                rms,
+                peak_window_rms = peak_rms,
+                global_rms = self.streaming_rms(),
                 peak = self.peak_16k,
                 samples_16k = self.total_samples_16k,
                 "Streaming diarization requesting offline fallback due to ultra-quiet audio"
@@ -1150,7 +1209,7 @@ impl LiveDiarizationSession {
             engine = output.engine,
             samples_16k = self.total_samples_16k,
             turns = output.turns.len(),
-            rms,
+            peak_window_rms = peak_rms,
             "Streaming diarization finished"
         );
         Ok(StreamingDiarizationOutcome::Ready(output))
@@ -1167,7 +1226,18 @@ impl LiveDiarizationSession {
             if a > self.peak_16k {
                 self.peak_16k = a;
             }
-            self.sum_sq_16k += (v as f64) * (v as f64);
+            let sq = (v as f64) * (v as f64);
+            self.sum_sq_16k += sq;
+            self.win_sum_sq_16k += sq;
+            self.win_count_16k += 1;
+            if self.win_count_16k == RMS_WINDOW_SAMPLES {
+                let win_rms = (self.win_sum_sq_16k / RMS_WINDOW_SAMPLES as f64).sqrt() as f32;
+                if win_rms > self.max_window_rms_16k {
+                    self.max_window_rms_16k = win_rms;
+                }
+                self.win_sum_sq_16k = 0.0;
+                self.win_count_16k = 0;
+            }
         }
         self.total_samples_16k += slice.len();
     }
@@ -1267,6 +1337,7 @@ impl LiveDiarizationSession {
             }
             EngineBackend::Community1 {
                 paths,
+                plda_model: _,
                 hop_frames,
                 seg_session,
                 emb_session,
@@ -1385,7 +1456,7 @@ impl LiveDiarizationSession {
                 })
             }
             EngineBackend::Community1 {
-                paths,
+                plda_model,
                 hop_frames,
                 windows,
                 ..
@@ -1397,10 +1468,8 @@ impl LiveDiarizationSession {
                         engine: ENGINE_COMMUNITY1,
                     });
                 }
-                let plda_model =
-                    PldaModel::from_npz_files(&paths.xvec_transform_path, &paths.plda_path)?;
                 let (turns, exclusive_turns) = cluster_community1_windows(
-                    &plda_model,
+                    plda_model,
                     windows,
                     *hop_frames,
                     total_duration_s,
@@ -1490,15 +1559,7 @@ fn run_pyannote_seg_window(
 
     let mut masks = Vec::with_capacity(SEGMENTATION_FRAMES);
     for f in 0..SEGMENTATION_FRAMES {
-        let mut best_idx = 0usize;
-        let mut best_val = f32::NEG_INFINITY;
-        for c in 0..SEGMENTATION_CHANNELS {
-            let v = view[[0, f, c]];
-            if v.total_cmp(&best_val).is_gt() {
-                best_val = v;
-                best_idx = c;
-            }
-        }
+        let best_idx = argmax_powerset_logits((0..SEGMENTATION_CHANNELS).map(|c| view[[0, f, c]]));
         masks.push(decode_powerset_class(best_idx));
     }
     Ok(masks)
@@ -1513,9 +1574,11 @@ fn run_campp_embedding(session: &mut Session, clean_pcm: &[f32]) -> AppResult<Ve
             "Unexpected streaming fbank shape: {shape:?}"
         )));
     }
-    let feat_data = features.into_raw_vec_and_offset().0;
+    // Zeroizing guarantees audio-derived Mel filterbank features are wiped on
+    // every exit path (normal return or ONNX error).
+    let feat_data = Zeroizing::new(features.into_raw_vec_and_offset().0);
     let input =
-        Tensor::from_array(([1_usize, shape[0], shape[1]], feat_data.into_boxed_slice()))
+        TensorRef::from_array_view(([1_usize, shape[0], shape[1]], feat_data.as_slice()))
             .map_err(|e| AppError::stt_provider(format!("Failed to create CAM++ tensor: {e}")))?;
     let outputs = session
         .run(ort::inputs!["feats" => input])
@@ -1653,7 +1716,7 @@ fn run_community1_emb_window(
         return Ok(Vec::new());
     }
     let mask_frames = masks[0].len();
-    let mut feat_batch = Vec::with_capacity(b * fbank_frames * 80);
+    let mut feat_batch = Zeroizing::new(Vec::with_capacity(b * fbank_frames * 80));
     let mut weight_batch = Vec::with_capacity(b * mask_frames);
     for &mask in masks {
         feat_batch.extend_from_slice(fbank_data);
@@ -1661,7 +1724,7 @@ fn run_community1_emb_window(
     }
 
     let feats_tensor =
-        Tensor::from_array(([b, fbank_frames, 80_usize], feat_batch.into_boxed_slice())).map_err(
+        TensorRef::from_array_view(([b, fbank_frames, 80_usize], feat_batch.as_slice())).map_err(
             |e| AppError::stt_provider(format!("Failed to create community-1 feats tensor: {e}")),
         )?;
     let weights_tensor = Tensor::from_array(([b, mask_frames], weight_batch.into_boxed_slice()))
@@ -1771,12 +1834,11 @@ fn cluster_community1_windows(
         };
         let vbx_res = vbx_cluster(&plda_features, plda_model.psi(), &init_gamma, &vbx_cfg)?;
 
-        let natural_cols: Vec<usize> = vbx_res
-            .pi
-            .iter()
-            .enumerate()
-            .filter_map(|(s, &w)| (w > vbx_cfg.speaker_prune_threshold).then_some(s))
-            .collect();
+        let natural_cols = select_vbx_natural_columns(
+            &vbx_res,
+            vbx_cfg.speaker_prune_threshold,
+            vbx_cfg.max_speakers,
+        );
         let was_forced = vbx_res.constrained_override;
         let dim = train_embs[0].len();
 
@@ -2272,15 +2334,166 @@ mod tests {
         assert!((finalized.clean_dur_s - 0.30).abs() < 1e-6);
     }
 
+    /// Build a minimal valid `.npy` v1.0 f64 array for `.npz` test fixtures.
+    fn test_encode_npy_f64(shape: &[usize], data: &[f64]) -> Vec<u8> {
+        let shape_str = match shape.len() {
+            1 => format!("({},)", shape[0]),
+            _ => format!(
+                "({})",
+                shape
+                    .iter()
+                    .map(usize::to_string)
+                    .collect::<Vec<_>>()
+                    .join(", ")
+            ),
+        };
+        let mut header =
+            format!("{{'descr': '<f8', 'fortran_order': False, 'shape': {shape_str}, }}")
+                .into_bytes();
+        while (10 + header.len() + 1) % 64 != 0 {
+            header.push(b' ');
+        }
+        header.push(b'\n');
+        let mut out = Vec::new();
+        out.extend_from_slice(b"\x93NUMPY");
+        out.push(1);
+        out.push(0);
+        out.extend_from_slice(&(header.len() as u16).to_le_bytes());
+        out.extend_from_slice(&header);
+        for &v in data {
+            out.extend_from_slice(&v.to_le_bytes());
+        }
+        out
+    }
+
+    /// Build a valid ZIP_STORED `.npz` archive padded to `exact_size` bytes so
+    /// it passes both `is_community1_downloaded` and `PldaModel::from_npz_files`.
+    fn test_encode_npz_exact(entries: &[(&str, Vec<u8>)], exact_size: usize) -> Vec<u8> {
+        let build = |all_entries: &[(&str, Vec<u8>)], comment_len: usize| -> Vec<u8> {
+            let mut out = Vec::new();
+            let mut cd = Vec::new();
+            for (name, payload) in all_entries {
+                let off = out.len() as u32;
+                let nb = name.as_bytes();
+                let sz = payload.len() as u32;
+                out.extend_from_slice(&0x0403_4b50u32.to_le_bytes());
+                out.extend_from_slice(&20u16.to_le_bytes());
+                out.extend_from_slice(&0u16.to_le_bytes());
+                out.extend_from_slice(&0u16.to_le_bytes());
+                out.extend_from_slice(&0u16.to_le_bytes());
+                out.extend_from_slice(&0u16.to_le_bytes());
+                out.extend_from_slice(&0u32.to_le_bytes());
+                out.extend_from_slice(&sz.to_le_bytes());
+                out.extend_from_slice(&sz.to_le_bytes());
+                out.extend_from_slice(&(nb.len() as u16).to_le_bytes());
+                out.extend_from_slice(&0u16.to_le_bytes());
+                out.extend_from_slice(nb);
+                out.extend_from_slice(payload);
+
+                cd.extend_from_slice(&0x0201_4b50u32.to_le_bytes());
+                cd.extend_from_slice(&20u16.to_le_bytes());
+                cd.extend_from_slice(&20u16.to_le_bytes());
+                cd.extend_from_slice(&0u16.to_le_bytes());
+                cd.extend_from_slice(&0u16.to_le_bytes());
+                cd.extend_from_slice(&0u16.to_le_bytes());
+                cd.extend_from_slice(&0u16.to_le_bytes());
+                cd.extend_from_slice(&0u32.to_le_bytes());
+                cd.extend_from_slice(&sz.to_le_bytes());
+                cd.extend_from_slice(&sz.to_le_bytes());
+                cd.extend_from_slice(&(nb.len() as u16).to_le_bytes());
+                cd.extend_from_slice(&0u16.to_le_bytes());
+                cd.extend_from_slice(&0u16.to_le_bytes());
+                cd.extend_from_slice(&0u16.to_le_bytes());
+                cd.extend_from_slice(&0u16.to_le_bytes());
+                cd.extend_from_slice(&0u32.to_le_bytes());
+                cd.extend_from_slice(&off.to_le_bytes());
+                cd.extend_from_slice(nb);
+            }
+            let cd_off = out.len() as u32;
+            let cd_sz = cd.len() as u32;
+            let cnt = all_entries.len() as u16;
+            out.extend_from_slice(&cd);
+            out.extend_from_slice(&0x0605_4b50u32.to_le_bytes());
+            out.extend_from_slice(&0u16.to_le_bytes());
+            out.extend_from_slice(&0u16.to_le_bytes());
+            out.extend_from_slice(&cnt.to_le_bytes());
+            out.extend_from_slice(&cnt.to_le_bytes());
+            out.extend_from_slice(&cd_sz.to_le_bytes());
+            out.extend_from_slice(&cd_off.to_le_bytes());
+            out.extend_from_slice(&(comment_len as u16).to_le_bytes());
+            out.resize(out.len() + comment_len, 0u8);
+            out
+        };
+
+        let base = build(entries, 0);
+        assert!(exact_size >= base.len());
+        let mut diff = exact_size - base.len();
+        if diff <= 65_535 {
+            return build(entries, diff);
+        }
+        // Add a valid `pad.npy` entry to absorb bulk bytes, then exact-pad via ZIP comment.
+        let mut with_pad: Vec<(&str, Vec<u8>)> = entries.to_vec();
+        let pad_elems = (diff - 1024) / 8;
+        with_pad.push((
+            "pad.npy",
+            test_encode_npy_f64(&[pad_elems], &vec![0.0; pad_elems]),
+        ));
+        let mid = build(&with_pad, 0);
+        diff = exact_size - mid.len();
+        assert!(diff <= 65_535);
+        build(&with_pad, diff)
+    }
+
     #[test]
-    fn community1_engine_selected_when_catalog_files_exist() {
+    fn community1_engine_selected_when_catalog_files_exist_and_corrupt_plda_rejected_upfront() {
         let dir = tempfile::tempdir().unwrap();
         let c1_dir = crate::models::community1_dir(dir.path());
         std::fs::create_dir_all(&c1_dir).unwrap();
+
+        // 1. Corrupt zero-filled `.npz` files must fail upfront in `new()`, not wait for `finish()`.
         for entry in crate::models::COMMUNITY1_CATALOG {
             let f = std::fs::File::create(c1_dir.join(entry.filename)).unwrap();
             f.set_len(entry.size_bytes).unwrap();
         }
+        assert!(
+            LiveDiarizationSession::new(16_000, 1, dir.path().to_path_buf(), Some(2)).is_err(),
+            "corrupt PLDA .npz files must be rejected upfront in LiveDiarizationSession::new"
+        );
+
+        // 2. Replace `xvec_transform.npz` and `plda.npz` with valid exact-size archives.
+        let xvec_entry = crate::models::COMMUNITY1_CATALOG
+            .iter()
+            .find(|e| e.filename == crate::models::COMMUNITY1_XVEC_TRANSFORM_FILENAME)
+            .unwrap();
+        let plda_entry = crate::models::COMMUNITY1_CATALOG
+            .iter()
+            .find(|e| e.filename == crate::models::COMMUNITY1_PLDA_FILENAME)
+            .unwrap();
+        let xvec_bytes = test_encode_npz_exact(
+            &[
+                ("mean1.npy", test_encode_npy_f64(&[2], &[0.0, 0.0])),
+                ("mean2.npy", test_encode_npy_f64(&[2], &[0.0, 0.0])),
+                (
+                    "lda.npy",
+                    test_encode_npy_f64(&[2, 2], &[1.0, 0.0, 0.0, 1.0]),
+                ),
+            ],
+            xvec_entry.size_bytes as usize,
+        );
+        let plda_bytes = test_encode_npz_exact(
+            &[
+                ("mu.npy", test_encode_npy_f64(&[2], &[0.0, 0.0])),
+                (
+                    "tr.npy",
+                    test_encode_npy_f64(&[2, 2], &[1.0, 0.0, 0.0, 1.0]),
+                ),
+                ("psi.npy", test_encode_npy_f64(&[2], &[2.0, 1.0])),
+            ],
+            plda_entry.size_bytes as usize,
+        );
+        std::fs::write(c1_dir.join(xvec_entry.filename), xvec_bytes).unwrap();
+        std::fs::write(c1_dir.join(plda_entry.filename), plda_bytes).unwrap();
+
         let session =
             LiveDiarizationSession::new(16_000, 1, dir.path().to_path_buf(), Some(2)).unwrap();
         assert_eq!(session.engine(), ENGINE_COMMUNITY1);
@@ -2292,6 +2505,58 @@ mod tests {
                 exclusive_turns: Some(Vec::new()),
                 engine: ENGINE_COMMUNITY1,
             })
+        );
+    }
+
+    #[test]
+    fn peak_window_rms_matches_audio_prep_and_linear_resampler_has_no_chunk_drift() {
+        // 1. Normal speech (1 s at amp 0.08 -> RMS ~0.057 >= 0.02) followed by
+        //    8 s of silence: global RMS is < 0.02 (~0.019), but peak 1-second
+        //    window RMS is ~0.057 >= 0.02 (matching audio_prep::boost_quiet_audio
+        //    gain == 1.0), so it must NOT trigger ultra_quiet_audio fallback.
+        let dir = tempfile::tempdir().unwrap();
+        let mut session =
+            LiveDiarizationSession::new(16_000, 1, dir.path().to_path_buf(), Some(2)).unwrap();
+        let active = sine_wave(300.0, 16_000, 1.0, 0.08);
+        let silence = vec![0.0_f32; 16_000 * 8];
+        session.push_samples(&active).unwrap();
+        session.push_samples(&silence).unwrap();
+        assert!(session.streaming_rms() < STREAMING_FALLBACK_MIN_RMS);
+        assert!(
+            session.peak_window_rms() >= STREAMING_FALLBACK_MIN_RMS,
+            "active 1s window must keep peak_window_rms above threshold"
+        );
+
+        // 2. Continuous 0.011 RMS audio (amp ~0.0155) gets ~1.82x boost offline
+        //    and MUST trigger ultra_quiet_audio fallback.
+        let mut quiet_session =
+            LiveDiarizationSession::new(16_000, 1, dir.path().to_path_buf(), Some(2)).unwrap();
+        quiet_session
+            .push_samples(&sine_wave(300.0, 16_000, 2.0, 0.0155))
+            .unwrap();
+        assert!(quiet_session.peak_window_rms() < STREAMING_FALLBACK_MIN_RMS);
+        assert_eq!(
+            quiet_session.finish(None).unwrap(),
+            StreamingDiarizationOutcome::FallbackNeeded("ultra_quiet_audio")
+        );
+
+        // 3. Linear resampler fallback fed in tiny irregular chunks must produce
+        //    exact expected sample count with zero cumulative drift — even at
+        //    non-integer step ratios (e.g. 44.1 kHz -> 16 kHz, step = 2.75625).
+        let src_rate = 44_100u32;
+        let mut resampler = OnlineResampler::new(src_rate, 1).unwrap();
+        resampler.resampler = None; // exercise linear fallback directly
+        let total_in = 44_100usize; // 1.0 s -> exact 16,000 samples at 16 kHz
+        let input: Vec<f32> = (0..total_in).map(|i| (i as f32 * 0.01).sin()).collect();
+        let mut out = Vec::new();
+        for chunk in input.chunks(17) {
+            resampler.push(chunk, &mut out);
+        }
+        resampler.flush(&mut out);
+        assert_eq!(
+            out.len(),
+            16_000,
+            "linear fallback must accumulate fractional phase with zero drift across tiny chunks"
         );
     }
 

@@ -41,6 +41,8 @@ use serde::{Deserialize, Serialize};
 use tokio_util::sync::CancellationToken;
 use tracing::{debug, info, warn};
 
+use crate::transcript_markers::SPEAKER_UNASSIGNED_MARKER;
+
 /// Hard upper bound on how many words may be transferred across a single turn boundary.
 pub const MAX_BOUNDARY_SHIFT_WORDS: usize = 3;
 
@@ -81,13 +83,134 @@ pub const CLINICAL_ROLE_UNKNOWN: &str = "Unknown";
 // Verbatim Text Invariant
 // ============================================================================
 
+/// True for CJK / Kana / CJK-punctuation characters from scripts that do not
+/// delimit words with ASCII spaces.
+fn is_cjk_char(c: char) -> bool {
+    matches!(
+        c as u32,
+        0x3000..=0x303F // CJK Symbols and Punctuation
+            | 0x3040..=0x309F // Hiragana
+            | 0x30A0..=0x30FF // Katakana
+            | 0x3400..=0x4DBF // CJK Unified Ideographs Extension A
+            | 0x4E00..=0x9FFF // CJK Unified Ideographs
+            | 0xF900..=0xFAFF // CJK Compatibility Ideographs
+            | 0xFF00..=0xFFEF // Halfwidth and Fullwidth Forms
+    )
+}
+
+/// True if `token` contains unspaced multi-character CJK text (where whitespace
+/// word shifting would move an entire clause/sentence as 1 "word").
+fn is_unspaced_cjk_token(token: &str) -> bool {
+    token.chars().filter(|&c| is_cjk_char(c)).count() > 1
+}
+
+/// True if `text` is predominantly unspaced CJK text where whitespace-based
+/// word shifting is unsafe.
+fn has_unspaced_cjk_segment(text: &str) -> bool {
+    text.split_whitespace().any(is_unspaced_cjk_token)
+}
+
+/// Tokenize segments for verbatim verification: splits on whitespace AND splits
+/// individual CJK characters so lossless CJK coalescing (`"你好"` + `"世界"` ->
+/// `"你好世界"`) verifies cleanly while any non-CJK word split/merge (`"chest pain"`
+/// -> `"chestpain"` or `"che st"`) is rejected.
+fn verbatim_tokens(segments: &[TranscriptSegment]) -> Vec<String> {
+    let mut tokens = Vec::new();
+    for seg in segments {
+        for ws_tok in seg.text.split_whitespace() {
+            let mut non_cjk = String::new();
+            for ch in ws_tok.chars() {
+                if is_cjk_char(ch) {
+                    if !non_cjk.is_empty() {
+                        tokens.push(std::mem::take(&mut non_cjk));
+                    }
+                    tokens.push(ch.to_string());
+                } else {
+                    non_cjk.push(ch);
+                }
+            }
+            if !non_cjk.is_empty() {
+                tokens.push(non_cjk);
+            }
+        }
+    }
+    tokens
+}
+
+/// Count whitespace runs sitting directly between two CJK characters inside
+/// segments. Used by [`verify_verbatim_text`] to reject bogus ASCII spaces
+/// injected into non-spaced CJK scripts (e.g. `"你好世界"` -> `"你好 世 界"`).
+fn count_cjk_space_boundaries(segments: &[TranscriptSegment]) -> usize {
+    let mut count = 0usize;
+    for seg in segments {
+        let mut prev_non_ws: Option<char> = None;
+        let mut saw_ws = false;
+        for ch in seg.text.chars() {
+            if ch.is_whitespace() {
+                if prev_non_ws.is_some() {
+                    saw_ws = true;
+                }
+            } else {
+                if saw_ws && prev_non_ws.is_some_and(is_cjk_char) && is_cjk_char(ch) {
+                    count += 1;
+                }
+                prev_non_ws = Some(ch);
+                saw_ws = false;
+            }
+        }
+    }
+    count
+}
+
 /// Programmatically verify that `before` and `after` contain the exact same
-/// verbatim word sequence byte-for-byte (after whitespace normalization between
-/// moved words — zero added, deleted, altered, split, or merged words).
+/// verbatim token sequence byte-for-byte — zero added, deleted, altered, split,
+/// or merged words, and zero bogus whitespace injected into non-spaced CJK scripts.
 pub fn verify_verbatim_text(before: &[TranscriptSegment], after: &[TranscriptSegment]) -> bool {
-    let before_words = before.iter().flat_map(|s| s.text.split_whitespace());
-    let after_words = after.iter().flat_map(|s| s.text.split_whitespace());
-    before_words.eq(after_words)
+    if verbatim_tokens(before) != verbatim_tokens(after) {
+        return false;
+    }
+    count_cjk_space_boundaries(after) <= count_cjk_space_boundaries(before)
+}
+
+/// Return exact byte ranges of whitespace-delimited tokens in `text`.
+fn word_byte_spans(text: &str) -> Vec<std::ops::Range<usize>> {
+    let mut spans = Vec::new();
+    let mut start: Option<usize> = None;
+    for (idx, ch) in text.char_indices() {
+        if ch.is_whitespace() {
+            if let Some(s) = start.take() {
+                spans.push(s..idx);
+            }
+        } else if start.is_none() {
+            start = Some(idx);
+        }
+    }
+    if let Some(s) = start {
+        spans.push(s..text.len());
+    }
+    spans
+}
+
+/// Append `piece` onto `dst` without injecting bogus spaces when either side
+/// already carries edge whitespace (Cohere lossless spacing) or both sides are
+/// CJK characters.
+fn append_preserving_spacing(dst: &mut String, piece: &str) {
+    if piece.is_empty() {
+        return;
+    }
+    if dst.is_empty() {
+        dst.push_str(piece);
+        return;
+    }
+    let dst_last = dst.chars().last();
+    let piece_first = piece.chars().next();
+    let already_spaced =
+        dst_last.is_some_and(char::is_whitespace) || piece_first.is_some_and(char::is_whitespace);
+    let both_cjk = dst_last.is_some_and(is_cjk_char) && piece_first.is_some_and(is_cjk_char);
+    if !already_spaced && !both_cjk {
+        dst.push(' ');
+    }
+    dst.push_str(piece);
 }
 
 // ============================================================================
@@ -204,6 +327,9 @@ pub enum SeamDecisionError {
     OutOfBoundsBoundary,
     SameSpeakerBoundary,
     DuplicateBoundary,
+    OverlappingShift,
+    ConflictingReassignmentShift,
+    NonSpacedScriptShift,
     OutOfBoundsSegment,
     DuplicateSegment,
     SegmentAlreadyAssigned,
@@ -266,6 +392,14 @@ fn parse_seam_decisions(raw: &str) -> Option<(Vec<BoundaryShift>, Vec<Unassigned
 
 /// Deterministically apply validated boundary word shifts and short unassigned-span
 /// reassignments to `segments`, enforcing [`verify_verbatim_text`] before returning.
+///
+/// Shifts are computed strictly against original segment token boundaries (so
+/// adjacent shifts can never cascade/teleport words across turns and crossing
+/// shifts on the same segment are rejected), `SameSpeakerBoundary` is validated
+/// against post-reassignment speakers (and shifts incident to a reassigned span
+/// are rejected), untouched segments retain their exact original substrings and
+/// whitespace, and unspaced CJK word shifts are rejected to avoid moving whole
+/// clauses.
 pub fn apply_seam_decisions(
     segments: &[TranscriptSegment],
     shifts: &[BoundaryShift],
@@ -281,29 +415,8 @@ pub fn apply_seam_decisions(
         .filter_map(|s| s.speaker.as_deref())
         .collect();
 
-    // Validate all shifts up front before mutating anything.
-    let mut seen_boundaries: HashSet<usize> = HashSet::with_capacity(shifts.len());
-    let mut validated_shifts: Vec<(usize, isize, bool)> = Vec::with_capacity(shifts.len());
-    for s in shifts {
-        if s.boundary_index.saturating_add(1) >= segments.len() {
-            return Err(SeamDecisionError::OutOfBoundsBoundary);
-        }
-        if !seen_boundaries.insert(s.boundary_index) {
-            return Err(SeamDecisionError::DuplicateBoundary);
-        }
-        if segments[s.boundary_index].speaker == segments[s.boundary_index + 1].speaker {
-            return Err(SeamDecisionError::SameSpeakerBoundary);
-        }
-        if s.shift_words == 0 {
-            continue;
-        }
-        let max_signed = max_shift as isize;
-        let clamped = s.shift_words.unsigned_abs() > max_shift;
-        let effective = s.shift_words.clamp(-max_signed, max_signed);
-        validated_shifts.push((s.boundary_index, effective, clamped));
-    }
-
-    // Validate all unassigned-span reassignments up front.
+    // Validate all unassigned-span reassignments up front so we know the exact
+    // post-reassignment speaker labels before validating boundary shifts.
     let mut seen_segments: HashSet<usize> = HashSet::with_capacity(reassignments.len());
     let mut validated_reassignments: Vec<(usize, &str)> = Vec::with_capacity(reassignments.len());
     for r in reassignments {
@@ -327,6 +440,42 @@ pub fn apply_seam_decisions(
         validated_reassignments.push((r.segment_index, target));
     }
 
+    let mut post_speakers: Vec<Option<String>> =
+        segments.iter().map(|s| s.speaker.clone()).collect();
+    for &(seg_idx, speaker) in &validated_reassignments {
+        post_speakers[seg_idx] = Some(speaker.to_owned());
+    }
+
+    // Validate all shifts against original boundaries and post-reassignment speakers.
+    let orig_spans: Vec<Vec<std::ops::Range<usize>>> =
+        segments.iter().map(|s| word_byte_spans(&s.text)).collect();
+    let mut seen_boundaries: HashSet<usize> = HashSet::with_capacity(shifts.len());
+    let mut validated_shifts: Vec<(usize, isize, bool)> = Vec::with_capacity(shifts.len());
+    for s in shifts {
+        if s.boundary_index.saturating_add(1) >= segments.len() {
+            return Err(SeamDecisionError::OutOfBoundsBoundary);
+        }
+        if !seen_boundaries.insert(s.boundary_index) {
+            return Err(SeamDecisionError::DuplicateBoundary);
+        }
+        let b = s.boundary_index;
+        if segments[b].speaker == segments[b + 1].speaker
+            || post_speakers[b] == post_speakers[b + 1]
+        {
+            return Err(SeamDecisionError::SameSpeakerBoundary);
+        }
+        if s.shift_words == 0 {
+            continue;
+        }
+        if seen_segments.contains(&b) || seen_segments.contains(&(b + 1)) {
+            return Err(SeamDecisionError::ConflictingReassignmentShift);
+        }
+        let max_signed = max_shift as isize;
+        let clamped = s.shift_words.unsigned_abs() > max_shift;
+        let effective = s.shift_words.clamp(-max_signed, max_signed);
+        validated_shifts.push((b, effective, clamped));
+    }
+
     if validated_shifts.is_empty() && validated_reassignments.is_empty() {
         return Ok(AppliedSeamDecisions {
             segments: segments.to_vec(),
@@ -336,126 +485,164 @@ pub fn apply_seam_decisions(
         });
     }
 
-    // Work on mutable per-segment word vectors so text tokens can only move, never mutate.
-    #[derive(Clone)]
-    struct WorkSegment {
-        words: Vec<String>,
-        start: f64,
-        end: f64,
-        speaker: Option<String>,
-        confidence: Option<f32>,
-    }
-
-    let mut work: Vec<WorkSegment> = segments
-        .iter()
-        .map(|s| WorkSegment {
-            words: s.text.split_whitespace().map(str::to_owned).collect(),
-            start: s.start,
-            end: s.end,
-            speaker: s.speaker.clone(),
-            confidence: s.confidence,
-        })
-        .collect();
-
-    // Apply unassigned-span reassignments first.
-    let mut reassignments_applied = 0usize;
-    for (seg_idx, speaker) in validated_reassignments {
-        work[seg_idx].speaker = Some(speaker.to_owned());
-        reassignments_applied += 1;
-    }
-
-    // Apply boundary shifts in deterministic ascending boundary_index order.
-    validated_shifts.sort_by_key(|&(idx, _, _)| idx);
+    // Compute per-segment outgoing cuts strictly against ORIGINAL token spans so
+    // adjacent shifts cannot cascade/teleport words across segments.
+    let n = segments.len();
+    let mut take_left = vec![0usize; n]; // leading words moved LEFT from seg i -> i-1
+    let mut take_right = vec![0usize; n]; // trailing words moved RIGHT from seg i -> i+1
     let mut shifts_applied = 0usize;
     let mut shifts_clamped = 0usize;
 
-    for (boundary_idx, shift_words, was_clamped) in validated_shifts {
+    validated_shifts.sort_by_key(|&(idx, _, _)| idx);
+    for (b, shift_words, was_clamped) in validated_shifts {
         if was_clamped {
             shifts_clamped += 1;
         }
         let count = shift_words.unsigned_abs();
         if shift_words > 0 {
-            // Move `k` trailing words RIGHT from `work[boundary_idx]` to `work[boundary_idx + 1]`.
-            let left_len = work[boundary_idx].words.len();
+            let left_len = orig_spans[b].len();
             let k = count.min(left_len);
             if k == 0 {
                 continue;
             }
-            let split_at = left_len - k;
-            let moved: Vec<String> = work[boundary_idx].words.drain(split_at..).collect();
-            let prev_left_start = work[boundary_idx].start;
-            let prev_left_end = work[boundary_idx].end;
-            if prev_left_start.is_finite()
-                && prev_left_end.is_finite()
-                && prev_left_end >= prev_left_start
-                && left_len > 0
+            // Reject shifting unspaced CJK multi-character tokens.
+            let moved_slice = &orig_spans[b][left_len - k..];
+            if moved_slice
+                .iter()
+                .any(|r| is_unspaced_cjk_token(&segments[b].text[r.clone()]))
             {
-                let frac = split_at as f64 / left_len as f64;
-                let split_t = prev_left_start + (prev_left_end - prev_left_start) * frac;
-                work[boundary_idx].end = split_t;
-                if work[boundary_idx + 1].start.is_finite() {
-                    work[boundary_idx + 1].start = work[boundary_idx + 1].start.min(split_t);
-                }
+                return Err(SeamDecisionError::NonSpacedScriptShift);
             }
-            work[boundary_idx + 1].words.splice(0..0, moved);
+            take_right[b] = k;
             shifts_applied += 1;
         } else if shift_words < 0 {
-            // Move `k` leading words LEFT from `work[boundary_idx + 1]` to `work[boundary_idx]`.
-            let right_len = work[boundary_idx + 1].words.len();
+            let right_len = orig_spans[b + 1].len();
             let k = count.min(right_len);
             if k == 0 {
                 continue;
             }
-            let moved: Vec<String> = work[boundary_idx + 1].words.drain(0..k).collect();
-            let prev_right_start = work[boundary_idx + 1].start;
-            let prev_right_end = work[boundary_idx + 1].end;
-            if prev_right_start.is_finite()
-                && prev_right_end.is_finite()
-                && prev_right_end >= prev_right_start
-                && right_len > 0
+            let moved_slice = &orig_spans[b + 1][..k];
+            if moved_slice
+                .iter()
+                .any(|r| is_unspaced_cjk_token(&segments[b + 1].text[r.clone()]))
             {
-                let frac = k as f64 / right_len as f64;
-                let split_t = prev_right_start + (prev_right_end - prev_right_start) * frac;
-                work[boundary_idx + 1].start = split_t;
-                if work[boundary_idx].end.is_finite() {
-                    work[boundary_idx].end = work[boundary_idx].end.max(split_t);
-                }
+                return Err(SeamDecisionError::NonSpacedScriptShift);
             }
-            work[boundary_idx].words.extend(moved);
+            take_left[b + 1] = k;
             shifts_applied += 1;
         }
     }
 
-    // Reconstruct segments, dropping any emptied shell and coalescing adjacent identical speakers.
-    let mut refined: Vec<TranscriptSegment> = Vec::with_capacity(work.len());
-    for seg in work {
-        if seg.words.is_empty() {
-            continue;
+    // Reject crossing/overlapping shifts on any original segment.
+    for i in 0..n {
+        if take_left[i] + take_right[i] > orig_spans[i].len() {
+            return Err(SeamDecisionError::OverlappingShift);
         }
-        let text = seg.words.join(" ");
+    }
+
+    // Extract original substrings and interpolated timestamps for each segment.
+    let mut new_starts: Vec<f64> = segments.iter().map(|s| s.start).collect();
+    let mut new_ends: Vec<f64> = segments.iter().map(|s| s.end).collect();
+    let mut left_out: Vec<&str> = vec![""; n];
+    let mut kept_text: Vec<&str> = vec![""; n];
+    let mut right_out: Vec<&str> = vec![""; n];
+
+    for i in 0..n {
+        let text = &segments[i].text;
+        let spans = &orig_spans[i];
+        let len = spans.len();
+        let tl = take_left[i];
+        let tr = take_right[i];
+
+        if tl > 0 {
+            left_out[i] = &text[spans[0].start..spans[tl - 1].end];
+            let s0 = segments[i].start;
+            let e0 = segments[i].end;
+            if s0.is_finite() && e0.is_finite() && e0 >= s0 && len > 0 {
+                let split_t = s0 + (e0 - s0) * (tl as f64 / len as f64);
+                new_starts[i] = split_t;
+                if i > 0 && new_ends[i - 1].is_finite() {
+                    new_ends[i - 1] = new_ends[i - 1].max(split_t);
+                }
+            }
+        }
+        if tr > 0 {
+            right_out[i] = &text[spans[len - tr].start..spans[len - 1].end];
+            let s0 = segments[i].start;
+            let e0 = segments[i].end;
+            if s0.is_finite() && e0.is_finite() && e0 >= s0 && len > 0 {
+                let split_t = s0 + (e0 - s0) * ((len - tr) as f64 / len as f64);
+                new_ends[i] = split_t;
+                if i + 1 < n && new_starts[i + 1].is_finite() {
+                    new_starts[i + 1] = new_starts[i + 1].min(split_t);
+                }
+            }
+        }
+
+        if tl == 0 && tr == 0 {
+            // Untouched segment: preserve original text & whitespace byte-for-byte.
+            kept_text[i] = text.as_str();
+        } else if tl + tr < len {
+            let kept_start = if tl == 0 { 0 } else { spans[tl].start };
+            let kept_end = if tr == 0 {
+                text.len()
+            } else {
+                spans[len - tr - 1].end
+            };
+            kept_text[i] = &text[kept_start..kept_end];
+        }
+    }
+
+    // Reconstruct segments, dropping any emptied shell and coalescing adjacent
+    // identical speakers without injecting bogus spaces into Cohere/CJK text.
+    let reassignments_applied = validated_reassignments.len();
+    let mut refined: Vec<TranscriptSegment> = Vec::with_capacity(n);
+    for i in 0..n {
+        let from_prev = if i > 0 { right_out[i - 1] } else { "" };
+        let from_next = if i + 1 < n { left_out[i + 1] } else { "" };
+        let touched =
+            !from_prev.is_empty() || !from_next.is_empty() || take_left[i] > 0 || take_right[i] > 0;
+
+        let text = if !touched {
+            segments[i].text.clone()
+        } else {
+            let mut built = String::new();
+            append_preserving_spacing(&mut built, from_prev);
+            append_preserving_spacing(&mut built, kept_text[i]);
+            append_preserving_spacing(&mut built, from_next);
+            built
+        };
+
+        if text.trim().is_empty() && (touched || orig_spans[i].is_empty()) {
+            // Only drop segments emptied by shifting (or originally empty shells
+            // when edits are being reconstructed).
+            if touched {
+                continue;
+            }
+        }
+
+        let speaker = post_speakers[i].clone();
         if let Some(prev) = refined
             .last_mut()
-            .filter(|p| p.speaker.is_some() && p.speaker == seg.speaker)
+            .filter(|p| p.speaker.is_some() && p.speaker == speaker)
         {
-            if !prev.text.is_empty() {
-                prev.text.push(' ');
-            }
-            prev.text.push_str(&text);
-            if seg.end.is_finite() && prev.end.is_finite() {
-                prev.end = prev.end.max(seg.end);
+            append_preserving_spacing(&mut prev.text, &text);
+            if new_ends[i].is_finite() && prev.end.is_finite() {
+                prev.end = prev.end.max(new_ends[i]);
             }
         } else {
             refined.push(TranscriptSegment {
                 text,
-                start: seg.start,
-                end: seg.end,
-                speaker: seg.speaker,
-                confidence: seg.confidence,
+                start: new_starts[i],
+                end: new_ends[i],
+                speaker,
+                confidence: segments[i].confidence,
             });
         }
     }
 
-    // Hard verbatim invariant gate: reject if even a single token differs.
+    // Hard verbatim invariant gate: reject if even a single token differs or
+    // bogus whitespace was injected into non-spaced scripts.
     if !verify_verbatim_text(segments, &refined) {
         return Err(SeamDecisionError::VerbatimViolation);
     }
@@ -521,7 +708,11 @@ pub async fn refine_turn_seams_cancellable(
     }
 
     let candidate_boundaries: Vec<usize> = (0..segment_count - 1)
-        .filter(|&i| segments[i].speaker != segments[i + 1].speaker)
+        .filter(|&i| {
+            segments[i].speaker != segments[i + 1].speaker
+                && !has_unspaced_cjk_segment(&segments[i].text)
+                && !has_unspaced_cjk_segment(&segments[i + 1].text)
+        })
         .collect();
 
     let existing_speakers: BTreeSet<&str> = segments
@@ -804,10 +995,17 @@ fn build_seam_system_prompt(max_shift: usize, existing_speakers: &BTreeSet<&str>
             - \"shift_words\": negative (-1 to -{max_shift}) pulls that many leading words from right segment i+1 to the end of left segment i.\n\
             - \"shift_words\": positive (1 to {max_shift}) pushes that many trailing words from left segment i to the start of right segment i+1.\n\
             - Omit boundaries that are already clean (or use 0). Never exceed |{max_shift}| words.\n\
-         2. Only include \"reassignments\" for listed [Speaker unassigned] segments when the surrounding context makes the speaker obvious.\n\
+         2. Only include \"reassignments\" for listed {SPEAKER_UNASSIGNED_MARKER} segments when the surrounding context makes the speaker obvious.\n\
             The \"speaker\" MUST be one of the existing labels: [{speakers_joined}].\n\
          3. If no changes are needed, return [] or {{\"shifts\": [], \"reassignments\": []}}."
     )
+}
+
+fn format_prompt_speaker(speaker: Option<&str>) -> String {
+    match speaker {
+        Some(spk) => format!("[{spk}]"),
+        None => SPEAKER_UNASSIGNED_MARKER.to_owned(),
+    }
 }
 
 fn build_seam_user_prompt(
@@ -819,33 +1017,24 @@ fn build_seam_user_prompt(
     if !boundaries.is_empty() {
         out.push_str("Candidate boundaries:\n");
         for &b in boundaries {
-            let left_spk = segments[b]
-                .speaker
-                .as_deref()
-                .unwrap_or("[Speaker unassigned]");
-            let right_spk = segments[b + 1]
-                .speaker
-                .as_deref()
-                .unwrap_or("[Speaker unassigned]");
+            let left_spk = format_prompt_speaker(segments[b].speaker.as_deref());
+            let right_spk = format_prompt_speaker(segments[b + 1].speaker.as_deref());
             let left_tail = tail_words(&segments[b].text, SEAM_CONTEXT_WORDS);
             let right_head = head_words(&segments[b + 1].text, SEAM_CONTEXT_WORDS);
             out.push_str(&format!(
-                "- boundary_index={b}: [{left_spk}] \"...{left_tail}\" || [{right_spk}] \"{right_head}...\"\n"
+                "- boundary_index={b}: {left_spk} \"...{left_tail}\" || {right_spk} \"{right_head}...\"\n"
             ));
         }
     }
     if !unassigned.is_empty() {
-        out.push_str("\nShort [Speaker unassigned] segments:\n");
+        out.push_str(&format!("\nShort {SPEAKER_UNASSIGNED_MARKER} segments:\n"));
         for &idx in unassigned {
             let prev_ctx = idx
                 .checked_sub(1)
                 .map(|p| {
-                    let spk = segments[p]
-                        .speaker
-                        .as_deref()
-                        .unwrap_or("[Speaker unassigned]");
+                    let spk = format_prompt_speaker(segments[p].speaker.as_deref());
                     format!(
-                        "[{spk}] \"{}\"",
+                        "{spk} \"{}\"",
                         tail_words(&segments[p].text, SEAM_CONTEXT_WORDS)
                     )
                 })
@@ -853,8 +1042,8 @@ fn build_seam_user_prompt(
             let next_ctx = segments
                 .get(idx + 1)
                 .map(|n| {
-                    let spk = n.speaker.as_deref().unwrap_or("[Speaker unassigned]");
-                    format!("[{spk}] \"{}\"", head_words(&n.text, SEAM_CONTEXT_WORDS))
+                    let spk = format_prompt_speaker(n.speaker.as_deref());
+                    format!("{spk} \"{}\"", head_words(&n.text, SEAM_CONTEXT_WORDS))
                 })
                 .unwrap_or_else(|| "(end)".to_owned());
             out.push_str(&format!(
@@ -995,11 +1184,28 @@ pub async fn infer_clinical_roles_cancellable(
             outcome: RoleTaggingOutcome::Cancelled,
         };
     }
-    let distinct_speakers: BTreeSet<String> =
-        segments.iter().filter_map(|s| s.speaker.clone()).collect();
+    if config.model.trim().is_empty() {
+        debug!(
+            segment_count,
+            speaker_count = 0usize,
+            outcome = "skipped",
+            "Clinical role tagging skipped"
+        );
+        return RoleTaggingResult {
+            segments,
+            role_map: HashMap::new(),
+            outcome: RoleTaggingOutcome::Skipped,
+        };
+    }
+
+    let (excerpt, distinct_speakers) = build_role_excerpt(
+        &segments,
+        config.max_excerpt_segments.max(2),
+        config.max_excerpt_chars.max(256),
+    );
     let speaker_count = distinct_speakers.len();
 
-    if config.model.trim().is_empty() || speaker_count < 2 {
+    if speaker_count < 2 {
         debug!(
             segment_count,
             speaker_count,
@@ -1013,11 +1219,6 @@ pub async fn infer_clinical_roles_cancellable(
         };
     }
 
-    let excerpt = build_role_excerpt(
-        &segments,
-        config.max_excerpt_segments.max(2),
-        config.max_excerpt_chars.max(256),
-    );
     let speakers_list: Vec<&str> = distinct_speakers.iter().map(String::as_str).collect();
     let system_prompt = build_role_system_prompt(&speakers_list);
     let request_timeout = config.effective_request_timeout();
@@ -1238,73 +1439,108 @@ fn build_role_system_prompt(speakers: &[&str]) -> String {
     )
 }
 
+/// Build a bounded chronological role-tagging excerpt stratified across all
+/// non-empty speakers (seeding the earliest non-empty turn of each distinct
+/// speaker first before filling remaining budget chronologically) and return
+/// both the excerpt text and the exact set of speakers included in it.
 fn build_role_excerpt(
     segments: &[TranscriptSegment],
     max_segments: usize,
     max_chars: usize,
-) -> String {
-    let attributed: Vec<&TranscriptSegment> = segments
+) -> (String, BTreeSet<String>) {
+    let attributed: Vec<(usize, &str, String)> = segments
         .iter()
-        .filter(|s| s.speaker.is_some() && !s.text.trim().is_empty())
+        .enumerate()
+        .filter_map(|(idx, s)| {
+            let spk = s.speaker.as_deref()?;
+            let trimmed = s.text.trim();
+            if trimmed.is_empty() {
+                return None;
+            }
+            let line = format!("{spk}: {trimmed}\n");
+            Some((idx, spk, line))
+        })
         .collect();
 
-    let mut out = String::new();
-    let mut chars_used = 0usize;
-
-    for seg in attributed.into_iter().take(max_segments) {
-        let spk = seg.speaker.as_deref().unwrap_or("Speaker");
-        let line = format!("{spk}: {}\n", seg.text.trim());
-        let line_chars = line.chars().count();
-        if chars_used + line_chars > max_chars {
-            if out.is_empty() {
-                // Always include at least a bounded prefix of the first line on UTF-8 boundary.
-                let prefix: String = line.chars().take(max_chars).collect();
-                out.push_str(&prefix);
-            }
-            break;
-        }
-        out.push_str(&line);
-        chars_used += line_chars;
+    if attributed.is_empty() {
+        return (String::new(), BTreeSet::new());
     }
 
-    out
+    let mut chosen = vec![false; attributed.len()];
+    let mut chosen_count = 0usize;
+    let mut chars_used = 0usize;
+    let mut seen_speakers: HashSet<&str> = HashSet::new();
+
+    // Pass 1: seed the earliest non-empty turn for each distinct speaker so
+    // late-speaking participants are represented even after a long opening monologue.
+    for (pos, (_, spk, line)) in attributed.iter().enumerate() {
+        if chosen_count >= max_segments {
+            break;
+        }
+        if !seen_speakers.insert(*spk) {
+            continue;
+        }
+        let line_chars = line.chars().count();
+        if chars_used + line_chars <= max_chars {
+            chosen[pos] = true;
+            chosen_count += 1;
+            chars_used += line_chars;
+        }
+    }
+
+    // Pass 2: fill remaining segment/character budget chronologically.
+    for (pos, (_, _, line)) in attributed.iter().enumerate() {
+        if chosen_count >= max_segments {
+            break;
+        }
+        if chosen[pos] {
+            continue;
+        }
+        let line_chars = line.chars().count();
+        if chars_used + line_chars <= max_chars {
+            chosen[pos] = true;
+            chosen_count += 1;
+            chars_used += line_chars;
+        }
+    }
+
+    let mut out = String::new();
+    let mut included_speakers: BTreeSet<String> = BTreeSet::new();
+
+    if chosen_count == 0 {
+        // Fallback when even the very first line exceeds `max_chars`: include a
+        // bounded UTF-8 prefix of the first non-empty attributed turn.
+        let (_, spk, line) = &attributed[0];
+        let prefix: String = line.chars().take(max_chars).collect();
+        out.push_str(&prefix);
+        included_speakers.insert((*spk).to_owned());
+        return (out, included_speakers);
+    }
+
+    for (pos, (_, spk, line)) in attributed.iter().enumerate() {
+        if chosen[pos] {
+            out.push_str(line);
+            included_speakers.insert((*spk).to_owned());
+        }
+    }
+
+    (out, included_speakers)
 }
 
 // ============================================================================
 // Shared JSON Extraction & PHI-Free Log Helpers
 // ============================================================================
 
-/// Extract a JSON object (`{...}`) or array (`[...]`) from an LLM response that
-/// may wrap JSON in `<think>...</think>` blocks, markdown code fences, or brief preamble.
-fn extract_json_payload(raw: &str) -> Option<&str> {
-    let mut s = raw.trim();
-
-    // Strip leading `<think>...</think>` block if a thinking model emitted one.
-    while let Some(rest) = s.strip_prefix("<think>") {
-        let end_tag = rest.find("</think>")?;
-        s = rest[end_tag + "</think>".len()..].trim();
-    }
-
-    // Strip markdown code fence if the entire body is fenced.
-    if let Some(after_ticks) = s.strip_prefix("```") {
-        let after_lang = after_ticks
-            .find('\n')
-            .map(|idx| &after_ticks[idx + 1..])
-            .unwrap_or(after_ticks);
-        if let Some(close_idx) = after_lang.rfind("```") {
-            s = after_lang[..close_idx].trim();
-        }
-    }
-
-    if (s.starts_with('{') && s.ends_with('}')) || (s.starts_with('[') && s.ends_with(']')) {
-        return Some(s);
-    }
-
-    // Fallback: scan for the first balanced JSON object or array while respecting strings.
-    let start = s.find(['{', '['])?;
+/// Scan from `start` (`b'{'` or `b'['`) for the matching balanced closing
+/// delimiter while respecting JSON strings and escape sequences.
+fn scan_balanced_json(s: &str, start: usize) -> Option<&str> {
     let bytes = s.as_bytes();
-    let open = bytes[start];
-    let close = if open == b'{' { b'}' } else { b']' };
+    let open = *bytes.get(start)?;
+    let close = match open {
+        b'{' => b'}',
+        b'[' => b']',
+        _ => return None,
+    };
 
     let mut depth = 0usize;
     let mut in_string = false;
@@ -1331,6 +1567,46 @@ fn extract_json_payload(raw: &str) -> Option<&str> {
                 }
             }
             _ => {}
+        }
+    }
+    None
+}
+
+/// Extract a valid JSON object (`{...}`) or array (`[...]`) from an LLM response
+/// that may wrap JSON in `<think>...</think>` blocks, markdown code fences,
+/// bracketed preambles (e.g. `[Note: ...] {...}`), or trailing text/second blocks
+/// (e.g. `{"a":1} text {"b":2}`).
+fn extract_json_payload(raw: &str) -> Option<&str> {
+    let mut s = raw.trim();
+
+    // Strip leading `<think>...</think>` block if a thinking model emitted one.
+    while let Some(rest) = s.strip_prefix("<think>") {
+        let end_tag = rest.find("</think>")?;
+        s = rest[end_tag + "</think>".len()..].trim();
+    }
+
+    // Strip markdown code fence if the entire body is fenced.
+    if let Some(after_ticks) = s.strip_prefix("```") {
+        let after_lang = after_ticks
+            .find('\n')
+            .map(|idx| &after_ticks[idx + 1..])
+            .unwrap_or(after_ticks);
+        if let Some(close_idx) = after_lang.rfind("```") {
+            s = after_lang[..close_idx].trim();
+        }
+    }
+
+    // Iterate candidate `{` / `[` starts, balanced-scanning each and returning
+    // the first balanced slice that parses as valid JSON. This avoids accepting
+    // `{"a":1} text {"b":2}` whole AND skips bracketed prose like `[Note: ...]`.
+    for (idx, b) in s.bytes().enumerate() {
+        if b != b'{' && b != b'[' {
+            continue;
+        }
+        if let Some(candidate) = scan_balanced_json(s, idx)
+            && serde_json::from_str::<serde_json::Value>(candidate).is_ok()
+        {
+            return Some(candidate);
         }
     }
     None
@@ -1364,6 +1640,9 @@ fn seam_decision_error_label(err: SeamDecisionError) -> &'static str {
         SeamDecisionError::OutOfBoundsBoundary => "out_of_bounds_boundary",
         SeamDecisionError::SameSpeakerBoundary => "same_speaker_boundary",
         SeamDecisionError::DuplicateBoundary => "duplicate_boundary",
+        SeamDecisionError::OverlappingShift => "overlapping_shift",
+        SeamDecisionError::ConflictingReassignmentShift => "conflicting_reassignment_shift",
+        SeamDecisionError::NonSpacedScriptShift => "non_spaced_script_shift",
         SeamDecisionError::OutOfBoundsSegment => "out_of_bounds_segment",
         SeamDecisionError::DuplicateSegment => "duplicate_segment",
         SeamDecisionError::SegmentAlreadyAssigned => "segment_already_assigned",
@@ -2031,5 +2310,257 @@ mod tests {
             infer_clinical_roles_cancellable(&slow, input.clone(), &long_role_cfg, &cancel_roles)
                 .await;
         assert_eq!(cancelled_role.outcome, RoleTaggingOutcome::Cancelled);
+    }
+
+    #[test]
+    fn apply_seam_decisions_prevents_cascading_teleport_and_overlapping_shifts() {
+        // Cascading shift: b=0 pushes +1 right from seg[0] into seg[1], and b=1
+        // pushes +2 right from seg[1] into seg[2]. Evaluated against ORIGINAL
+        // boundaries, `"beta"` from seg[0] must land in seg[1] (NOT teleport into seg[2]!).
+        let input = vec![
+            seg(Some("Speaker 1"), "alpha beta", 0.0, 2.0),
+            seg(Some("Speaker 2"), "gamma", 2.0, 3.0),
+            seg(Some("Speaker 3"), "delta epsilon", 3.0, 5.0),
+        ];
+        let applied = apply_seam_decisions(
+            &input,
+            &[
+                BoundaryShift {
+                    boundary_index: 0,
+                    shift_words: 1,
+                },
+                BoundaryShift {
+                    boundary_index: 1,
+                    shift_words: 2,
+                },
+            ],
+            &[],
+            MAX_BOUNDARY_SHIFT_WORDS,
+            MAX_UNASSIGNED_SPAN_WORDS,
+        )
+        .unwrap();
+        assert_eq!(applied.segments.len(), 3);
+        assert_eq!(applied.segments[0].text, "alpha");
+        assert_eq!(applied.segments[1].text, "beta");
+        assert_eq!(applied.segments[2].text, "gamma delta epsilon");
+        assert!(verify_verbatim_text(&input, &applied.segments));
+
+        // Crossing/overlapping shifts on seg[1] (only 2 words, taking 2 left + 1 right = 3 > 2).
+        let overlap_input = vec![
+            seg(Some("Speaker 1"), "one two", 0.0, 1.0),
+            seg(Some("Speaker 2"), "three four", 1.0, 2.0),
+            seg(Some("Speaker 3"), "five six", 2.0, 3.0),
+        ];
+        let err = apply_seam_decisions(
+            &overlap_input,
+            &[
+                BoundaryShift {
+                    boundary_index: 0,
+                    shift_words: -2,
+                },
+                BoundaryShift {
+                    boundary_index: 1,
+                    shift_words: 1,
+                },
+            ],
+            &[],
+            MAX_BOUNDARY_SHIFT_WORDS,
+            MAX_UNASSIGNED_SPAN_WORDS,
+        )
+        .unwrap_err();
+        assert_eq!(err, SeamDecisionError::OverlappingShift);
+    }
+
+    #[test]
+    fn apply_seam_decisions_validates_post_reassignment_speakers_and_preserves_cjk_cohere_spacing()
+    {
+        // 1. Shift across a boundary whose unassigned segment was reassigned to
+        //    the same speaker must fail with `SameSpeakerBoundary`.
+        let reassign_conflict = vec![
+            seg(Some("Speaker 1"), "Take 500 mg", 0.0, 1.0),
+            seg(None, "twice daily", 1.0, 1.5),
+            seg(Some("Speaker 2"), "Okay.", 1.5, 2.0),
+        ];
+        let err_same = apply_seam_decisions(
+            &reassign_conflict,
+            &[BoundaryShift {
+                boundary_index: 0,
+                shift_words: -1,
+            }],
+            &[UnassignedReassignment {
+                segment_index: 1,
+                speaker: "Speaker 1".to_owned(),
+            }],
+            MAX_BOUNDARY_SHIFT_WORDS,
+            MAX_UNASSIGNED_SPAN_WORDS,
+        )
+        .unwrap_err();
+        assert_eq!(err_same, SeamDecisionError::SameSpeakerBoundary);
+
+        // Shift incident to reassigned segment on the opposite boundary must also be rejected.
+        let err_incident = apply_seam_decisions(
+            &reassign_conflict,
+            &[BoundaryShift {
+                boundary_index: 1,
+                shift_words: 1,
+            }],
+            &[UnassignedReassignment {
+                segment_index: 1,
+                speaker: "Speaker 1".to_owned(),
+            }],
+            MAX_BOUNDARY_SHIFT_WORDS,
+            MAX_UNASSIGNED_SPAN_WORDS,
+        )
+        .unwrap_err();
+        assert_eq!(
+            err_incident,
+            SeamDecisionError::ConflictingReassignmentShift
+        );
+
+        // 2. Untouched Cohere segments keep exact internal/trailing whitespace & newlines.
+        let cohere = vec![
+            seg(Some("Speaker 1"), "Any chest ", 0.0, 1.0),
+            seg(Some("Speaker 2"), "pain? No, none.", 1.0, 2.0),
+            seg(Some("Speaker 1"), "  Untouched  spacing\nline. ", 2.0, 3.0),
+        ];
+        let applied = apply_seam_decisions(
+            &cohere,
+            &[BoundaryShift {
+                boundary_index: 0,
+                shift_words: -1,
+            }],
+            &[],
+            MAX_BOUNDARY_SHIFT_WORDS,
+            MAX_UNASSIGNED_SPAN_WORDS,
+        )
+        .unwrap();
+        assert_eq!(applied.segments[0].text, "Any chest pain?");
+        assert_eq!(applied.segments[1].text, "No, none.");
+        assert_eq!(applied.segments[2].text, "  Untouched  spacing\nline. ");
+
+        // 3. CJK coalescing never injects bogus ASCII spaces, unspaced CJK shifts are rejected,
+        //    and `verify_verbatim_text` rejects injected ASCII spaces in CJK.
+        let cjk = vec![
+            seg(Some("Speaker 1"), "你好", 0.0, 1.0),
+            seg(None, "世界", 1.0, 2.0),
+        ];
+        let cjk_applied = apply_seam_decisions(
+            &cjk,
+            &[],
+            &[UnassignedReassignment {
+                segment_index: 1,
+                speaker: "Speaker 1".to_owned(),
+            }],
+            MAX_BOUNDARY_SHIFT_WORDS,
+            MAX_UNASSIGNED_SPAN_WORDS,
+        )
+        .unwrap();
+        assert_eq!(cjk_applied.segments.len(), 1);
+        assert_eq!(cjk_applied.segments[0].text, "你好世界");
+        assert!(verify_verbatim_text(&cjk, &cjk_applied.segments));
+        assert!(!verify_verbatim_text(
+            &cjk,
+            &[seg(Some("Speaker 1"), "你好 世 界", 0.0, 2.0)]
+        ));
+
+        let cjk_shift_err = apply_seam_decisions(
+            &[
+                seg(Some("Speaker 1"), "你好世界", 0.0, 1.0),
+                seg(Some("Speaker 2"), "今天很好", 1.0, 2.0),
+            ],
+            &[BoundaryShift {
+                boundary_index: 0,
+                shift_words: 1,
+            }],
+            &[],
+            MAX_BOUNDARY_SHIFT_WORDS,
+            MAX_UNASSIGNED_SPAN_WORDS,
+        )
+        .unwrap_err();
+        assert_eq!(cjk_shift_err, SeamDecisionError::NonSpacedScriptShift);
+    }
+
+    #[test]
+    fn prompt_uses_single_bracketed_unassigned_marker_and_extract_json_handles_preambles() {
+        let segs = vec![
+            seg(Some("Speaker 1"), "Take 500 mg", 0.0, 1.0),
+            seg(None, "twice daily", 1.0, 1.5),
+            seg(Some("Speaker 2"), "Okay.", 1.5, 2.0),
+        ];
+        let prompt = build_seam_user_prompt(&segs, &[0, 1], &[1]);
+        assert!(
+            prompt.contains(SPEAKER_UNASSIGNED_MARKER),
+            "prompt must contain canonical SPEAKER_UNASSIGNED_MARKER"
+        );
+        assert!(
+            !prompt.contains("[[Speaker unassigned]]"),
+            "prompt must never double-bracket unassigned marker: {prompt}"
+        );
+
+        // Bracketed preamble before valid JSON object.
+        assert_eq!(
+            extract_json_payload(r#"[Note: checking roles] {"roles": {"Speaker 1": "Clinician"}}"#),
+            Some(r#"{"roles": {"Speaker 1": "Clinician"}}"#)
+        );
+        // Two JSON blocks with prose between must NOT be accepted whole.
+        assert_eq!(
+            extract_json_payload(r#"{"a": 1} extra text {"b": 2}"#),
+            Some(r#"{"a": 1}"#)
+        );
+        // Bracketed preamble before empty array.
+        assert_eq!(extract_json_payload("[Note: clean] []"), Some("[]"));
+    }
+
+    #[tokio::test]
+    async fn infer_clinical_roles_stratifies_late_speaker_and_rejects_absent_speakers() {
+        // 1. Whitespace-only second speaker must be skipped.
+        let empty_spk2 = vec![
+            seg(Some("Speaker 1"), "Take this daily.", 0.0, 2.0),
+            seg(Some("Speaker 2"), "   \n ", 2.0, 2.5),
+        ];
+        let mock = MockAiProvider::ok(
+            r#"{"roles": {"Speaker 1": "Clinician", "Speaker 2": "Patient"}, "confidence": "high"}"#,
+        );
+        let cfg = RoleTaggingConfig::new("qwen3:8b");
+        let skipped = infer_clinical_roles(&mock, empty_spk2, &cfg).await;
+        assert_eq!(skipped.outcome, RoleTaggingOutcome::Skipped);
+
+        // 2. Long opening monologue (>40 turns) by Speaker 1 followed by late Speaker 2:
+        //    stratified excerpt MUST include Speaker 2 so roles are grounded.
+        let mut long_visit: Vec<TranscriptSegment> = (0..45)
+            .map(|i| {
+                seg(
+                    Some("Speaker 1"),
+                    "Clinical review note.",
+                    i as f64,
+                    i as f64 + 0.8,
+                )
+            })
+            .collect();
+        long_visit.push(seg(
+            Some("Speaker 2"),
+            "My knee hurts when I walk.",
+            45.0,
+            47.0,
+        ));
+        let (excerpt, included) = build_role_excerpt(&long_visit, 40, 4_000);
+        assert!(included.contains("Speaker 1"));
+        assert!(included.contains("Speaker 2"));
+        assert!(excerpt.contains("Speaker 2: My knee hurts"));
+
+        // 3. When a third speaker cannot fit into a tiny char budget, a response
+        //    assigning a high-confidence role to the omitted speaker is rejected.
+        let three = vec![
+            seg(Some("Speaker 1"), &"A".repeat(140), 0.0, 1.0),
+            seg(Some("Speaker 2"), &"B".repeat(140), 1.0, 2.0),
+            seg(Some("Speaker 3"), &"C".repeat(140), 2.0, 3.0),
+        ];
+        let mut tight_cfg = RoleTaggingConfig::new("qwen3:8b");
+        tight_cfg.max_excerpt_chars = 310; // fits Speaker 1 + Speaker 2, omits Speaker 3
+        let mock_absent = MockAiProvider::ok(
+            r#"{"roles": {"Speaker 1": "Clinician", "Speaker 3": "Patient"}, "confidence": "high"}"#,
+        );
+        let res = infer_clinical_roles(&mock_absent, three, &tight_cfg).await;
+        assert_eq!(res.outcome, RoleTaggingOutcome::InvalidResponse);
     }
 }

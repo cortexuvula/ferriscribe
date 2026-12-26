@@ -52,16 +52,20 @@ use medical_core::error::{AppError, AppResult};
 use ndarray::{ArrayViewD, IxDyn};
 use ort::session::Session;
 use ort::session::builder::{GraphOptimizationLevel, PrepackedWeights};
-use ort::value::Tensor;
+use ort::value::{Tensor, TensorRef};
 use tokio_util::sync::CancellationToken;
 use tracing::{debug, info};
+use zeroize::{Zeroize, Zeroizing};
 
 use crate::diarization::SpeakerTurn;
 use crate::models::{
     COMMUNITY1_EMBEDDING_FILENAME, COMMUNITY1_PLDA_FILENAME, COMMUNITY1_SEGMENTATION_FILENAME,
     COMMUNITY1_XVEC_TRANSFORM_FILENAME, community1_dir,
 };
-use crate::vbx::{PldaModel, VbxConfig, ahc_cluster, ahc_labels_to_soft_posteriors, vbx_cluster};
+use crate::vbx::{
+    PldaModel, VbxConfig, ahc_cluster, ahc_labels_to_soft_posteriors, select_vbx_natural_columns,
+    vbx_cluster,
+};
 
 // ---------------------------------------------------------------------------
 // Constants (pyannote/speaker-diarization-community-1 exact framing geometry)
@@ -1224,13 +1228,100 @@ struct WindowSegmentation {
     counts: Vec<f32>,
 }
 
-/// Stage 2 embedding task for one active `(window_idx, local_speaker)` slot.
-struct EmbeddingJob {
+/// Zero-copy view over caller-supplied 16 kHz mono samples (`i16` or `f32`),
+/// avoiding full-recording `f32 -> i16 -> f32` round-trip allocations.
+#[derive(Copy, Clone)]
+enum Community1Audio<'a> {
+    I16(&'a [i16]),
+    F32(&'a [f32]),
+}
+
+impl<'a> Community1Audio<'a> {
+    fn len(&self) -> usize {
+        match self {
+            Self::I16(s) => s.len(),
+            Self::F32(s) => s.len(),
+        }
+    }
+
+    fn is_empty(&self) -> bool {
+        self.len() == 0
+    }
+
+    /// Fill `dst` (length `WINDOW_SAMPLES`) with normalized `[-1.0, 1.0]` `f32`
+    /// samples starting at `start_sample`, zero-padding any tail.
+    fn fill_window_f32(&self, start_sample: usize, dst: &mut [f32], use_kaldi_convert: bool) {
+        let end_sample = (start_sample + dst.len()).min(self.len());
+        let actual_len = end_sample.saturating_sub(start_sample);
+        match self {
+            Self::I16(samples) => {
+                if use_kaldi_convert {
+                    knf_rs::convert_integer_to_float_audio(
+                        &samples[start_sample..end_sample],
+                        &mut dst[..actual_len],
+                    );
+                } else {
+                    for (d, &src) in dst[..actual_len]
+                        .iter_mut()
+                        .zip(&samples[start_sample..end_sample])
+                    {
+                        *d = src as f32 / 32768.0;
+                    }
+                }
+            }
+            Self::F32(samples) => {
+                for (d, &src) in dst[..actual_len]
+                    .iter_mut()
+                    .zip(&samples[start_sample..end_sample])
+                {
+                    *d = if src.is_finite() {
+                        src.clamp(-1.0, 1.0)
+                    } else {
+                        0.0
+                    };
+                }
+            }
+        }
+        dst[actual_len..].fill(0.0);
+    }
+}
+
+/// Stage 2 embedding task grouped per active window so each worker computes
+/// `knf_rs::compute_fbank` on demand and shares that fbank across the 1..=3
+/// active local speakers in the window before immediately zeroizing/dropping it.
+struct WindowEmbeddingTask {
     window_idx: usize,
-    local_speaker: usize,
-    fbank_idx: usize,
-    mask: Vec<f32>,
-    is_clean: bool,
+    start_sample: usize,
+    /// `(local_speaker_slot, mask_weights)` pairs for active speakers in this window.
+    slots: Vec<(usize, Vec<f32>)>,
+}
+
+/// Pack active window tasks into batches whose total mask count stays bounded
+/// by `emb_batch_size` (or a single window's `1..=3` masks if `emb_batch_size < 3`),
+/// keeping peak per-worker fbank RAM around ~1-2 MB instead of buffering all
+/// recording windows upfront.
+fn pack_window_embedding_batches(
+    tasks: &[WindowEmbeddingTask],
+    emb_batch_size: usize,
+) -> Vec<Vec<usize>> {
+    let batch_cap = emb_batch_size.max(1);
+    let mut batches: Vec<Vec<usize>> = Vec::new();
+    let mut current: Vec<usize> = Vec::new();
+    let mut current_masks = 0usize;
+
+    for (task_idx, task) in tasks.iter().enumerate() {
+        let task_masks = task.slots.len();
+        if !current.is_empty() && current_masks + task_masks > batch_cap {
+            batches.push(std::mem::take(&mut current));
+            current_masks = 0;
+        }
+        current.push(task_idx);
+        current_masks += task_masks;
+    }
+    if !current.is_empty() {
+        batches.push(current);
+    }
+    batches
 }
 
 impl Community1Diarizer {
@@ -1262,6 +1353,27 @@ impl Community1Diarizer {
         sample_rate: u32,
         cancel: Option<&CancellationToken>,
     ) -> AppResult<Community1Output> {
+        self.diarize_audio_cancellable(Community1Audio::I16(samples_i16), sample_rate, cancel)
+    }
+
+    /// Zero-copy variant of [`Self::diarize_cancellable`] accepting 16 kHz mono
+    /// `f32` PCM (`[-1.0, 1.0]`), eliminating full-recording `f32 -> i16`
+    /// allocations when callers already hold 16 kHz `f32` audio.
+    pub fn diarize_f32_cancellable(
+        &self,
+        samples_f32: &[f32],
+        sample_rate: u32,
+        cancel: Option<&CancellationToken>,
+    ) -> AppResult<Community1Output> {
+        self.diarize_audio_cancellable(Community1Audio::F32(samples_f32), sample_rate, cancel)
+    }
+
+    fn diarize_audio_cancellable(
+        &self,
+        audio: Community1Audio<'_>,
+        sample_rate: u32,
+        cancel: Option<&CancellationToken>,
+    ) -> AppResult<Community1Output> {
         // First statement by design: re-arm process exit guard on every exit path.
         let _exit_rearm = ExitRearmOnDrop;
 
@@ -1278,7 +1390,7 @@ impl Community1Diarizer {
                 "Invalid speaker bounds: min_speakers ({min_s}) > max_speakers ({max_s})"
             )));
         }
-        if samples_i16.is_empty() {
+        if audio.is_empty() {
             return Ok(Community1Output {
                 turns: Vec::new(),
                 exclusive_turns: Vec::new(),
@@ -1291,11 +1403,11 @@ impl Community1Diarizer {
         }
 
         let hop_frames = compute_hop_frames(self.config.hop_duration_s)?;
-        let window_starts = compute_window_starts(samples_i16.len(), hop_frames);
-        let total_duration_s = samples_i16.len() as f64 / EXPECTED_SAMPLE_RATE as f64;
+        let window_starts = compute_window_starts(audio.len(), hop_frames);
+        let total_duration_s = audio.len() as f64 / EXPECTED_SAMPLE_RATE as f64;
 
         info!(
-            samples = samples_i16.len(),
+            samples = audio.len(),
             windows = window_starts.len(),
             hop_frames,
             workers = self.config.num_workers,
@@ -1307,7 +1419,7 @@ impl Community1Diarizer {
             PldaModel::from_npz_files(&self.paths.xvec_transform_path, &self.paths.plda_path)?;
 
         // Stage 1: Batched powerset segmentation across PrepackedWeights worker pool.
-        let seg_windows = self.run_segmentation_stage(samples_i16, &window_starts, cancel)?;
+        let seg_windows = self.run_segmentation_stage(audio, &window_starts, cancel)?;
         let any_speech = seg_windows
             .iter()
             .any(|w| w.active_frames.iter().any(|&c| c > 0));
@@ -1326,7 +1438,7 @@ impl Community1Diarizer {
 
         // Stage 2: Multi-mask WeSpeaker ResNet34-LM embedding extraction.
         let (slot_embeddings, slot_is_clean) =
-            self.run_embedding_stage(samples_i16, &window_starts, &seg_windows, cancel)?;
+            self.run_embedding_stage(audio, &window_starts, &seg_windows, cancel)?;
 
         if cancel.is_some_and(CancellationToken::is_cancelled) {
             return Err(AppError::Cancelled);
@@ -1356,7 +1468,7 @@ impl Community1Diarizer {
     /// batches of `seg_batch_size` across the shared `PrepackedWeights` pool.
     fn run_segmentation_stage(
         &self,
-        samples_i16: &[i16],
+        audio: Community1Audio<'_>,
         window_starts: &[usize],
         cancel: Option<&CancellationToken>,
     ) -> AppResult<Vec<WindowSegmentation>> {
@@ -1381,7 +1493,8 @@ impl Community1Diarizer {
 
         let worker_count = pool.workers.len().min(batches.len().max(1));
 
-        std::thread::scope(|scope| {
+        let panic_err: Option<AppError> = std::thread::scope(|scope| {
+            let mut handles = Vec::with_capacity(worker_count);
             for worker_idx in 0..worker_count {
                 let pool_ref = &pool;
                 let batches_ref = &batches;
@@ -1389,11 +1502,11 @@ impl Community1Diarizer {
                 let results_ref = &results;
                 let first_err_ref = &first_err;
 
-                scope.spawn(move || {
+                handles.push(scope.spawn(move || {
                     let mut session = pool_ref.workers[worker_idx]
                         .lock()
                         .unwrap_or_else(|p| p.into_inner());
-                    let mut batch_buf: Vec<f32> = Vec::new();
+                    let mut batch_buf: Zeroizing<Vec<f32>> = Zeroizing::new(Vec::new());
 
                     loop {
                         if cancel.is_some_and(CancellationToken::is_cancelled) {
@@ -1418,19 +1531,15 @@ impl Community1Diarizer {
                         }
                         let (base_win, starts_slice) = batches_ref[idx];
                         let b = starts_slice.len();
-                        batch_buf.clear();
                         batch_buf.resize(b * WINDOW_SAMPLES, 0.0_f32);
 
                         for (bi, &start_sample) in starts_slice.iter().enumerate() {
-                            let end_sample = (start_sample + WINDOW_SAMPLES).min(samples_i16.len());
                             let dst_off = bi * WINDOW_SAMPLES;
-                            for (dst, &src) in batch_buf
-                                [dst_off..dst_off + (end_sample - start_sample)]
-                                .iter_mut()
-                                .zip(&samples_i16[start_sample..end_sample])
-                            {
-                                *dst = src as f32 / 32768.0;
-                            }
+                            audio.fill_window_f32(
+                                start_sample,
+                                &mut batch_buf[dst_off..dst_off + WINDOW_SAMPLES],
+                                false,
+                            );
                         }
 
                         let batch_res = run_segmentation_batch(&mut session, &batch_buf, b);
@@ -1452,11 +1561,24 @@ impl Community1Diarizer {
                             }
                         }
                     }
-                });
+                }));
             }
+
+            let mut first_panic: Option<AppError> = None;
+            for handle in handles {
+                if handle.join().is_err() && first_panic.is_none() {
+                    first_panic = Some(AppError::stt_provider(
+                        "Community-1 segmentation worker thread panicked".to_string(),
+                    ));
+                }
+            }
+            first_panic
         });
 
         if let Some(err) = first_err.into_inner().unwrap_or_else(|p| p.into_inner()) {
+            return Err(err);
+        }
+        if let Some(err) = panic_err {
             return Err(err);
         }
 
@@ -1473,18 +1595,19 @@ impl Community1Diarizer {
     }
 
     /// Stage 2: Extract multi-mask `WeSpeaker ResNet34-LM` embeddings across
-    /// the shared `PrepackedWeights` worker pool.
+    /// the shared `PrepackedWeights` worker pool, computing Kaldi Mel filterbanks
+    /// on demand inside each worker thread (~1–2 MB peak RAM instead of ~1 GB).
     fn run_embedding_stage(
         &self,
-        samples_i16: &[i16],
+        audio: Community1Audio<'_>,
         window_starts: &[usize],
         seg_windows: &[WindowSegmentation],
         cancel: Option<&CancellationToken>,
     ) -> AppResult<EmbeddingStageOutput> {
-        let mut window_fbanks: Vec<(usize, Vec<f32>)> = Vec::new();
-        let mut jobs: Vec<EmbeddingJob> = Vec::new();
+        let mut tasks: Vec<WindowEmbeddingTask> = Vec::new();
         let mut slot_is_clean = vec![[false; NUM_LOCAL_SPEAKERS]; seg_windows.len()];
-        let mut window_f32 = vec![0.0_f32; WINDOW_SAMPLES];
+        let mut total_jobs = 0usize;
+        let mut clean_jobs = 0usize;
 
         for (w_idx, (&start_sample, seg)) in
             window_starts.iter().zip(seg_windows.iter()).enumerate()
@@ -1496,28 +1619,7 @@ impl Community1Diarizer {
                 continue;
             }
 
-            // Compute 80-dim mean-centered Kaldi fbank ONCE per active 10 s window.
-            let end_sample = (start_sample + WINDOW_SAMPLES).min(samples_i16.len());
-            let actual_len = end_sample.saturating_sub(start_sample);
-            knf_rs::convert_integer_to_float_audio(
-                &samples_i16[start_sample..end_sample],
-                &mut window_f32[..actual_len],
-            );
-            window_f32[actual_len..].fill(0.0);
-
-            let fbank = knf_rs::compute_fbank(&window_f32)
-                .map_err(|e| AppError::stt_provider(format!("Community-1 fbank failed: {e}")))?;
-            let shape = fbank.shape();
-            if shape.len() != 2 || shape[0] == 0 || shape[1] != 80 {
-                return Err(AppError::stt_provider(format!(
-                    "Unexpected community-1 fbank shape: {shape:?} (expected [frames, 80])"
-                )));
-            }
-            let fbank_frames = shape[0];
-            let fbank_data = fbank.into_raw_vec_and_offset().0;
-            let fbank_idx = window_fbanks.len();
-            window_fbanks.push((fbank_frames, fbank_data));
-
+            let mut slots = Vec::with_capacity(NUM_LOCAL_SPEAKERS);
             for s in 0..NUM_LOCAL_SPEAKERS {
                 if seg.active_frames[s] == 0 {
                     continue;
@@ -1529,27 +1631,32 @@ impl Community1Diarizer {
                 } else {
                     seg.full_masks[s].clone()
                 };
-                jobs.push(EmbeddingJob {
+                total_jobs += 1;
+                if use_clean {
+                    clean_jobs += 1;
+                }
+                slots.push((s, mask));
+            }
+            if !slots.is_empty() {
+                tasks.push(WindowEmbeddingTask {
                     window_idx: w_idx,
-                    local_speaker: s,
-                    fbank_idx,
-                    mask,
-                    is_clean: use_clean,
+                    start_sample,
+                    slots,
                 });
             }
         }
 
         let mut slot_embeddings: Vec<[Option<Vec<f32>>; NUM_LOCAL_SPEAKERS]> =
             (0..seg_windows.len()).map(|_| [None, None, None]).collect();
-        if jobs.is_empty() {
+        if tasks.is_empty() {
             return Ok((slot_embeddings, slot_is_clean));
         }
 
         debug!(
-            active_windows = window_fbanks.len(),
-            embedding_jobs = jobs.len(),
-            clean_jobs = jobs.iter().filter(|j| j.is_clean).count(),
-            "Prepared multi-mask embedding jobs"
+            active_windows = tasks.len(),
+            embedding_jobs = total_jobs,
+            clean_jobs,
+            "Prepared on-demand multi-mask embedding jobs"
         );
 
         let pool = get_or_build_session_pool(
@@ -1559,43 +1666,30 @@ impl Community1Diarizer {
             self.config.session_idle_ttl,
         )?;
 
-        // Group jobs into uniform-shape batches of size `emb_batch_size`.
-        let batch_size = self.config.emb_batch_size.max(1);
-        let mut batches: Vec<Vec<usize>> = Vec::new();
-        let mut current: Vec<usize> = Vec::with_capacity(batch_size);
-        let mut current_frames: Option<usize> = None;
-        for (job_idx, job) in jobs.iter().enumerate() {
-            let f_len = window_fbanks[job.fbank_idx].0;
-            if current.len() >= batch_size || current_frames.is_some_and(|cf| cf != f_len) {
-                batches.push(std::mem::take(&mut current));
-            }
-            current_frames = Some(f_len);
-            current.push(job_idx);
-        }
-        if !current.is_empty() {
-            batches.push(current);
-        }
+        let batches = pack_window_embedding_batches(&tasks, self.config.emb_batch_size);
 
         let next_batch = std::sync::atomic::AtomicUsize::new(0);
-        let job_outputs: Mutex<Vec<Option<Vec<f32>>>> =
-            Mutex::new((0..jobs.len()).map(|_| None).collect());
+        let outputs: Mutex<Vec<[Option<Vec<f32>>; NUM_LOCAL_SPEAKERS]>> =
+            Mutex::new((0..seg_windows.len()).map(|_| [None, None, None]).collect());
         let first_err: Mutex<Option<AppError>> = Mutex::new(None);
         let worker_count = pool.workers.len().min(batches.len().max(1));
 
-        std::thread::scope(|scope| {
+        let panic_err: Option<AppError> = std::thread::scope(|scope| {
+            let mut handles = Vec::with_capacity(worker_count);
             for worker_idx in 0..worker_count {
                 let pool_ref = &pool;
                 let batches_ref = &batches;
-                let jobs_ref = &jobs;
-                let fbanks_ref = &window_fbanks;
+                let tasks_ref = &tasks;
                 let next_batch_ref = &next_batch;
-                let outputs_ref = &job_outputs;
+                let outputs_ref = &outputs;
                 let first_err_ref = &first_err;
 
-                scope.spawn(move || {
+                handles.push(scope.spawn(move || {
                     let mut session = pool_ref.workers[worker_idx]
                         .lock()
                         .unwrap_or_else(|p| p.into_inner());
+                    let mut window_f32: Zeroizing<Vec<f32>> =
+                        Zeroizing::new(vec![0.0_f32; WINDOW_SAMPLES]);
 
                     loop {
                         if cancel.is_some_and(CancellationToken::is_cancelled) {
@@ -1619,15 +1713,20 @@ impl Community1Diarizer {
                         if b_idx >= batches_ref.len() {
                             break;
                         }
-                        let job_indices = &batches_ref[b_idx];
-                        let res =
-                            run_embedding_batch(&mut session, job_indices, jobs_ref, fbanks_ref);
+                        let task_indices = &batches_ref[b_idx];
+                        let res = run_window_embedding_batch(
+                            &mut session,
+                            audio,
+                            task_indices,
+                            tasks_ref,
+                            &mut window_f32,
+                        );
                         match res {
                             Ok(embs) => {
                                 let mut guard =
                                     outputs_ref.lock().unwrap_or_else(|p| p.into_inner());
-                                for (&j_idx, emb) in job_indices.iter().zip(embs) {
-                                    guard[j_idx] = Some(emb);
+                                for ((win_idx, local_spk), emb) in embs {
+                                    guard[win_idx][local_spk] = Some(emb);
                                 }
                             }
                             Err(e) => {
@@ -1640,21 +1739,38 @@ impl Community1Diarizer {
                             }
                         }
                     }
-                });
+                }));
             }
+
+            let mut first_panic: Option<AppError> = None;
+            for handle in handles {
+                if handle.join().is_err() && first_panic.is_none() {
+                    first_panic = Some(AppError::stt_provider(
+                        "Community-1 embedding worker thread panicked".to_string(),
+                    ));
+                }
+            }
+            first_panic
         });
 
         if let Some(err) = first_err.into_inner().unwrap_or_else(|p| p.into_inner()) {
             return Err(err);
         }
-
-        let resolved = job_outputs.into_inner().unwrap_or_else(|p| p.into_inner());
-        for (job, emb_opt) in jobs.into_iter().zip(resolved) {
-            let emb = emb_opt.ok_or_else(|| {
-                AppError::stt_provider("Missing community-1 embedding output".to_string())
-            })?;
-            slot_embeddings[job.window_idx][job.local_speaker] = Some(emb);
+        if let Some(err) = panic_err {
+            return Err(err);
         }
+
+        let resolved = outputs.into_inner().unwrap_or_else(|p| p.into_inner());
+        for task in &tasks {
+            for &(local_spk, _) in &task.slots {
+                if resolved[task.window_idx][local_spk].is_none() {
+                    return Err(AppError::stt_provider(
+                        "Missing community-1 embedding output".to_string(),
+                    ));
+                }
+            }
+        }
+        slot_embeddings = resolved;
 
         Ok((slot_embeddings, slot_is_clean))
     }
@@ -1724,12 +1840,11 @@ impl Community1Diarizer {
             };
             let vbx_res = vbx_cluster(&plda_features, plda_model.psi(), &init_gamma, &vbx_cfg)?;
 
-            let natural_cols: Vec<usize> = vbx_res
-                .pi
-                .iter()
-                .enumerate()
-                .filter_map(|(s, &w)| (w > vbx_cfg.speaker_prune_threshold).then_some(s))
-                .collect();
+            let natural_cols = select_vbx_natural_columns(
+                &vbx_res,
+                vbx_cfg.speaker_prune_threshold,
+                vbx_cfg.max_speakers,
+            );
             let was_forced = vbx_res.constrained_override;
 
             let dim = train_embs[0].len();
@@ -1871,9 +1986,9 @@ fn run_segmentation_batch(
     batch_audio: &[f32],
     batch_size: usize,
 ) -> AppResult<Vec<WindowSegmentation>> {
-    let input = Tensor::from_array((
+    let input = TensorRef::from_array_view((
         [batch_size, 1_usize, WINDOW_SAMPLES],
-        batch_audio.to_vec().into_boxed_slice(),
+        &batch_audio[..batch_size * WINDOW_SAMPLES],
     ))
     .map_err(|e| {
         AppError::stt_provider(format!(
@@ -1969,41 +2084,75 @@ fn run_segmentation_batch(
     Ok(out)
 }
 
-fn run_embedding_batch(
+type WindowEmbeddingBatchOutput = Vec<((usize, usize), Vec<f32>)>;
+
+/// Compute 80-dim Kaldi Mel filterbanks on demand for the 1..=4 windows in
+/// `task_indices`, run batched `WeSpeaker ResNet34-LM` inference, and zeroize
+/// all audio-derived filterbank buffers before returning.
+fn run_window_embedding_batch(
     session: &mut Session,
-    job_indices: &[usize],
-    jobs: &[EmbeddingJob],
-    window_fbanks: &[(usize, Vec<f32>)],
-) -> AppResult<Vec<Vec<f32>>> {
-    let b = job_indices.len();
-    if b == 0 {
+    audio: Community1Audio<'_>,
+    task_indices: &[usize],
+    tasks: &[WindowEmbeddingTask],
+    window_f32: &mut Zeroizing<Vec<f32>>,
+) -> AppResult<WindowEmbeddingBatchOutput> {
+    let total_masks: usize = task_indices.iter().map(|&i| tasks[i].slots.len()).sum();
+    if total_masks == 0 {
         return Ok(Vec::new());
     }
-    let fbank_frames = window_fbanks[jobs[job_indices[0]].fbank_idx].0;
-    let mask_frames = jobs[job_indices[0]].mask.len();
 
-    let mut feat_batch = Vec::with_capacity(b * fbank_frames * 80);
-    let mut weight_batch = Vec::with_capacity(b * mask_frames);
-    for &j_idx in job_indices {
-        let job = &jobs[j_idx];
-        let (ff, fdata) = &window_fbanks[job.fbank_idx];
-        if *ff != fbank_frames || job.mask.len() != mask_frames {
-            return Err(AppError::stt_provider(
-                "Inconsistent batch shapes in community-1 embedding runner".to_string(),
-            ));
+    let mask_frames = tasks[task_indices[0]].slots[0].1.len();
+    let mut fbank_frames: Option<usize> = None;
+    let mut feat_batch: Zeroizing<Vec<f32>> = Zeroizing::new(Vec::new());
+    let mut weight_batch: Vec<f32> = Vec::with_capacity(total_masks * mask_frames);
+    let mut targets: Vec<(usize, usize)> = Vec::with_capacity(total_masks);
+
+    for &t_idx in task_indices {
+        let task = &tasks[t_idx];
+        audio.fill_window_f32(task.start_sample, window_f32.as_mut_slice(), true);
+        let fbank = knf_rs::compute_fbank(window_f32.as_slice())
+            .map_err(|e| AppError::stt_provider(format!("Community-1 fbank failed: {e}")))?;
+        window_f32.as_mut_slice().zeroize();
+
+        let shape = fbank.shape();
+        if shape.len() != 2 || shape[0] == 0 || shape[1] != 80 {
+            return Err(AppError::stt_provider(format!(
+                "Unexpected community-1 fbank shape: {shape:?} (expected [frames, 80])"
+            )));
         }
-        feat_batch.extend_from_slice(fdata);
-        weight_batch.extend_from_slice(&job.mask);
+        let ff = shape[0];
+        if let Some(expected_ff) = fbank_frames {
+            if ff != expected_ff {
+                return Err(AppError::stt_provider(
+                    "Inconsistent fbank frame count in community-1 embedding batch".to_string(),
+                ));
+            }
+        } else {
+            fbank_frames = Some(ff);
+            feat_batch.reserve(total_masks * ff * 80);
+        }
+        let fbank_data = Zeroizing::new(fbank.into_raw_vec_and_offset().0);
+
+        for (local_spk, mask) in &task.slots {
+            if mask.len() != mask_frames {
+                return Err(AppError::stt_provider(
+                    "Inconsistent mask length in community-1 embedding batch".to_string(),
+                ));
+            }
+            feat_batch.extend_from_slice(fbank_data.as_slice());
+            weight_batch.extend_from_slice(mask);
+            targets.push((task.window_idx, *local_spk));
+        }
     }
 
-    let feats_tensor =
-        Tensor::from_array(([b, fbank_frames, 80_usize], feat_batch.into_boxed_slice())).map_err(
-            |e| {
-                AppError::stt_provider(format!(
-                    "Failed to create community-1 embedding input_features tensor: {e}"
-                ))
-            },
-        )?;
+    let b = targets.len();
+    let ff = fbank_frames.unwrap_or(0);
+    let feats_tensor = TensorRef::from_array_view(([b, ff, 80_usize], feat_batch.as_slice()))
+        .map_err(|e| {
+            AppError::stt_provider(format!(
+                "Failed to create community-1 embedding input_features tensor: {e}"
+            ))
+        })?;
     let weights_tensor = Tensor::from_array(([b, mask_frames], weight_batch.into_boxed_slice()))
         .map_err(|e| {
             AppError::stt_provider(format!(
@@ -2037,14 +2186,14 @@ fn run_embedding_batch(
     }
     let emb_dim = shape[1] as usize;
     let mut results = Vec::with_capacity(b);
-    for i in 0..b {
+    for (i, target) in targets.into_iter().enumerate() {
         let slice = &data[i * emb_dim..(i + 1) * emb_dim];
         if slice.iter().any(|v| !v.is_finite()) {
             return Err(AppError::stt_provider(
                 "Community-1 embedding model produced non-finite values".to_string(),
             ));
         }
-        results.push(slice.to_vec());
+        results.push((target, slice.to_vec()));
     }
     Ok(results)
 }
@@ -2389,5 +2538,48 @@ mod tests {
         drop(held_b);
         *now.lock().unwrap() += Duration::from_secs(600);
         assert_eq!(cache.evict_idle(ttl), 2);
+    }
+
+    #[test]
+    fn on_demand_embedding_batch_packing_bounds_masks_and_f32_entry_guards_match_i16() {
+        let tasks = vec![
+            WindowEmbeddingTask {
+                window_idx: 0,
+                start_sample: 0,
+                slots: vec![(0, vec![1.0; 4]), (1, vec![1.0; 4])],
+            },
+            WindowEmbeddingTask {
+                window_idx: 1,
+                start_sample: 16_000,
+                slots: vec![(0, vec![1.0; 4]), (1, vec![1.0; 4]), (2, vec![1.0; 4])],
+            },
+            WindowEmbeddingTask {
+                window_idx: 2,
+                start_sample: 32_000,
+                slots: vec![(0, vec![1.0; 4])],
+            },
+        ];
+        // emb_batch_size = 4: task 0 (2 masks) + task 1 (3 masks) > 4 -> split!
+        // task 1 (3 masks) + task 2 (1 mask) == 4 -> packed together!
+        let batches = pack_window_embedding_batches(&tasks, 4);
+        assert_eq!(batches, vec![vec![0], vec![1, 2]]);
+
+        // Zero-copy f32 entrypoint handles empty audio, sample-rate guard, and cancellation.
+        let diarizer = Community1Diarizer::new(Community1ModelPaths::from_app_data_dir(Path::new(
+            "/nonexistent",
+        )));
+        let empty = diarizer.diarize_f32_cancellable(&[], 16_000, None).unwrap();
+        assert!(empty.turns.is_empty());
+        assert!(
+            diarizer
+                .diarize_f32_cancellable(&[0.0; 160], 8_000, None)
+                .is_err()
+        );
+        let tok = CancellationToken::new();
+        tok.cancel();
+        assert!(matches!(
+            diarizer.diarize_f32_cancellable(&[0.1; 160], 16_000, Some(&tok)),
+            Err(AppError::Cancelled)
+        ));
     }
 }

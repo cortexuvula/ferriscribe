@@ -48,13 +48,14 @@ use std::num::NonZeroUsize;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, OnceLock};
-use std::time::{Duration, Instant};
+use std::time::{Duration, Instant, SystemTime};
 
 use ndarray::{Array1, ArrayViewD, IxDyn};
 use ort::session::Session;
 use ort::session::builder::{GraphOptimizationLevel, PrepackedWeights};
-use ort::value::{Tensor, TensorRef};
+use ort::value::TensorRef;
 use tokio_util::sync::CancellationToken;
+use zeroize::{Zeroize, Zeroizing};
 
 /// Process-global ONNX Runtime environment, unified via
 /// [`crate::shared_ort_environment`] so `diarization`, `community1`, and
@@ -227,24 +228,43 @@ pub type DiarizerPoolLoader<P> =
 pub type DiarizerCacheClock = Arc<dyn Fn() -> Instant + Send + Sync>;
 
 /// Cache of one loaded ONNX diarizer session pool, keyed by
-/// `(segmentation_path, embedding_path)` and minimum worker count.
+/// `(segmentation_path, seg_fingerprint, embedding_path, emb_fingerprint)` and
+/// minimum worker count, with out-of-lock loading so multi-second ONNX model
+/// builds never block idle eviction or concurrent readers.
 ///
-/// Mirrors [`crate::whisper::WhisperContextCache`]: avoids reloading and
-/// re-optimizing `segmentation-3.0.onnx` + `wespeaker_en_voxceleb_CAM++.onnx`
-/// on every recording while supporting idle eviction after disuse so resident
-/// weights do not pin RAM indefinitely.
+/// Mirrors [`crate::community1::Community1PoolCache`] and
+/// [`crate::whisper::WhisperContextCache`].
 pub struct DiarizerSessionCache<P> {
     loader: DiarizerPoolLoader<P>,
     clock: DiarizerCacheClock,
-    inner: Mutex<Option<CachedDiarizerPool<P>>>,
+    inner: Mutex<DiarizerCacheState<P>>,
 }
+
+struct DiarizerCacheState<P> {
+    entry: Option<CachedDiarizerPool<P>>,
+    generation: u64,
+}
+
+type FileFingerprint = Option<(u64, u128)>;
 
 struct CachedDiarizerPool<P> {
     segmentation_path: PathBuf,
     embedding_path: PathBuf,
+    seg_fingerprint: FileFingerprint,
+    emb_fingerprint: FileFingerprint,
     workers: usize,
     pool: Arc<P>,
     last_used: Instant,
+}
+
+fn optional_file_fingerprint(path: &Path) -> FileFingerprint {
+    let meta = std::fs::metadata(path).ok()?;
+    let mtime_nanos = meta
+        .modified()
+        .ok()
+        .and_then(|t| t.duration_since(SystemTime::UNIX_EPOCH).ok())
+        .map_or(0, |d| d.as_nanos());
+    Some((meta.len(), mtime_nanos))
 }
 
 impl<P> DiarizerSessionCache<P> {
@@ -258,13 +278,18 @@ impl<P> DiarizerSessionCache<P> {
         Self {
             loader,
             clock,
-            inner: Mutex::new(None),
+            inner: Mutex::new(DiarizerCacheState {
+                entry: None,
+                generation: 0,
+            }),
         }
     }
 
-    /// Return a cached pool for `(segmentation_path, embedding_path)` with at
-    /// least `min_workers` worker sessions, loading/growing it on demand and
-    /// refreshing the idle timestamp on every hit. Failed loads are never cached.
+    /// Return a cached pool for `(segmentation_path, embedding_path)` matching
+    /// current on-disk `(file_len, mtime)` fingerprints with at least
+    /// `min_workers` worker sessions, loading/growing it outside the cache lock
+    /// and refreshing the idle timestamp on every hit. Failed loads are never
+    /// cached.
     pub fn get(
         &self,
         segmentation_path: &Path,
@@ -272,26 +297,55 @@ impl<P> DiarizerSessionCache<P> {
         min_workers: usize,
     ) -> AppResult<Arc<P>> {
         let min_workers = min_workers.max(1);
-        let mut guard = self
+        let seg_fingerprint = optional_file_fingerprint(segmentation_path);
+        let emb_fingerprint = optional_file_fingerprint(embedding_path);
+
+        let start_generation = {
+            let mut state = self
+                .inner
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            if let Some(cached) = state.entry.as_mut()
+                && cached.segmentation_path == segmentation_path
+                && cached.embedding_path == embedding_path
+                && cached.seg_fingerprint == seg_fingerprint
+                && cached.emb_fingerprint == emb_fingerprint
+                && cached.workers >= min_workers
+            {
+                cached.last_used = (self.clock)();
+                return Ok(Arc::clone(&cached.pool));
+            }
+            state.generation
+        };
+
+        // Load outside the cache mutex so multi-second ONNX session builds do
+        // not block `evict_if_idle` or `clear`.
+        let pool = (self.loader)(segmentation_path, embedding_path, min_workers)?;
+
+        let mut state = self
             .inner
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner());
-        if let Some(cached) = guard.as_mut()
-            && cached.segmentation_path == segmentation_path
-            && cached.embedding_path == embedding_path
-            && cached.workers >= min_workers
-        {
-            cached.last_used = (self.clock)();
-            return Ok(Arc::clone(&cached.pool));
+        if state.generation == start_generation {
+            let keep_existing = state.entry.as_ref().is_some_and(|existing| {
+                existing.segmentation_path == segmentation_path
+                    && existing.embedding_path == embedding_path
+                    && existing.seg_fingerprint == seg_fingerprint
+                    && existing.emb_fingerprint == emb_fingerprint
+                    && existing.workers >= min_workers
+            });
+            if !keep_existing {
+                state.entry = Some(CachedDiarizerPool {
+                    segmentation_path: segmentation_path.to_owned(),
+                    embedding_path: embedding_path.to_owned(),
+                    seg_fingerprint,
+                    emb_fingerprint,
+                    workers: min_workers,
+                    pool: Arc::clone(&pool),
+                    last_used: (self.clock)(),
+                });
+            }
         }
-        let pool = (self.loader)(segmentation_path, embedding_path, min_workers)?;
-        *guard = Some(CachedDiarizerPool {
-            segmentation_path: segmentation_path.to_owned(),
-            embedding_path: embedding_path.to_owned(),
-            workers: min_workers,
-            pool: Arc::clone(&pool),
-            last_used: (self.clock)(),
-        });
         Ok(pool)
     }
 
@@ -303,27 +357,35 @@ impl<P> DiarizerSessionCache<P> {
     /// refreshing `last_used` instead so long runs do not trigger duplicate
     /// multi-hundred-MB reloads.
     pub fn evict_if_idle(&self, max_idle: Duration) -> bool {
-        let mut guard = self
+        let mut state = self
             .inner
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner());
-        match guard.as_mut() {
+        match state.entry.as_mut() {
             Some(cached) if Arc::strong_count(&cached.pool) > 1 => {
                 cached.last_used = (self.clock)();
                 false
             }
             Some(cached) if (self.clock)().duration_since(cached.last_used) < max_idle => false,
-            _ => guard.take().is_some(),
+            _ => {
+                if state.entry.take().is_some() {
+                    state.generation = state.generation.wrapping_add(1);
+                    true
+                } else {
+                    false
+                }
+            }
         }
     }
 
     /// Unconditionally drop any cached session pool. Returns `true` if one was present.
     pub fn clear(&self) -> bool {
-        let mut guard = self
+        let mut state = self
             .inner
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner());
-        guard.take().is_some()
+        state.generation = state.generation.wrapping_add(1);
+        state.entry.take().is_some()
     }
 }
 
@@ -818,14 +880,29 @@ pub(crate) fn diarize_best_available_with_legacy_paths(
         if let Some(w) = max_workers {
             config.num_workers = config.num_workers.min(w.max(1)).clamp(1, 4);
         }
-        let samples_i16 = crate::audio_prep::f32_to_i16(samples_f32);
         let diarizer = crate::community1::Community1Diarizer::with_config(paths, config);
-        let output = diarizer.diarize_cancellable(&samples_i16, sample_rate, cancel)?;
-        return Ok(DiarizationOutput {
-            turns: output.turns,
-            exclusive_turns: Some(output.exclusive_turns),
-            engine: ENGINE_COMMUNITY1,
-        });
+        match diarizer.diarize_f32_cancellable(samples_f32, sample_rate, cancel) {
+            Ok(output) => {
+                return Ok(DiarizationOutput {
+                    turns: output.turns,
+                    exclusive_turns: Some(output.exclusive_turns),
+                    engine: ENGINE_COMMUNITY1,
+                });
+            }
+            Err(AppError::Cancelled) => return Err(AppError::Cancelled),
+            Err(err) => {
+                let legacy_available = crate::models::is_downloaded_file(seg_path)
+                    && crate::models::is_downloaded_file(emb_path);
+                if legacy_available {
+                    tracing::warn!(
+                        fallback = ENGINE_PYANNOTE30,
+                        "Community-1 diarization failed to load or run; falling back to pyannote-3.0"
+                    );
+                } else {
+                    return Err(err);
+                }
+            }
+        }
     }
 
     let fallback_cancel = CancellationToken::new();
@@ -914,6 +991,24 @@ fn push_segment_if_valid(
         clean_ranges: vec![(start_idx, end_idx)],
         local_group_id: 0,
     });
+}
+
+/// Select the argmax powerset class index (`0..7`), ignoring non-finite logits
+/// (`NaN`, `±Inf`) and falling back to class `0` (silence) when no channel is
+/// finite. Avoids `f32::total_cmp` promoting `+NaN` above finite logits.
+pub(crate) fn argmax_powerset_logits<I>(logits: I) -> usize
+where
+    I: IntoIterator<Item = f32>,
+{
+    let mut best_idx = 0usize;
+    let mut best_val = f32::NEG_INFINITY;
+    for (idx, v) in logits.into_iter().enumerate() {
+        if v.is_finite() && v > best_val {
+            best_val = v;
+            best_idx = idx;
+        }
+    }
+    if best_val.is_finite() { best_idx } else { 0 }
 }
 
 /// Decode a pyannote `segmentation-3.0` powerset class index (`0..=6`) into a
@@ -1452,12 +1547,7 @@ impl SpeakerDiarizer {
                         for (k, frames) in view.outer_iter().enumerate() {
                             let mut masks = Vec::with_capacity(SEGMENTATION_FRAMES);
                             for frame in frames.axis_iter(ndarray::Axis(0)) {
-                                let max_index = frame
-                                    .iter()
-                                    .enumerate()
-                                    .max_by(|a, b| a.1.total_cmp(b.1).then_with(|| b.0.cmp(&a.0)))
-                                    .map(|(idx, _)| idx)
-                                    .unwrap_or(0);
+                                let max_index = argmax_powerset_logits(frame.iter().copied());
                                 masks.push(decode_powerset_class(max_index));
                             }
                             local_out.push((win_start + k, masks));
@@ -1589,9 +1679,11 @@ impl SpeakerDiarizer {
 
                         // Compute 80-dim Mel filterbank features in parallel across workers.
                         let features = knf_rs::compute_fbank(&samples_f32).map_err(|e| {
+                            samples_f32.zeroize();
                             abort.store(true, Ordering::Release);
                             AppError::stt_provider(format!("fbank computation failed: {e}"))
                         })?;
+                        samples_f32.zeroize();
                         let feat_shape = features.shape().to_vec(); // [frames, 80]
                         if feat_shape.len() != 2 || feat_shape[0] == 0 || feat_shape[1] == 0 {
                             abort.store(true, Ordering::Release);
@@ -1599,12 +1691,12 @@ impl SpeakerDiarizer {
                                 "Unexpected fbank feature shape: {feat_shape:?}"
                             )));
                         }
-                        let feat_data = features.into_raw_vec_and_offset().0;
+                        let feat_data = Zeroizing::new(features.into_raw_vec_and_offset().0);
 
                         // Variable-length B=1 input [1, frames, 80] — NEVER zero-pad CAM++!
-                        let input = Tensor::from_array((
+                        let input = TensorRef::from_array_view((
                             [1_usize, feat_shape[0], feat_shape[1]],
-                            feat_data.into_boxed_slice(),
+                            feat_data.as_slice(),
                         ))
                         .map_err(|e| {
                             abort.store(true, Ordering::Release);
@@ -2557,6 +2649,7 @@ fn cosine_similarity(a: &Array1<f32>, b: &Array1<f32>) -> f32 {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use ort::value::Tensor;
     use std::cmp::Ordering;
     use std::path::PathBuf;
     // Aliased to avoid colliding with `std::cmp::Ordering`.
@@ -4864,5 +4957,110 @@ mod tests {
         );
         // Safe to call when caches are empty (no panic).
         let _ = evict_diarizer_cache_if_idle(Duration::from_secs(60));
+    }
+
+    #[test]
+    fn argmax_powerset_logits_ignores_nan_and_inf_and_falls_back_to_silence() {
+        // +NaN in channel 6 ({S1, S2}) must NEVER win over finite channel 1 ({S0}).
+        assert_eq!(
+            argmax_powerset_logits([-5.0, -0.2, -4.0, -4.0, -4.0, -4.0, f32::NAN]),
+            1
+        );
+        // All non-finite logits must fall back to class 0 (silence).
+        assert_eq!(argmax_powerset_logits([f32::NAN; 7]), 0);
+        assert_eq!(argmax_powerset_logits([f32::INFINITY; 7]), 0);
+        assert_eq!(argmax_powerset_logits([f32::NEG_INFINITY; 7]), 0);
+        // Ties break deterministically to lowest index.
+        assert_eq!(argmax_powerset_logits([-1.0, -1.0, -2.0]), 0);
+    }
+
+    #[test]
+    fn diarizer_session_cache_invalidates_on_file_change_and_loads_outside_lock() {
+        use std::sync::Barrier;
+
+        struct DummyPool(usize);
+        let dir = tempfile::tempdir().unwrap();
+        let seg = dir.path().join("seg.onnx");
+        let emb = dir.path().join("emb.onnx");
+        std::fs::write(&seg, b"v1-seg").unwrap();
+        std::fs::write(&emb, b"v1-emb").unwrap();
+
+        let loads = Arc::new(AtomicUsize::new(0));
+        let loader: DiarizerPoolLoader<DummyPool> = {
+            let loads = Arc::clone(&loads);
+            Arc::new(move |_, _, workers| {
+                let id = loads.fetch_add(1, AtomicOrdering::SeqCst) + 1;
+                Ok(Arc::new(DummyPool(id * 10 + workers)))
+            })
+        };
+        let cache = DiarizerSessionCache::new(loader);
+
+        let p1 = cache.get(&seg, &emb, 2).unwrap();
+        let p2 = cache.get(&seg, &emb, 2).unwrap();
+        assert!(Arc::ptr_eq(&p1, &p2));
+        assert_eq!(loads.load(AtomicOrdering::SeqCst), 1);
+
+        // Replacing model file on disk (different length) must invalidate cache!
+        std::fs::write(&seg, b"v2-seg-updated-bytes").unwrap();
+        let p3 = cache.get(&seg, &emb, 2).unwrap();
+        assert!(!Arc::ptr_eq(&p1, &p3));
+        assert_eq!(loads.load(AtomicOrdering::SeqCst), 2);
+
+        // Out-of-lock loading: `evict_if_idle` on another thread must NOT block
+        // while `loader` is in progress!
+        let entered = Arc::new(Barrier::new(2));
+        let release = Arc::new(Barrier::new(2));
+        let slow_loader: DiarizerPoolLoader<DummyPool> = {
+            let entered = Arc::clone(&entered);
+            let release = Arc::clone(&release);
+            Arc::new(move |_, _, _| {
+                entered.wait();
+                release.wait();
+                Ok(Arc::new(DummyPool(99)))
+            })
+        };
+        let slow_cache = Arc::new(DiarizerSessionCache::new(slow_loader));
+        let c_bg = Arc::clone(&slow_cache);
+        let seg_bg = seg.clone();
+        let emb_bg = emb.clone();
+        let t = std::thread::spawn(move || c_bg.get(&seg_bg, &emb_bg, 1).unwrap());
+
+        entered.wait();
+        // Cache lock MUST be free while `slow_loader` is blocked on `release`.
+        assert!(!slow_cache.evict_if_idle(Duration::from_secs(0)));
+        release.wait();
+        assert_eq!(t.join().unwrap().0, 99);
+    }
+
+    #[test]
+    fn diarize_best_available_falls_back_to_pyannote30_when_community1_fails_to_load() {
+        let dir = tempfile::tempdir().unwrap();
+        // Seed corrupt (zero-filled) community-1 catalog files so
+        // `resolve_community1_app_data_dir` selects community-1, which then
+        // fails to load `xvec_transform.npz`.
+        let c1_dir = crate::models::community1_dir(dir.path());
+        std::fs::create_dir_all(&c1_dir).unwrap();
+        for entry in crate::models::COMMUNITY1_CATALOG {
+            let f = std::fs::File::create(c1_dir.join(entry.filename)).unwrap();
+            f.set_len(entry.size_bytes).unwrap();
+        }
+        // Seed legacy pyannote-3.0 placeholder files so fallback is attempted.
+        for model in crate::models::available_pyannote_models(dir.path()) {
+            let path = crate::models::pyannote_model_path(dir.path(), &model.filename);
+            std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+            let f = std::fs::File::create(&path).unwrap();
+            f.set_len(model.size_bytes).unwrap();
+        }
+
+        // Calling with non-empty audio: community-1 fails on `.npz` load,
+        // falls back to pyannote-3.0, which then fails loading the fake ONNX
+        // ("Failed to load segmentation model") — proving fallback fired!
+        let err = diarize_best_available(dir.path(), &[0.1_f32; 1600], 16_000, None, None, None)
+            .unwrap_err();
+        assert!(
+            err.to_string()
+                .contains("Failed to load segmentation model"),
+            "expected fallback to pyannote-3.0 loader error, got: {err}"
+        );
     }
 }
