@@ -1,6 +1,6 @@
 {
   "name": "rust-medical-assistant",
-  "version": "0.96.5",
+  "version": "0.96.6",
   "type": "module",
   "scripts": {
     "build": "vite build",

@@ -9,6 +9,29 @@ library crates version independently and are not bumped with app releases.
 Releases before 0.86.0 were recorded only as version-bump commits (e.g.
 `chore(release): vX.Y.Z`) — see `git log --oneline --grep='release' --grep='bump version'`.
 
+## [0.96.6] — 2026-12-25 — Record pipeline hardening (22 audit fixes)
+
+Addresses all 22 verified findings from a full end-to-end audit of the Record
+pipeline across audio capture/storage/recovery, STT/diarization/SOAP
+post-processing, edit-coordinator purge/PHI logging, and the RecordTab frontend:
+
+### Security
+- **Private `0600` capture & import WAVs, failed-import shredding, and cancelled-WAV cleanup (`crates/audio/src/{capture,convert}.rs`, `src-tauri/src/commands/{audio,mod}.rs`):**
+  Enabled `0600` `O_CREAT | O_EXCL` regular-file WAV creation (refusing symlinks and truncation) for both live capture and converted non-WAV imports, tightened default `recordings/` directory creation to `0700` on Unix, added an 8-hex UUID suffix to `capture_wav_filename` (eliminating DST fall-back collisions), added zero-overwrite + `sync_all` in `convert::PartialOutputGuard::drop`, and enqueued qualified `pending_file_removals` cleanup intents when `discard_cancelled_recording` encounters `ArtifactAccess::Mutation` `Busy` so cancelled plaintext PHI WAVs are deterministically shredded rather than preserved on reboot.
+- **PHI-safe logging across pipeline, SOAP training capture, edit save, and import cleanup (`src-tauri/src/commands/{generation/soap,recordings_edit,pipeline,recordings}.rs`):**
+  Replaced 10 raw `error = %e` `tracing::warn!` sites with `crate::phi_safe_log::*` error-kind/code helpers and added source/runtime regression guards.
+
+### Fixed
+- **Audio capture slot lifecycle, pause health & restore frontier (`src-tauri/src/commands/{audio,recovery}.rs`, `crates/audio/src/capture.rs`):**
+  Held `recording_active` via RAII `RecordingSlotGuard` through `CaptureHandle::drop`, `live_diarization.finish_and_store`, DB insert/reserve, and `publish_binding` (and through `live_diar.cancel()` + WAV cleanup on cancel) with unconditional release on `JoinError`/errors; added pre-init ownership registration and post-init re-verification so slow/cancelled/exiting inits cannot publish unguarded captures or clobber active takes; subtracted pause intervals from `CaptureHealth` elapsed/signal/staleness metrics to eliminate false silence alerts on resume and inflated `signal_secs` in `verdict_is_silent`; offloaded `enter_restore_mode` sentinel writes to `spawn_blocking` with `ClosingLease::resume().await` on failure.
+- **Streaming `community-1` PLDA parity, mid-STT cancellation, SOAP formatting, ICD-9 extraction & blank prompts (`crates/stt-providers/src/streaming_diar.rs`, `src-tauri/src/commands/{transcription/inner,settings}.rs`, `crates/processing/src/{soap_generator/{postprocess,prompt_template},peer_discussion/prompt_template}.rs`):**
+  Stopped L2-normalizing raw x-vectors before `PldaModel::transform()` in live streaming `community-1` diarization (matching offline `community1.rs`); propagated `AppError::Cancelled` cleanly across both pass-1 and beam-search retry `stt.transcribe` error paths; prevented `format_soap_paragraphs` from splitting routine clinical bullets/prose ending in `plan`/`follow-up`/`assessment`; tightened `ICD9_CODE_TOKEN_RE` (100% coverage of all 7,122 BC MSP codes) and separator matching so numeric ranges/ratios after commas never fabricate bogus ICD-9 codes; trimmed whitespace-only custom SOAP/Peer Discussion prompts so they fall back to specialty/default + `SAFETY_BLOCK` and persist as `None`.
+- **Purged edit-operation quit deadlock & RAM PHI eviction (`src-tauri/src/{edit_coordinator,sweeps}.rs`, `src-tauri/src/commands/recordings.rs`):**
+  Added async `EditCoordinator::evict_purged_edit_operations` pruning all registry and admission maps (triggering `OpEntry::drop` PHI zeroization) and wired it into both `purge_trash_now` and `post_retention_purge_cleanup` so purging a recording with unsettled edit ops no longer deadlocks Quit/Close/Restart.
+- **RecordTab, Recordings, GeneratedDrafts & AudioStore state coherence (`src/lib/pages/RecordTab.svelte`, `src/lib/pages/record/{PipelineStatus,RecordingStateCards}.svelte`, `src/lib/stores/{pipeline,recordings,generatedDrafts,audio}.svelte.ts`, `src/lib/components/settings/Prompts.svelte`):**
+  Aborted all 5 RecordTab pipeline/regeneration callers when combined notes + OCR exceed 50,000 chars; refreshed `selectedRecording` on `handleRegenerateSoap` `applied` (preventing silent V2 overwrite in `EditorTab`), guarded `Cmd+Enter` during active pipelines, and surfaced regenerate errors via toast; stopped `syncNow()` from suppressing `recording-updated` refreshes; detected soft-deleted auto-trashed recordings in `handleRetentionUpdated`; restricted `handleRemoteUpdate` selection-clearing to true missing/trashed errors; added busy guard + `preservation_failed` → `draft_retained` transition on Retry Save Draft; eliminated post-upload and `auto_generate_soap` cancel dead-ends; fenced `generatedDrafts.apply()` against mid-apply patient switches; gated `AudioStore` transitions with `_busy` + monotonic `transitionEpoch` + post-init `listenerEpoch`.
+- **CI & dependencies:** Fixed Linux `posix_fsync` dead-code lint, serialized `vocabulary_corrector` cache tests, added `ETXTBSY` spawn retry in `cohere_provider`, and updated `windows-sys` (`0.101.0`), `lopdf` (`0.48.0`), and Cargo/GitHub Actions dependencies.
+
 ## [0.96.5] — 2026-12-24 — Linux local OS read-aloud TTS in Translate
 
 ### Added
