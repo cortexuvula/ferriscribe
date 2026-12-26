@@ -61,13 +61,13 @@ describe('audioHealthAlert', () => {
 
   it('does not flag a dead stream during the startup grace window', () => {
     const early = audioHealthAlert(
-      event({ secs_since_last_data: null, elapsed_secs: 2, has_signal: false }),
+      event({ secs_since_last_data: null, elapsed_secs: 2, duration_secs: 2, has_signal: false }),
     );
     expect(early).toBeNull();
     // Bluetooth HFP negotiation can delay the first buffer by several
     // seconds — 7 s without data must NOT trigger the danger banner.
     const negotiating = audioHealthAlert(
-      event({ secs_since_last_data: null, elapsed_secs: 7, has_signal: false }),
+      event({ secs_since_last_data: null, elapsed_secs: 7, duration_secs: 7, has_signal: false }),
     );
     expect(negotiating).toBeNull();
   });
@@ -86,9 +86,18 @@ describe('audioHealthAlert', () => {
 
   it('does not warn about missing speech within the grace window', () => {
     const early = audioHealthAlert(
-      event({ has_signal: false, secs_since_last_sound: null, elapsed_secs: 10 }),
+      event({ has_signal: false, secs_since_last_sound: null, elapsed_secs: 10, duration_secs: 10 }),
     );
     expect(early).toBeNull();
+  });
+
+  it('uses active duration_secs (excluding pauses) for the first-signal grace window (#11-12)', () => {
+    // Recording started, paused for 35s before patient entered, resumed for 5s:
+    // wall-clock elapsed_secs is 40s (>= 15s) but active duration_secs is only 5s.
+    const afterPause = audioHealthAlert(
+      event({ has_signal: false, secs_since_last_sound: null, elapsed_secs: 40, duration_secs: 5 }),
+    );
+    expect(afterPause).toBeNull();
   });
 
   it('warns when established signal goes quiet while data still flows', () => {

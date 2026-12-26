@@ -428,12 +428,16 @@ class RecordingsStore {
       for (const field of CONTENT_FIELDS) {
         const target = editorFrontier.target(id, field)!;
         if (field === 'synopsis') {
-          if (editorFrontier.hasDraft(id)) {
-            const value = editorFrontier.value(target, String(recording.metadata?.synopsis ?? ''));
-            recording.metadata = { ...recording.metadata, synopsis: value };
+          const existing =
+            typeof recording.metadata?.synopsis === 'string'
+              ? recording.metadata.synopsis
+              : null;
+          const resolved = editorFrontier.overlay(target, existing);
+          if (resolved !== existing) {
+            recording.metadata = { ...recording.metadata, synopsis: resolved };
           }
         } else {
-          recording[field] = editorFrontier.value(target, recording[field] ?? '');
+          recording[field] = editorFrontier.overlay(target, recording[field]);
         }
       }
     }
@@ -485,6 +489,9 @@ class RecordingsStore {
       // COMMIT fence (RC-1): kill any read that started during the
       // mutation window before the surgery/refreshes below run.
       const killedListQuery = this.fenceMutationCompletion();
+      // Cancel pending autosave timers and evict trashed editor state so
+      // trashed recordings cannot fire doomed saves or deadlock app close.
+      this.evictTrashedRecordings([id]);
       this.list = this.list.filter((r) => r.id !== id);
       // The removed row occupied a consumed raw position — shift the next
       // raw offset with it or the row that slides into its place is
@@ -558,6 +565,7 @@ class RecordingsStore {
       // reload-on-killed-load is needed here: the surgery's empty list IS
       // the exact post-commit truth under every filter.
       this.fenceMutationCompletion();
+      this.evictTrashedRecordings(result.ids);
       this.list = [];
       this.hasMore = false;
       this.nextRawOffset = 0;
@@ -807,6 +815,7 @@ class RecordingsStore {
       const result = await deleteRecordingsCreatedBetween(startIso, endIso);
       // COMMIT fence (RC-1) — before the surgery/refreshes below.
       const killedListQuery = this.fenceMutationCompletion();
+      this.evictTrashedRecordings(result.ids);
       const moved = new Set(result.ids);
       const removedVisible = this.list.filter((r) => moved.has(r.id)).length;
       this.list = this.list.filter((r) => !moved.has(r.id));
@@ -886,18 +895,24 @@ class RecordingsStore {
     return [];
   }
 
+  /// Cancel pending autosave timers and evict in-memory editor state for
+  /// recordings moved to Trash so trashed rows never fire doomed saves or
+  /// deadlock the closing edit-frontier barrier (Undo targets remain intact).
+  private evictTrashedRecordings(ids: readonly string[]): void {
+    if (ids.length === 0) return;
+    editorFrontier.evictRecordings(ids);
+    editLedger.evictRecordings(ids);
+  }
+
   /// Evict all frontend in-memory state for permanently purged recordings:
   /// editor frontier timers/tokens/identities, edit ledger PHI entries &
-  /// close-barrier blockers, remote-update protection, stale Undo targets,
-  /// audio's lastRecordingId, and any stale selection pointing at a purged ID.
+  /// close-barrier blockers, stale Undo targets, audio's lastRecordingId,
+  /// and any stale selection pointing at a purged ID.
   private evictPurgedRecordings(ids: readonly string[]): void {
     if (ids.length === 0) return;
     const idSet = new Set(ids);
     editorFrontier.evictRecordings(ids);
     editLedger.evictRecordings(ids);
-    for (const id of idSet) {
-      this.editProtected.delete(id);
-    }
     if (this.lastDeleted !== null && idSet.has(this.lastDeleted.id)) {
       this.lastDeleted = null;
     }
@@ -992,6 +1007,7 @@ class RecordingsStore {
   /// Trash rows and/or auto-moves aged Active recordings to Trash.
   handleRetentionUpdated(payload: RecordingsRetentionUpdatedPayload): void {
     const purgedIds = Array.isArray(payload?.purgedIds) ? payload.purgedIds : [];
+    const trashedIds = Array.isArray(payload?.trashedIds) ? payload.trashedIds : [];
     const purgedCount = payload?.purgedCount ?? 0;
     const trashedCount = payload?.trashedCount ?? 0;
 
@@ -999,7 +1015,16 @@ class RecordingsStore {
       this.evictPurgedRecordings(purgedIds);
     }
 
-    if (purgedCount > 0 || trashedCount > 0 || purgedIds.length > 0) {
+    if (trashedIds.length > 0) {
+      const trashedSet = new Set(trashedIds);
+      this.evictTrashedRecordings(trashedIds);
+      if (this.selectedRecording !== null && trashedSet.has(this.selectedRecording.id)) {
+        this.selectedRecording = null;
+      }
+      audio.clearLastRecordingIf(trashedSet);
+    }
+
+    if (purgedCount > 0 || trashedCount > 0 || purgedIds.length > 0 || trashedIds.length > 0) {
       this.dataGeneration++;
       if (this.trashedList.length > 0 || this.trashedTotal > 0 || this.trashedError !== null) {
         void this.loadTrashed();
@@ -1008,38 +1033,37 @@ class RecordingsStore {
       }
     }
 
-    if (trashedCount > 0) {
-      const selected = this.selectedRecording;
-      if (
-        selected !== null &&
-        !this.editProtected.has(selected.id) &&
-        !editorFrontier.hasDraft(selected.id)
-      ) {
-        const snapshot = editorFrontier.capture(selected.id);
-        void this.isRecordingMissingOrTrashed(selected.id).then((gone) => {
-          if (
-            gone &&
-            this.selectedRecording === selected &&
-            editorFrontier.matches(snapshot) &&
-            !editorFrontier.hasDraft(selected.id)
-          ) {
-            this.selectedRecording = null;
-            audio.clearLastRecordingIf([selected.id]);
-          }
-        });
-      }
-      const lastRecId = audio.state.lastRecordingId;
-      if (
-        lastRecId !== null &&
-        lastRecId !== selected?.id &&
-        audio.state.state !== 'recording' &&
-        audio.state.state !== 'paused'
-      ) {
-        void this.isRecordingMissingOrTrashed(lastRecId).then((gone) => {
-          if (gone) {
-            audio.clearLastRecordingIf([lastRecId]);
-          }
-        });
+    if (trashedCount > 0 || trashedIds.length > 0) {
+      // Fallback probe for older backends/mocks that emit trashedCount without trashedIds.
+      if (trashedIds.length === 0) {
+        const selected = this.selectedRecording;
+        if (selected !== null && !editorFrontier.hasDraft(selected.id)) {
+          const snapshot = editorFrontier.capture(selected.id);
+          void this.isRecordingMissingOrTrashed(selected.id).then((gone) => {
+            if (
+              gone &&
+              this.selectedRecording === selected &&
+              editorFrontier.matches(snapshot) &&
+              !editorFrontier.hasDraft(selected.id)
+            ) {
+              this.selectedRecording = null;
+              audio.clearLastRecordingIf([selected.id]);
+            }
+          });
+        }
+        const lastRecId = audio.state.lastRecordingId;
+        if (
+          lastRecId !== null &&
+          lastRecId !== selected?.id &&
+          audio.state.state !== 'recording' &&
+          audio.state.state !== 'paused'
+        ) {
+          void this.isRecordingMissingOrTrashed(lastRecId).then((gone) => {
+            if (gone) {
+              audio.clearLastRecordingIf([lastRecId]);
+            }
+          });
+        }
       }
       void this.load();
     }
@@ -1114,7 +1138,7 @@ class RecordingsStore {
       // lastSyncError so UI callers (Sync Now) can distinguish failure from
       // a queued sync — both return null.
       console.error('Content sync failed:', sanitizedErr(err));
-      this.lastSyncError = formatError(err);
+      this.lastSyncError = sanitizedErr(err);
     } finally {
       updatedDuringSync = Array.from(this.pendingRemoteUpdatesDuringSync);
       this.pendingRemoteUpdatesDuringSync.clear();
@@ -1146,11 +1170,7 @@ class RecordingsStore {
    *  DB errors. */
   private async refreshSelectedAfterRemoteUpdate(recordingId: string): Promise<void> {
     const selected = this.selectedRecording;
-    if (
-      selected?.id !== recordingId ||
-      this.editProtected.has(recordingId) ||
-      editorFrontier.hasDraft(recordingId)
-    ) {
+    if (selected?.id !== recordingId || editorFrontier.hasDraft(recordingId)) {
       return;
     }
     const snapshot = editorFrontier.capture(recordingId);
@@ -1174,42 +1194,21 @@ class RecordingsStore {
   /// recordings would fire 200 `load()` calls in rapid succession.
   private remoteUpdateTimer: ReturnType<typeof setTimeout> | null = null;
 
-  /// Recordings with unsaved/in-flight edits in the editor. A remote
-  /// update for a protected recording must NOT re-select it — that would
-  /// wholesale replace `selectedRecording` and visually revert the user's
-  /// edits (the editor's own dirty-checked listener shows the "updated on
-  /// another machine" notice instead). The EditorTab maintains membership.
-  private editProtected = new Set<string>();
-
-  /** Mark a recording as having unsaved editor state (idempotent). */
-  protectFromRemoteUpdate(recordingId: string): void {
-    this.editProtected.add(recordingId);
-  }
-
-  /** Clear the protection (recording left or edits flushed/saved). */
-  unprotectFromRemoteUpdate(recordingId: string): void {
-    this.editProtected.delete(recordingId);
-  }
-
-  /** Test seam: is this recording currently edit-protected? */
-  isEditProtected(recordingId: string): boolean {
-    return this.editProtected.has(recordingId);
-  }
-
   /// Handle a `recording-updated` event for a specific recording. If the
   /// affected recording is currently selected, re-fetch it so the open editor
   /// shows the merged content (or record it during an in-flight `syncNow()` so
   /// it refreshes as soon as `sync_content_now` settles). The list reload is
-  /// debounced (500ms) so batch sync updates only trigger one `load()` call.
+  /// debounced (500ms) so batch sync updates only trigger one `load()` call;
+  /// skipped while `syncNow()` is active because `syncNow()` already reloads.
   ///
   /// Skips the re-select when the editor holds unsaved state for the
-  /// recording (edit protection or unsaved frontier draft).
+  /// recording (`editorFrontier.hasDraft`).
   handleRemoteUpdate(recordingId: string): void {
     if (this.syncing) {
       this.pendingRemoteUpdatesDuringSync.add(recordingId);
-    } else {
-      void this.refreshSelectedAfterRemoteUpdate(recordingId);
+      return;
     }
+    void this.refreshSelectedAfterRemoteUpdate(recordingId);
     if (this.remoteUpdateTimer) clearTimeout(this.remoteUpdateTimer);
     this.remoteUpdateTimer = setTimeout(() => {
       this.remoteUpdateTimer = null;
@@ -1234,10 +1233,13 @@ export const recordings = new RecordingsStore();
 // the settings panel is closed.
 const BG_SYNC_INTERVAL_MS = 5 * 60 * 1000; // 5 minutes
 let bgSyncTimer: ReturnType<typeof setInterval> | null = null;
+let bgSyncInFlight = false;
 
 export function startBackgroundSync(): void {
   stopBackgroundSync();
   bgSyncTimer = setInterval(async () => {
+    if (bgSyncInFlight || recordings.syncing) return;
+    bgSyncInFlight = true;
     try {
       const summary = await syncContentNow();
       if (!summary?.disabled) {
@@ -1248,6 +1250,8 @@ export function startBackgroundSync(): void {
       }
     } catch (err) {
       console.error('Background content sync failed:', sanitizedErr(err));
+    } finally {
+      bgSyncInFlight = false;
     }
   }, BG_SYNC_INTERVAL_MS);
   console.warn('Background content sync started (5 min interval)');

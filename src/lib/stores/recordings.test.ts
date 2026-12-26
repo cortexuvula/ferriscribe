@@ -1904,15 +1904,12 @@ describe('RecordingsStore — Purge Now (manual trash purge)', () => {
     const { editorFrontier } = await import('./editorFrontier');
     const { audio } = await import('./audio.svelte');
 
-    // Seed editLedger + editorFrontier + editProtected + undo + audio state for idA and idB.
+    // Seed editLedger + editorFrontier + undo + audio state for idA and idB.
     const targetA = { recordingId: idA, incarnation: 'inc-a', field: 'transcript' as const };
     const targetB = { recordingId: idB, incarnation: 'inc-b', field: 'transcript' as const };
-    // Establish session via mocked invoke? Easier: spy on evictRecordings on both stores AND test real behavior!
     const ledgerSpy = vi.spyOn(editLedger, 'evictRecordings');
     const frontierSpy = vi.spyOn(editorFrontier, 'evictRecordings');
 
-    recordings.protectFromRemoteUpdate(idA);
-    recordings.protectFromRemoteUpdate(idB);
     recordings.lastDeleted = makeSummary(idA);
     recordings.lastDeletedAllIds = [idA, idKept];
     audio.state.state = 'stopped';
@@ -1922,8 +1919,6 @@ describe('RecordingsStore — Purge Now (manual trash purge)', () => {
 
     expect(ledgerSpy).toHaveBeenCalledWith([idA]);
     expect(frontierSpy).toHaveBeenCalledWith([idA]);
-    expect(recordings.isEditProtected(idA)).toBe(false);
-    expect(recordings.isEditProtected(idB)).toBe(true);
     expect(recordings.lastDeleted).toBeNull();
     expect(recordings.lastDeletedAllIds).toEqual([idKept]);
     expect(audio.state.lastRecordingId).toBeNull();
@@ -2070,7 +2065,6 @@ describe('RecordingsStore — Purge Now (manual trash purge)', () => {
     const frontierSpy = vi.spyOn(editorFrontier, 'evictRecordings');
 
     recordings.trashedTotal = 3;
-    recordings.protectFromRemoteUpdate('purged-1');
     recordings.selectedRecording = { id: 'auto-trashed-1' } as unknown as Recording;
     audio.state.state = 'stopped';
     audio.state.lastRecordingId = 'purged-1';
@@ -2091,7 +2085,6 @@ describe('RecordingsStore — Purge Now (manual trash purge)', () => {
 
     expect(ledgerSpy).toHaveBeenCalledWith(['purged-1']);
     expect(frontierSpy).toHaveBeenCalledWith(['purged-1']);
-    expect(recordings.isEditProtected('purged-1')).toBe(false);
     expect(audio.state.lastRecordingId).toBeNull();
     expect(recordings.selectedRecording).toBeNull();
     expect(mockListTrashed).toHaveBeenCalledWith(50, 0);
@@ -2184,10 +2177,121 @@ describe('RecordingsStore — Purge Now (manual trash purge)', () => {
     await recordings.remove('rec-other');
     expect(audio.state.lastRecordingId).toBe('rec-keep');
   });
+
+  it('#11-2 + IPC-6: Move-to-Trash (remove, removeAll, moveActiveRangeToTrash) and retention trashedIds evict editorFrontier/editLedger to prevent Quit/Close deadlock', async () => {
+    vi.resetModules();
+    const { recordings } = await import('./recordings.svelte');
+    const { editLedger } = await import('./editLedger.svelte');
+    const { editorFrontier } = await import('./editorFrontier');
+
+    const ledgerSpy = vi.spyOn(editLedger, 'evictRecordings');
+    const frontierSpy = vi.spyOn(editorFrontier, 'evictRecordings');
+    mockDeleteRecording.mockResolvedValue(undefined);
+    mockDeleteAllRecordings.mockResolvedValue({ count: 2, ids: ['rec-all-1', 'rec-all-2'] });
+    mockDeleteCreatedBetween.mockResolvedValue({ count: 1, ids: ['rec-range-1'] });
+    mockCountRecordings.mockResolvedValue(0);
+    mockListCreationTimes.mockResolvedValue([]);
+    mockListTrashed.mockResolvedValue({ items: [], total: 0 });
+    mockQueryRecordings.mockResolvedValue([]);
+
+    await recordings.remove('rec-single');
+    expect(frontierSpy).toHaveBeenCalledWith(['rec-single']);
+    expect(ledgerSpy).toHaveBeenCalledWith(['rec-single']);
+
+    await recordings.removeAll();
+    expect(frontierSpy).toHaveBeenCalledWith(['rec-all-1', 'rec-all-2']);
+    expect(ledgerSpy).toHaveBeenCalledWith(['rec-all-1', 'rec-all-2']);
+
+    await recordings.moveActiveRangeToTrash(new Date('2026-10-01'), new Date('2026-10-02'));
+    expect(frontierSpy).toHaveBeenCalledWith(['rec-range-1']);
+    expect(ledgerSpy).toHaveBeenCalledWith(['rec-range-1']);
+
+    // Retention auto-trash with trashedIds evicts editor state and clears selection immediately.
+    ledgerSpy.mockClear();
+    frontierSpy.mockClear();
+    recordings.selectedRecording = { id: 'auto-1' } as unknown as Recording;
+    recordings.handleRetentionUpdated({
+      purgedCount: 0,
+      trashedCount: 1,
+      purgedIds: [],
+      trashedIds: ['auto-1'],
+    });
+    expect(frontierSpy).toHaveBeenCalledWith(['auto-1']);
+    expect(ledgerSpy).toHaveBeenCalledWith(['auto-1']);
+    expect(recordings.selectedRecording).toBeNull();
+  });
+
+  it('IPC-2: recordings.select() preserves null doc fields and does not synthesize metadata.synopsis = "" when only transcript has a draft', async () => {
+    vi.resetModules();
+    const id = '11111111-1111-4111-8111-111111111111';
+    const identity = {
+      appEpoch: '22222222-2222-4222-8222-222222222222',
+      sessionId: '33333333-3333-4333-8333-333333333333',
+      recordingId: id,
+      incarnation: '44444444-4444-4444-8444-444444444444',
+      generations: {
+        transcript: '1',
+        soap_note: '0',
+        referral: '0',
+        letter: '0',
+        peer_discussion: '0',
+        chat: '0',
+        synopsis: '0',
+      },
+    };
+    vi.doMock('@tauri-apps/api/core', () => ({
+      invoke: vi.fn(async (cmd: string) => {
+        if (cmd === 'begin_edit_session') {
+          return { sessionId: identity.sessionId, appEpoch: identity.appEpoch };
+        }
+        return null;
+      }),
+    }));
+    const { recordings } = await import('./recordings.svelte');
+    const { editParticipant } = await import('./editParticipant');
+    const { editLedger } = await import('./editLedger.svelte');
+    const { editorFrontier } = await import('./editorFrontier');
+
+    const readySpy = vi.spyOn(editParticipant, 'isReady').mockReturnValue(true);
+    const readIdSpy = vi.spyOn(editorFrontier, 'readIdentity').mockResolvedValue(identity);
+
+    editorFrontier.resetForTests();
+    editLedger.resetForTests();
+    await editLedger.ensureSession();
+    editorFrontier.adoptIdentity(identity);
+    editorFrontier.admit(
+      { recordingId: id, incarnation: identity.incarnation, field: 'transcript' },
+      'Edited transcript',
+    );
+
+    mockGetRecording.mockResolvedValueOnce({
+      id,
+      filename: 'visit.wav',
+      transcript: 'Original transcript',
+      soap_note: null,
+      referral: null,
+      letter: null,
+      peer_discussion: null,
+      chat: null,
+      metadata: { context: 'Keep me' },
+    });
+
+    try {
+      await recordings.select(id);
+      expect(recordings.selectedRecording?.transcript).toBe('Edited transcript');
+      expect(recordings.selectedRecording?.soap_note).toBeNull();
+      expect(recordings.selectedRecording?.referral).toBeNull();
+      expect(recordings.selectedRecording?.metadata?.synopsis).toBeUndefined();
+    } finally {
+      readySpy.mockRestore();
+      readIdSpy.mockRestore();
+      vi.doUnmock('@tauri-apps/api/core');
+    }
+  });
 });
 
 describe('RecordingsStore — edit protection on remote updates', () => {
-  it('a protected recording is not re-selected by handleRemoteUpdate', async () => {
+  it('a recording with an unsaved editorFrontier draft is not re-selected by handleRemoteUpdate', async () => {
     vi.resetModules();
     const mockGetRecording = vi.fn(async () => ({ id: 'rec-1' }));
     vi.doMock('../api/recordings', () => ({
@@ -2198,22 +2302,23 @@ describe('RecordingsStore — edit protection on remote updates', () => {
       getRecording: mockGetRecording,
     }));
     const { recordings } = await import('./recordings.svelte');
+    const { editorFrontier } = await import('./editorFrontier');
     vi.useFakeTimers();
 
     recordings.selectedRecording = { id: 'rec-1' } as never;
-    recordings.protectFromRemoteUpdate('rec-1');
-    expect(recordings.isEditProtected('rec-1')).toBe(true);
+    const draftSpy = vi.spyOn(editorFrontier, 'hasDraft').mockReturnValue(true);
 
     recordings.handleRemoteUpdate('rec-1');
     await Promise.resolve(); // let any (wrongly) started selectRecording run
-    // A protected recording must not be re-fetched.
+    // A recording with an unsaved draft must not be re-fetched.
     expect(mockGetRecording).not.toHaveBeenCalled();
 
-    recordings.unprotectFromRemoteUpdate('rec-1');
+    draftSpy.mockReturnValue(false);
     recordings.handleRemoteUpdate('rec-1');
     await Promise.resolve();
     expect(mockGetRecording).toHaveBeenCalledWith('rec-1');
 
+    draftSpy.mockRestore();
     vi.useRealTimers();
     vi.doUnmock('../api/recordings');
   });

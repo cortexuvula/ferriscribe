@@ -1,3 +1,10 @@
+<script module lang="ts">
+  // Monotonic encounter sequence shared across RecordTab unmount/remount so a
+  // post-stop continuation (auto_generate_soap / silence warning) survives tab
+  // switches while still aborting if the user starts a new recording or upload.
+  let activeEncounterSeq = 0;
+</script>
+
 <script lang="ts">
   import { audio } from '../stores/audio.svelte';
   import { translation } from '../stores/translation.svelte';
@@ -48,8 +55,10 @@
   let conditionsText = $state('');
 
   // OCR state: shared composable (same logic as GenerateTab). Transient —
-  // cleared on new recording via ocr.clearOcr().
-  const ocr = useOcr();
+  // cleared on new recording via ocr.clearOcr(), and cancelled on unmount
+  // when not handed off to an in-flight post-stop auto-launch.
+  let pendingStopHandoff = false;
+  const ocr = useOcr({ shouldCancelOnDestroy: () => !pendingStopHandoff });
 
   /// Maximum context string length. Mirrors the backend MAX_CONTEXT_CHARS.
   const MAX_CONTEXT_CHARS = 50_000;
@@ -65,30 +74,41 @@
     lastOcrRecordingId = id;
   });
 
-  // Repopulate context fields from recording history when the user selects a
-  // different recording in the list — parity with GenerateTab. Without this,
-  // the Record tab's context fields were ephemeral (never loaded from saved
-  // metadata), so switching patients left the previous patient's meds visible
-  // and the upload-wipe bug had no self-healing path. The id-guard prevents
-  // the store refresh that follows generation from clobbering user edits.
-  // Track which recording hydrated the current sidebar values so uploading a
-  // NEW audio file never silently attaches a previously-selected patient's
-  // clinical history to the new encounter.
+  // Import flow state (declared before ownedEncounterId / hydration $effect).
+  let importedRecordingId = $state<string | null>(null);
+  let importedFilename = $state<string | null>(null);
+  let importing = $state(false);
+  let importError = $state<string | null>(null);
+
+  // Track the recording ID the current pipeline status refers to.
+  // Derive from the singleton `pipeline.state.current?.recordingId` so
+  // unmounting and remounting RecordTab across tab switches preserves
+  // PipelineStatus (active progress, Cancel, SOAP actions, Retry, and
+  // Retry Save Draft).
+  let localPipelineRecordingId = $state<string | null>(null);
+  const activePipelineRecordingId = $derived(
+    pipeline.state.current?.recordingId ?? localPipelineRecordingId,
+  );
+
+  // The encounter currently owned by RecordTab (independent of whatever
+  // historical chart is selected in RecordingsTab). When non-null, RecordTab
+  // MUST NOT hydrate patient context from a different `recordings.selectedRecording`.
+  const ownedEncounterId = $derived(
+    activePipelineRecordingId ?? audio.state.lastRecordingId ?? importedRecordingId ?? null,
+  );
+
+  // Repopulate context fields from recording history ONLY for the recording
+  // RecordTab actually owns (or `recordings.selectedRecording` when idle with
+  // no owned encounter). Prevents cross-patient PHI bleed when Patient A is
+  // selected in Recordings while RecordTab owns Patient B across tab switches.
   let lastContextRecordingId: string | null = null;
   let hydratedFromRecordingId: string | null = null;
   let hydratedSnapshot: ContextFields | null = null;
   let encounterEpoch = 0;
   let destroyed = false;
 
-  $effect(() => {
-    const rec = recordings.selectedRecording;
-    const currentId = rec?.id ?? null;
-    if (currentId === lastContextRecordingId) return;
-    if (lastContextRecordingId !== null) {
-      encounterEpoch += 1;
-    }
-    lastContextRecordingId = currentId;
-    const fields = contextFromMetadata(rec?.metadata);
+  function applyHydratedFields(recordingId: string | null, metadata: Recording['metadata'] | null | undefined) {
+    const fields = contextFromMetadata(metadata);
     contextText = fields.contextText;
     medicationsText = fields.medicationsText;
     allergiesText = fields.allergiesText;
@@ -98,8 +118,79 @@
       fields.medicationsText !== '' ||
       fields.allergiesText !== '' ||
       fields.conditionsText !== '';
-    hydratedFromRecordingId = currentId && hasHydratedContent ? currentId : null;
+    hydratedFromRecordingId = recordingId && hasHydratedContent ? recordingId : null;
     hydratedSnapshot = hasHydratedContent ? { ...fields } : null;
+  }
+
+  $effect(() => {
+    const ownedId = ownedEncounterId;
+    const selectedRec = recordings.selectedRecording;
+    const liveCapturing = audio.state.state === 'recording' || audio.state.state === 'paused';
+
+    // Case 1: Live capture in progress — never overwrite user-entered notes
+    // with another patient's selectedRecording metadata.
+    if (liveCapturing) {
+      if (hydratedFromRecordingId !== null && hydratedFromRecordingId !== ownedId) {
+        clearHydratedContextFields();
+      }
+      if (ownedId !== null) {
+        lastContextRecordingId = ownedId;
+      }
+      return;
+    }
+
+    // Case 2: RecordTab owns a stopped/imported/pipeline encounter — hydrate
+    // strictly from THAT encounter's own recording, never from a different
+    // `recordings.selectedRecording`.
+    if (ownedId !== null) {
+      if (ownedId === lastContextRecordingId) return;
+      if (lastContextRecordingId !== null) {
+        encounterEpoch += 1;
+      }
+      lastContextRecordingId = ownedId;
+      if (selectedRec && selectedRec.id === ownedId) {
+        applyHydratedFields(ownedId, selectedRec.metadata);
+        return;
+      }
+      // Clear any foreign hydrated fields synchronously before fetching the
+      // owned recording's own metadata so another patient's PHI never lingers.
+      if (hydratedFromRecordingId !== null && hydratedFromRecordingId !== ownedId) {
+        clearHydratedContextFields();
+      }
+      let cancelled = false;
+      void getRecording(ownedId)
+        .then((rec) => {
+          if (cancelled || destroyed || lastContextRecordingId !== ownedId || !rec || rec.id !== ownedId) {
+            return;
+          }
+          // Only hydrate if the clinician hasn't already typed new encounter text.
+          if (
+            contextText === '' &&
+            medicationsText === '' &&
+            allergiesText === '' &&
+            conditionsText === ''
+          ) {
+            applyHydratedFields(ownedId, rec.metadata);
+          }
+        })
+        .catch(() => {
+          // Brand-new or unreadable encounter: keep fields clear rather than
+          // falling back to another patient's selectedRecording.
+        });
+      return () => {
+        cancelled = true;
+      };
+    }
+
+    // Case 3: Idle with no owned encounter — hydrate from selectedRecording
+    // for parity with GenerateTab.
+    const currentId = selectedRec?.id ?? null;
+    if (currentId === lastContextRecordingId) return;
+    if (lastContextRecordingId !== null) {
+      encounterEpoch += 1;
+    }
+    lastContextRecordingId = currentId;
+    applyHydratedFields(currentId, selectedRec?.metadata);
   });
 
   // Sidebar UI state — synced with the persisted recordSidebar store.
@@ -162,23 +253,6 @@
     encounterEpoch += 1;
     window.removeEventListener('keydown', handleGlobalKeydown);
   });
-
-  // Import flow state
-  let importedRecordingId = $state<string | null>(null);
-
-  let importedFilename = $state<string | null>(null);
-  let importing = $state(false);
-  let importError = $state<string | null>(null);
-
-  // Track the recording ID the current pipeline status refers to.
-  // Derive from the singleton `pipeline.state.current?.recordingId` so
-  // unmounting and remounting RecordTab across tab switches preserves
-  // PipelineStatus (active progress, Cancel, SOAP actions, Retry, and
-  // Retry Save Draft).
-  let localPipelineRecordingId = $state<string | null>(null);
-  const activePipelineRecordingId = $derived(
-    pipeline.state.current?.recordingId ?? localPipelineRecordingId,
-  );
 
   // SOAP note text for ICD code extraction — fetched when pipeline completes
   let soapNoteText = $state<string | null>(null);
@@ -252,6 +326,15 @@
     hydratedSnapshot = null;
   }
 
+  /** Defense-in-depth guard: before submitting context to Process, Retry, or
+   *  Regenerate for `targetRecordingId`, strip any sidebar fields still
+   *  carrying clinical history hydrated from a different recording. */
+  function guardAgainstForeignHydratedContext(targetRecordingId: string) {
+    if (hydratedFromRecordingId !== null && hydratedFromRecordingId !== targetRecordingId) {
+      clearHydratedContextFields();
+    }
+  }
+
   type PipelineContextResult =
     | { ok: true; context: string | undefined }
     | { ok: false };
@@ -297,6 +380,7 @@
     // Do not wipe patient context/OCR if an audio transition or Translate-tab
     // microphone capture is already in flight (shared capture slot).
     if (audio.busy || translation.captureActive) return;
+    activeEncounterSeq += 1;
     encounterEpoch += 1;
     processLaunchSeq += 1;
     processLaunching = false;
@@ -315,6 +399,7 @@
     // reconcile its recording ID onto the freshly-reset state and launch with
     // wiped context.
     if (audio.busy) return;
+    activeEncounterSeq += 1;
     encounterEpoch += 1;
     processLaunchSeq += 1;
     processLaunching = false;
@@ -413,6 +498,8 @@
     processLaunching = true;
     const launchSeq = ++processLaunchSeq;
     try {
+      // Never submit clinical context hydrated from a different patient.
+      guardAgainstForeignHydratedContext(recordingId);
       // Snapshot encounter context and epoch BEFORE awaiting OCR settle or
       // silence checks so switching recordings, starting a new recording, or
       // unmounting during the wait can never attach another patient's context
@@ -493,19 +580,66 @@
 
   function handleStopRecording() {
     const stopEpoch = encounterEpoch;
-    audio.stop().then((recordingId) => {
+    const stopSeq = activeEncounterSeq;
+    const snapNotesText = contextText;
+    const snapMedicationsText = medicationsText;
+    const snapAllergiesText = allergiesText;
+    const snapConditionsText = conditionsText;
+    const snapOcrText = ocr.ocrTextDisplay;
+    const snapPatientContext = buildPatientContext(snapMedicationsText, snapAllergiesText, snapConditionsText);
+    const snapAutoGenerate = settings.state.auto_generate_soap;
+    const snapHydratedFrom = hydratedFromRecordingId;
+    const snapHydratedSnapshot = hydratedSnapshot ? { ...hydratedSnapshot } : null;
+    pendingStopHandoff = snapAutoGenerate;
+
+    audio.stop().then(async (recordingId) => {
+      pendingStopHandoff = false;
       // The backend inserts the recording row during stop — a failed stop
       // means no row exists, and the stale lastRecordingId must not drive
       // the pipeline (it would target a nonexistent recording). Also bail if
-      // the encounter was superseded or the tab unmounted mid-stop.
-      if (!recordingId || destroyed || stopEpoch !== encounterEpoch) return;
+      // the user explicitly started a new recording or upload mid-stop.
+      if (!recordingId || stopSeq !== activeEncounterSeq) return;
 
-      localPipelineRecordingId = recordingId;
+      if (!destroyed && stopEpoch === encounterEpoch) {
+        localPipelineRecordingId = recordingId;
+        if (snapAutoGenerate) {
+          void maybeLaunchPipeline(recordingId);
+        } else {
+          void warnIfSilent(recordingId);
+        }
+        return;
+      }
 
-      if (settings.state.auto_generate_soap) {
-        void maybeLaunchPipeline(recordingId);
-      } else {
-        void warnIfSilent(recordingId);
+      // RecordTab unmounted mid-stop (e.g. clinician switched tabs during the
+      // optimistic stop drain/encrypt window): still complete auto_generate_soap
+      // and silence detection using the context snapshot captured at Stop so
+      // neither post-action is silently dropped.
+      let safeNotesText = snapNotesText;
+      let safePatientContext = snapPatientContext;
+      if (snapHydratedFrom !== null && snapHydratedFrom !== recordingId && snapHydratedSnapshot) {
+        if (safeNotesText === snapHydratedSnapshot.contextText) safeNotesText = '';
+        safePatientContext = buildPatientContext(
+          snapMedicationsText === snapHydratedSnapshot.medicationsText ? '' : snapMedicationsText,
+          snapAllergiesText === snapHydratedSnapshot.allergiesText ? '' : snapAllergiesText,
+          snapConditionsText === snapHydratedSnapshot.conditionsText ? '' : snapConditionsText,
+        );
+      }
+      const info = await resolveSilenceInfo(recordingId);
+      if (stopSeq !== activeEncounterSeq) return;
+      if (info?.is_silent) {
+        toasts.add({
+          message:
+            'Silent recording detected — check your microphone or audio routing before processing.',
+          type: 'error',
+          recordingId,
+          autoDismiss: false,
+        });
+        return;
+      }
+      if (snapAutoGenerate) {
+        const ctxResult = combinePipelineContext(safeNotesText, snapOcrText);
+        if (!ctxResult.ok) return;
+        pipeline.launch(recordingId, ctxResult.context, undefined, safePatientContext);
       }
     });
   }
@@ -518,6 +652,7 @@
     if (audio.busy) return;
     const recordingId = audio.state.lastRecordingId ?? importedRecordingId;
     if (!recordingId) return;
+    guardAgainstForeignHydratedContext(recordingId);
     localPipelineRecordingId = recordingId;
     void maybeLaunchPipeline(recordingId);
   }
@@ -525,6 +660,7 @@
   function handleRetry() {
     const rid = activePipelineRecordingId;
     if (!rid) return;
+    guardAgainstForeignHydratedContext(rid);
     const ctxResult = buildPipelineContext();
     if (!ctxResult.ok) return;
     pipeline.retry(rid, ctxResult.context, undefined, buildPatientContext(medicationsText, allergiesText, conditionsText));
@@ -558,6 +694,29 @@
   // existing SOAP note. Lets the clinician update patient context after the
   // initial pipeline run and fold it into a fresh note.
   let regenerating = $state(false);
+  const regenerateProgress = $derived(
+    regenerating &&
+      activePipelineRecordingId !== null &&
+      generation.state.generating === 'soap' &&
+      generation.state.generatingRecordingId === activePipelineRecordingId
+      ? generation.state.progress
+      : null,
+  );
+  const regenerateCancelling = $derived(
+    regenerating &&
+      activePipelineRecordingId !== null &&
+      generation.state.generatingRecordingId === activePipelineRecordingId &&
+      Boolean(generation.state.cancelling),
+  );
+
+  async function handleCancelRegenerate() {
+    try {
+      await generation.cancel();
+    } catch (e) {
+      toasts.error(`Failed to cancel regeneration: ${sanitizedErr(e)}`);
+    }
+  }
+
   async function handleRegenerateSoap() {
     const rid = activePipelineRecordingId;
     if (
@@ -569,6 +728,7 @@
     ) {
       return;
     }
+    guardAgainstForeignHydratedContext(rid);
     const ctxResult = buildPipelineContext();
     if (!ctxResult.ok) return;
     regenerating = true;
@@ -688,12 +848,14 @@
       }
       importedRecordingId = recordingId;
       importedFilename = filePath.split('/').pop()?.split('\\').pop() ?? 'audio file';
+      lastContextRecordingId = recordingId;
       await recordings.load();
       if (destroyed || epochAtStart !== encounterEpoch || isLiveRecordingActive()) {
         return;
       }
 
       // Always launch — upload doesn't respect settings.state.auto_generate_soap (live recording still does).
+      activeEncounterSeq += 1;
       encounterEpoch += 1;
       processLaunchSeq += 1;
       processLaunching = false;
@@ -747,6 +909,9 @@
   // Both bail out when the user is typing in an input, textarea, or
   // contenteditable element so the shortcuts don't hijack normal text entry.
   function handleGlobalKeydown(e: KeyboardEvent) {
+    // Ignore auto-repeated keydown events so holding Space never oscillates
+    // recording state.
+    if (e.repeat) return;
     // Stand down while ANY overlay is open (settings modal, confirm
     // dialog, manager dialogs, RSVP reader): a stray Space here would
     // otherwise start a hidden recording AND wipe the typed patient
@@ -761,6 +926,7 @@
         target.tagName === 'BUTTON' ||
         target.tagName === 'SELECT' ||
         target.tagName === 'SUMMARY' ||
+        target.tagName === 'A' ||
         target.isContentEditable)
     ) {
       // Focused interactive control: Space has native meaning (activate
@@ -769,13 +935,20 @@
     }
 
     // Space — toggle record/stop.
-    // recording/paused -> stop; idle/stopped -> start a fresh recording.
+    // Ignore OS shortcuts with modifier keys (Ctrl+Space, Alt+Space, Cmd+Space).
+    // recording/paused -> stop; idle/stopped -> start a fresh recording
+    // (blocked while a pipeline is in flight so Space never hides progress/Cancel).
     if (e.code === 'Space') {
-      e.preventDefault();
+      if (e.metaKey || e.ctrlKey || e.altKey) return;
       if (audio.state.state === 'recording' || audio.state.state === 'paused') {
+        e.preventDefault();
         handleStopRecording();
       } else {
-        handleStartRecording();
+        const stage = pipeline.state.current?.stage;
+        if (stage !== 'transcribing' && stage !== 'generating_soap') {
+          e.preventDefault();
+          handleStartRecording();
+        }
       }
       return;
     }
@@ -809,8 +982,11 @@
           metadata={pipelineMetadata}
           tokensPerSecond={pipelineTokensPerSecond}
           {regenerating}
+          {regenerateProgress}
+          {regenerateCancelling}
           {retryingSave}
           onCancel={handleCancelPipeline}
+          onCancelRegenerate={handleCancelRegenerate}
           onRetry={handleRetry}
           onRetrySave={handleRetrySave}
           onCopySoap={handleCopySoap}

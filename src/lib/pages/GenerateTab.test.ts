@@ -438,7 +438,9 @@ describe('Letter audience selection, deletion revalidation & cross-recording iso
     const cancelBtn = await screen.findByRole('button', { name: 'Cancel SOAP note generation' });
 
     await fireEvent.click(cancelBtn);
-    await waitFor(() => expect(toastErrorSpy).toHaveBeenCalledWith('Cancel IPC failed'));
+    await waitFor(() =>
+      expect(toastErrorSpy).toHaveBeenCalledWith('Failed to cancel generation: unexpected error'),
+    );
 
     // Generation is STILL running on the backend — store must keep `generating` active
     // and must NOT show a generation-failed error banner.
@@ -497,5 +499,78 @@ describe('Letter audience selection, deletion revalidation & cross-recording iso
 
     generation.finish(run2Id);
     void resolveRun2;
+  });
+
+  it('#11-8: transient selectRecording refresh failure after applied generation surfaces a sanitized error toast instead of swallowing', async () => {
+    const errSpy = vi.spyOn(console, 'error').mockImplementation(() => {});
+    const toastErrorSpy = vi.spyOn(toasts, 'error');
+    const toastSuccessSpy = vi.spyOn(toasts, 'success');
+    vi.mocked(invoke).mockImplementation(async (command) => {
+      if (command === 'generate_soap') {
+        return { outcome: 'applied', text: 'Fresh SOAP' };
+      }
+      if (command === 'get_recording') {
+        throw new Error('Content changed during read for Jane_Doe.wav');
+      }
+      if (command === 'get_generation_freshness') {
+        return {
+          soap: { status: 'unknown', reasons: [] },
+          referral: { status: 'unknown', reasons: [] },
+          letter: { status: 'unknown', reasons: [] },
+          peer_discussion: { status: 'unknown', reasons: [] },
+        };
+      }
+      return [];
+    });
+
+    try {
+      render(GenerateTab);
+      await fireEvent.click(screen.getByRole('button', { name: 'Generate SOAP note' }));
+      await waitFor(() =>
+        expect(toastErrorSpy).toHaveBeenCalledWith(
+          expect.stringContaining('failed to refresh view: unexpected error'),
+        ),
+      );
+      expect(toastErrorSpy.mock.calls[0]?.[0]).not.toContain('Jane_Doe');
+      expect(toastSuccessSpy).not.toHaveBeenCalled();
+      expect(generation.state.generating).toBeNull();
+    } finally {
+      errSpy.mockRestore();
+    }
+  });
+
+  it('#11-16: disables generation and shows status notice while a pipeline is active for the selected recording', async () => {
+    const { pipeline } = await import('../stores/pipeline.svelte');
+    pipeline.state = {
+      current: {
+        recordingId: 'synthetic-a',
+        stage: 'transcribing',
+        transcriptionStage: 'transcribing',
+        error: null,
+        warning: null,
+        progress: null,
+        startedAt: Date.now(),
+        finishedAt: null,
+      },
+      active: {
+        'synthetic-a': {
+          recordingId: 'synthetic-a',
+          stage: 'transcribing',
+          transcriptionStage: 'transcribing',
+          error: null,
+          warning: null,
+          progress: null,
+          startedAt: Date.now(),
+          finishedAt: null,
+        },
+      },
+    };
+    try {
+      render(GenerateTab);
+      expect(screen.getByText(/Transcription pipeline is still running/i)).toBeTruthy();
+      expect((screen.getByRole('button', { name: 'Generate SOAP note' }) as HTMLButtonElement).disabled).toBe(true);
+    } finally {
+      pipeline.reset();
+    }
   });
 });

@@ -119,21 +119,35 @@ class EditorFrontier {
   }
   private timers = new Map<string, ReturnType<typeof setTimeout>>();
   private saves = new Map<string, Promise<void>>();
+  hasPendingTimer(target: EditTarget): boolean {
+    return this.timers.has(this.key(target));
+  }
   schedule(target: EditTarget, value: string): void {
     const key = this.key(target);
     const timer = this.timers.get(key);
     if (timer) clearTimeout(timer);
     this.timers.set(key, setTimeout(() => {
       this.timers.delete(key);
+      this.notify();
       void this.save(target, value);
     }, 1000));
+    this.notify();
   }
   async save(target: EditTarget, value: string): Promise<void> {
     const key = this.key(target);
     const previous = this.saves.get(key) ?? Promise.resolve();
     const task = previous.then(async () => {
-      // Never dispatch a superseded value, nor fabricate resume under a seal.
-      if (editLedger.getLatest(target) !== value || editLedger.isFrozen()) return;
+      // Never dispatch a superseded value, duplicate an already-saved or
+      // in-flight op for the current token, nor fabricate resume under a seal.
+      if (
+        editLedger.getLatest(target) !== value ||
+        editLedger.isFrozen() ||
+        editLedger.publicationSealed(target) ||
+        editLedger.isSaved(target) ||
+        editLedger.hasInFlightForCurrentToken(target)
+      ) {
+        return;
+      }
       await editLedger.commit(target, value);
     }).catch(() => {
       // Work remains in the ledger; UI derives actionable unsaved state.
@@ -145,29 +159,52 @@ class EditorFrontier {
   }
   async retry(target: EditTarget): Promise<void> {
     if (editLedger.isFrozen()) throw new Error('Wait for backend resume before retrying.');
-    const states = editLedger.opStates(target);
-    const op = editLedger.currentOperationId(target);
-    const state = op ? editLedger.opState(target, op) : null;
-    if (state === 'applied') await editLedger.retryAcknowledge(target);
-    else if (state === 'failed' && op) await editLedger.retrySave(target, op);
-    else if (states.includes('conflict') && editLedger.conflictCurrentGeneration(target) !== null) {
-      throw new Error('Refresh current identity, reconcile retained text, then retry as a new operation.');
-    } else await editLedger.retryNew(target);
+    const key = this.key(target);
+    const timer = this.timers.get(key);
+    if (timer) {
+      clearTimeout(timer);
+      this.timers.delete(key);
+      this.notify();
+    }
+    const previous = this.saves.get(key) ?? Promise.resolve();
+    let retryError: unknown = null;
+    const task = previous.then(async () => {
+      if (editLedger.isFrozen()) throw new Error('Wait for backend resume before retrying.');
+      if (editLedger.isSaved(target) || editLedger.hasInFlightForCurrentToken(target)) return;
+      const states = editLedger.opStates(target);
+      const op = editLedger.currentOperationId(target);
+      const state = op ? editLedger.opState(target, op) : null;
+      if (state === 'applied') await editLedger.retryAcknowledge(target);
+      else if (state === 'failed' && op && editLedger.isOpRetryable(target, op)) {
+        await editLedger.retrySave(target, op);
+      } else if (states.includes('conflict') && editLedger.conflictCurrentGeneration(target) !== null) {
+        throw new Error('Refresh current identity, reconcile retained text, then retry as a new operation.');
+      } else await editLedger.retryNew(target);
+    }).catch((err) => {
+      retryError = err;
+    });
+    this.saves.set(key, task);
+    await task;
+    if (this.saves.get(key) === task) this.saves.delete(key);
+    this.notify();
+    if (retryError !== null) throw retryError;
   }
   hasDraft(id: string): boolean {
     return CONTENT_FIELDS.some((field) => { const t = this.target(id, field); return t !== null && editLedger.needsAttention(t); });
   }
-  value(target: EditTarget, durable: string): string {
+  hasAnyDraft(): boolean {
+    for (const id of this.identities.keys()) {
+      if (this.hasDraft(id)) return true;
+    }
+    return false;
+  }
+  /** Overlay any active draft or matching acknowledged receipt onto `durable`
+   *  without coercing `null` to `""` when no local edit exists for `target`. */
+  overlay(target: EditTarget, durable: string | null): string | null {
     const latest = editLedger.getLatest(target);
     if (editLedger.needsAttention(target)) return latest ?? durable;
     const receipt = editLedger.savedReceipt(target);
     const identity = this.identity(target.recordingId);
-    // Retry can acknowledge a pre-Done draft without updating the selected
-    // recording. The ledger's receipt matches the CURRENT input frontier,
-    // not merely equal text or a historical operation (including ABA input).
-    // Keep that acknowledged value across remount/Copy/Done, but yield to a
-    // later authenticated field identity so remote/read content is not pinned
-    // behind an old receipt forever. Never compare across target or session.
     if (latest !== null && receipt && identity &&
         identity.appEpoch === receipt.appEpoch && identity.sessionId === receipt.sessionId &&
         identity.recordingId === receipt.recordingId && identity.incarnation === receipt.incarnation &&
@@ -176,6 +213,9 @@ class EditorFrontier {
       return latest;
     }
     return durable;
+  }
+  value(target: EditTarget, durable: string): string {
+    return this.overlay(target, durable) ?? durable;
   }
   /** Explicit refresh retains text, fences response, never edits old envelopes. */
   async refresh(target: EditTarget, stillSelected: () => boolean): Promise<boolean> {

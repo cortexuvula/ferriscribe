@@ -27,7 +27,7 @@ import RecordingsTab from './RecordingsTab.svelte';
 import type { Recording, RecordingSummary } from '../types';
 import { fullLocalDateFromKey, parseLocalDateKey } from '../utils/recordingDates';
 
-const { store, settings, toasts, pipelineMock, getRecordingMock } = vi.hoisted(() => ({
+const { store, settings, toasts, pipelineMock, getRecordingMock, selectRecordingMock } = vi.hoisted(() => ({
   store: {
     list: [] as RecordingSummary[], loading: false, loadingMore: false, hasMore: false,
     listError: null as string | null, loadMoreError: null as string | null,
@@ -56,8 +56,9 @@ const { store, settings, toasts, pipelineMock, getRecordingMock } = vi.hoisted((
     retry: vi.fn(() => true),
   },
   getRecordingMock: vi.fn(),
+  selectRecordingMock: vi.fn(async () => {}),
 }));
-vi.mock('../stores/recordings.svelte', () => ({ recordings: store, selectRecording: vi.fn() }));
+vi.mock('../stores/recordings.svelte', () => ({ recordings: store, selectRecording: (...args: unknown[]) => selectRecordingMock(...(args as [])) }));
 vi.mock('../stores/settings.svelte', () => ({ settings }));
 vi.mock('../stores/toasts.svelte', () => ({ toasts }));
 vi.mock('../stores/pipeline.svelte', () => ({ pipeline: pipelineMock }));
@@ -471,5 +472,27 @@ describe('RecordingsTab — Re-process (Transcribe + SOAP) (#12-3, #12-5)', () =
       name: 'Re-process (Transcribe + SOAP) synthetic-recording.wav',
     }) as HTMLButtonElement;
     expect(retryBtn.disabled).toBe(true);
+  });
+
+  it('#11-2: warns in Move-to-Trash confirmation when the recording has unsaved edits', async () => {
+    const { editorFrontier } = await import('../stores/editorFrontier');
+    const draftSpy = vi.spyOn(editorFrontier, 'hasDraft').mockImplementation((id) => id === 'synthetic-recording');
+    try {
+      render(RecordingsTab);
+      await fireEvent.click(screen.getByRole('button', { name: 'Delete synthetic-recording.wav' }));
+      expect(screen.getByRole('alertdialog').textContent).toContain('unsaved edits that will be discarded');
+    } finally {
+      draftSpy.mockRestore();
+    }
+  });
+
+  it('#11-8: catches selectRecording rejections and shows a sanitized error toast', async () => {
+    selectRecordingMock.mockRejectedValueOnce(new Error('Content changed during read for Alice_Secret.wav'));
+    render(RecordingsTab);
+    await fireEvent.click(screen.getByText('synthetic-recording.wav'));
+    await waitFor(() =>
+      expect(toasts.error).toHaveBeenCalledWith('Could not open recording: unexpected error'),
+    );
+    expect(toasts.error.mock.calls[0]?.[0]).not.toContain('Alice_Secret');
   });
 });

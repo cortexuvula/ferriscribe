@@ -5,7 +5,7 @@ import { generatedDrafts } from './generatedDrafts.svelte';
 import { settings } from './settings.svelte';
 import { playSoapCompleteChime } from '../utils/notificationSound';
 import { log } from '../api/logging';
-import { formatError, isTauriError } from '../types/errors';
+import { isTauriError } from '../types/errors';
 import { sanitizedErr } from '../utils/sanitizedErr';
 import { OfflineCancelled } from '../api/invokeWithOfflineHandling';
 import type { GenerationProgressStats, PatientContext } from '../types';
@@ -38,6 +38,10 @@ export function isPipelineTerminal(stage: PipelineStage | undefined): boolean {
 export interface PipelineEntry {
   recordingId: string;
   stage: PipelineStage;
+  /** Granular sub-stage emitted by `"transcription-stage"` while in
+   *  `transcribing` (e.g. "loading", "transcribing", "diarizing", "refining"),
+   *  or null when not yet reported / outside `transcribing`. */
+  transcriptionStage?: string | null;
   error: string | null;
   /** User-facing warning (e.g. diarization skipped). Null when no warning. */
   warning: string | null;
@@ -64,6 +68,7 @@ class PipelineStore {
   });
 
   private progressUnlisten: UnlistenFn | null = null;
+  private transcriptionStageUnlisten: UnlistenFn | null = null;
   private diarizationWarningUnlisten: UnlistenFn | null = null;
   private diarizationFailedUnlisten: UnlistenFn | null = null;
   private initEpoch = 0;
@@ -83,6 +88,8 @@ class PipelineStore {
   private teardownListeners() {
     this.progressUnlisten?.();
     this.progressUnlisten = null;
+    this.transcriptionStageUnlisten?.();
+    this.transcriptionStageUnlisten = null;
     this.diarizationWarningUnlisten?.();
     this.diarizationWarningUnlisten = null;
     this.diarizationFailedUnlisten?.();
@@ -164,7 +171,8 @@ class PipelineStore {
         const entry: PipelineEntry = {
           recordingId: recording_id,
           stage: nextStage,
-          error: error ?? null,
+          transcriptionStage: nextStage === 'transcribing' ? (prior?.transcriptionStage ?? null) : null,
+          error: error ? sanitizedErr(error) : null,
           // Carry forward any warning set by a prior event (e.g. diarization-warning).
           warning: prior?.warning ?? null,
           // Keep live streaming stats only while in `generating_soap`; clear on
@@ -224,16 +232,14 @@ class PipelineStore {
                 }),
               );
           }
-          // When the most-recently launched pipeline APPLIES cleanly, switch
-          // the UI to that recording ONLY if the user has not switched to a
-          // different recording while it was in flight — never hijack an active
-          // patient chart the clinician is reading or editing.
+          // Refresh the currently selected recording whenever its pipeline
+          // completes (even if `current` was cleared or replaced by another
+          // run), and auto-select only when nothing is selected and this was
+          // the current pipeline — never hijack another active patient chart.
           const selectedId = recordings.selectedRecording?.id ?? null;
-          if (
-            stage === 'completed' &&
-            isCurrent &&
-            (selectedId === null || selectedId === recording_id)
-          ) {
+          const shouldRefreshSelected = stage === 'completed' && selectedId === recording_id;
+          const shouldAutoSelect = stage === 'completed' && isCurrent && selectedId === null;
+          if (shouldRefreshSelected || shouldAutoSelect) {
             selectRecording(recording_id).catch((err) =>
               log.error('Auto-select after pipeline completion failed', {
                 recording_id,
@@ -251,6 +257,31 @@ class PipelineStore {
       return;
     }
     this.progressUnlisten = progressUnlisten;
+
+    // Listen for scoped granular transcription/diarization/refinement stages.
+    const transcriptionStageUnlisten = await listen<{ recordingId: string; stage: string }>(
+      'transcription-stage',
+      (event) => {
+        const { recordingId, stage } = event.payload ?? {};
+        if (!recordingId || !stage) return;
+        const prior = this.state.active[recordingId];
+        if (!prior || prior.stage !== 'transcribing') return;
+        if (prior.transcriptionStage === stage) return;
+        const updated: PipelineEntry = { ...prior, transcriptionStage: stage };
+        const isCurrent = this.state.current?.recordingId === recordingId;
+        this.state = {
+          ...this.state,
+          current: isCurrent ? updated : this.state.current,
+          active: { ...this.state.active, [recordingId]: updated },
+        };
+      },
+    );
+    if (epoch !== this.initEpoch) {
+      transcriptionStageUnlisten();
+      this.teardownListeners();
+      return;
+    }
+    this.transcriptionStageUnlisten = transcriptionStageUnlisten;
 
     // Listen for diarization-skipped warnings from the backend. When
     // diarization was requested but models are missing or inference failed,
@@ -338,6 +369,7 @@ class PipelineStore {
     const entry: PipelineEntry = {
       recordingId,
       stage: 'transcribing',
+      transcriptionStage: null,
       error: null,
       warning: null,
       progress: null,
@@ -404,15 +436,16 @@ class PipelineStore {
         this.scheduleCleanup(recordingId, 30000);
         return;
       }
-      const message = formatError(err);
+      const message = sanitizedErr(err);
       log.error('Pipeline command failed', {
         recordingId,
-        error: sanitizedErr(err),
+        error: message,
         ...(isTauriError(err) ? { errorKind: err.kind } : {}),
       });
       const errorEntry: PipelineEntry = {
         recordingId,
         stage: 'failed',
+        transcriptionStage: null,
         error: message,
         // Preserve a diarization warning carried on the prior entry (the
         // progress handler does the same).
@@ -427,6 +460,10 @@ class PipelineStore {
         active: { ...this.state.active, [recordingId]: errorEntry },
       };
       this.scheduleCleanup(recordingId, 30000);
+    }).finally(() => {
+      if (this.activeRunIds.get(recordingId) === runId) {
+        this.activeRunIds.delete(recordingId);
+      }
     });
 
     return true;

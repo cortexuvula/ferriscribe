@@ -795,4 +795,112 @@ describe('purge eviction — close-barrier unblock & RAM PHI clearance', () => {
     await vi.advanceTimersByTimeAsync(2000);
     expect(invokeMock.mock.calls.length).toBe(callsBefore);
   });
+
+  it('#11-10: commit() rejects when publicationSealed(target) is true', async () => {
+    await bootAndEnsure();
+    editLedger.acceptInput(TARGET_A, 'before seal');
+    editLedger.sealPublication('pub-nonce-1', [TARGET_A]);
+    await expect(editLedger.commit(TARGET_A, 'during seal')).rejects.toThrow(/sealed/i);
+    expect(registeredPayloads()).toHaveLength(0);
+    editLedger.releasePublication('pub-nonce-1');
+    await editLedger.commit(TARGET_A, 'after release');
+    expect(editLedger.isSaved(TARGET_A)).toBe(true);
+  });
+
+  it('#11-3: editorFrontier.retry() cancels pending debounce timer and serializes onto saves (no self-conflict or duplicate commit)', async () => {
+    vi.useFakeTimers();
+    await bootAndEnsure();
+    const identityA = {
+      appEpoch: IDS.appEpoch,
+      sessionId: IDS.sessionId,
+      recordingId: TARGET_A.recordingId,
+      incarnation: TARGET_A.incarnation,
+      generations: {
+        transcript: '0',
+        soap_note: '0',
+        referral: '0',
+        letter: '0',
+        peer_discussion: '0',
+        chat: '0',
+        synopsis: '0',
+      },
+    };
+    editorFrontier.adoptIdentity(identityA);
+    editLedger.acceptInput(TARGET_A, 'debounced text');
+    editorFrontier.schedule(TARGET_A, 'debounced text');
+    expect(editorFrontier.hasPendingTimer(TARGET_A)).toBe(true);
+
+    // Retry while debounce timer is pending cancels timer and dispatches once.
+    await editorFrontier.retry(TARGET_A);
+    expect(editorFrontier.hasPendingTimer(TARGET_A)).toBe(false);
+    expect(editLedger.isSaved(TARGET_A)).toBe(true);
+
+    // Advancing past the original 1s debounce must NOT trigger a second commit.
+    await vi.advanceTimersByTimeAsync(1500);
+    expect(registeredPayloads()).toHaveLength(1);
+    expect(editLedger.opStates(TARGET_A)).toEqual(['acknowledged']);
+  });
+
+  it('IPC-3: retrySave refuses non-retryable failures and editorFrontier.retry mints a fresh operation instead of looping', async () => {
+    await bootAndEnsure();
+    const identityA = {
+      appEpoch: IDS.appEpoch,
+      sessionId: IDS.sessionId,
+      recordingId: TARGET_A.recordingId,
+      incarnation: TARGET_A.incarnation,
+      generations: {
+        transcript: '0',
+        soap_note: '0',
+        referral: '0',
+        letter: '0',
+        peer_discussion: '0',
+        chat: '0',
+        synopsis: '0',
+      },
+    };
+    editorFrontier.adoptIdentity(identityA);
+
+    const baseImpl = invokeMock.getMockImplementation()!;
+    let failNonRetryableOnce = true;
+    invokeMock.mockImplementation(async (cmd, args) => {
+      if (cmd === 'save_edit_operation' && failNonRetryableOnce) {
+        failNonRetryableOnce = false;
+        return { status: 'failed', reason: 'permanent validation error', retryable: false };
+      }
+      return baseImpl(cmd, args);
+    });
+
+    await editLedger.commit(TARGET_A, 'non-retryable edit');
+    const failedOpId = editLedger.currentOperationId(TARGET_A)!;
+    expect(editLedger.opState(TARGET_A, failedOpId)).toBe('failed');
+    expect(editLedger.isOpRetryable(TARGET_A, failedOpId)).toBe(false);
+
+    // Direct retrySave must refuse to re-save the non-retryable opId.
+    await expect(editLedger.retrySave(TARGET_A, failedOpId)).rejects.toThrow(/not retryable/i);
+
+    // editorFrontier.retry recovers by minting a NEW operation UUID rather than looping retrySave.
+    await editorFrontier.retry(TARGET_A);
+    const recoveredOpId = editLedger.currentOperationId(TARGET_A)!;
+    expect(recoveredOpId).not.toBe(failedOpId);
+    expect(editLedger.isSaved(TARGET_A)).toBe(true);
+  });
+
+  it('#11-17: prunes superseded acknowledged plaintext PHI while keeping metadata and current acknowledged value', async () => {
+    await bootAndEnsure();
+    await editLedger.commit(TARGET_A, 'Sensitive Patient History v1');
+    const op1 = editLedger.currentOperationId(TARGET_A)!;
+    expect(editLedger.envelopeOf(TARGET_A, op1)?.value).toBe('Sensitive Patient History v1');
+
+    await editLedger.commit(TARGET_A, 'Sensitive Patient History v2');
+    const op2 = editLedger.currentOperationId(TARGET_A)!;
+
+    // Op 1 was superseded by acknowledged Op 2 -> plaintext value pruned to '', metadata preserved & frozen.
+    expect(editLedger.envelopeOf(TARGET_A, op1)?.value).toBe('');
+    expect(editLedger.envelopeOf(TARGET_A, op1)?.operationId).toBe(op1);
+    expect(editLedger.envelopeOf(TARGET_A, op1)?.expectedGeneration).toBe('0');
+    expect(Object.isFrozen(editLedger.envelopeOf(TARGET_A, op1))).toBe(true);
+    // Current acknowledged Op 2 retains its value so isSaved/savedReceipt stay truthful.
+    expect(editLedger.envelopeOf(TARGET_A, op2)?.value).toBe('Sensitive Patient History v2');
+    expect(editLedger.isSaved(TARGET_A)).toBe(true);
+  });
 });

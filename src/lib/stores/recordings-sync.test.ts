@@ -189,18 +189,19 @@ describe('RecordingsStore.syncNow', () => {
     await first;
   });
 
-  it('P1-40: formats structured Rust AppError on sync_content_now failure without [object Object]', async () => {
+  it('P1-40 / #11-4: sanitizes structured Rust AppError on sync_content_now failure without [object Object] or raw backend details', async () => {
     const errorSpy = vi.spyOn(console, 'error').mockImplementation(() => {});
     mockInvoke.mockRejectedValueOnce({
       kind: 'Io',
-      message: 'Tailscale peer unreachable',
+      message: 'Tailscale peer unreachable for Patient_Secret.wav',
     });
     const { recordings } = await freshStore();
 
     const summary = await recordings.syncNow();
     expect(summary).toBeNull();
-    expect(recordings.lastSyncError).toBe('Tailscale peer unreachable');
+    expect(recordings.lastSyncError).toBe('unexpected error');
     expect(recordings.lastSyncError).not.toContain('[object Object]');
+    expect(recordings.lastSyncError).not.toContain('Patient_Secret');
     errorSpy.mockRestore();
   });
 });
@@ -319,21 +320,26 @@ describe('RecordingsStore.handleRemoteUpdate', () => {
     expect(recordings.selectedRecording?.soap_note).toBe('V2 remote merge');
   });
 
-  it('#27.3: recording-updated during syncNow() still respects editProtected', async () => {
+  it('#27.3: recording-updated during syncNow() still respects unsaved editorFrontier draft', async () => {
     mockGetRecording.mockResolvedValueOnce({ id: 'rec-1', soap_note: 'V1' });
     const { recordings, selectRecording } = await freshStore();
-    await selectRecording('rec-1');
-    recordings.protectFromRemoteUpdate('rec-1');
-    mockGetRecording.mockClear();
+    const { editorFrontier } = await import('./editorFrontier');
+    const draftSpy = vi.spyOn(editorFrontier, 'hasDraft').mockImplementation((id) => id === 'rec-1');
+    try {
+      await selectRecording('rec-1');
+      mockGetRecording.mockClear();
 
-    mockInvoke.mockImplementationOnce(async () => {
-      recordings.handleRemoteUpdate('rec-1');
-      return { pulled: 1, pushed: 0, merge_conflicts: 0, push_conflicts: 0, disabled: false };
-    });
+      mockInvoke.mockImplementationOnce(async () => {
+        recordings.handleRemoteUpdate('rec-1');
+        return { pulled: 1, pushed: 0, merge_conflicts: 0, push_conflicts: 0, disabled: false };
+      });
 
-    await recordings.syncNow();
-    expect(mockGetRecording).not.toHaveBeenCalled();
-    expect(recordings.selectedRecording?.soap_note).toBe('V1');
+      await recordings.syncNow();
+      expect(mockGetRecording).not.toHaveBeenCalled();
+      expect(recordings.selectedRecording?.soap_note).toBe('V1');
+    } finally {
+      draftSpy.mockRestore();
+    }
   });
 
   it('#27.5: handleRemoteUpdate does NOT clear selectedRecording on transient read race or generic DB errors', async () => {

@@ -67,10 +67,12 @@ export function audioHealthAlert(h: AudioHealthEvent | null): AudioHealthAlert |
   }
 
   // Data flowing but nothing ever qualified as speech, past the grace
-  // window: mic live but silent. A denied microphone PERMISSION presents
-  // exactly like this on macOS (the system hands the app silence instead
-  // of an error), so the hint points at privacy settings too.
-  if (!h.has_signal && h.elapsed_secs >= FIRST_SIGNAL_GRACE_SECS) {
+  // window: mic live but silent. Gate on active recording `duration_secs`
+  // (excluding paused time) so pausing before speech never triggers a false
+  // alarm on resume. A denied microphone PERMISSION presents identically on
+  // macOS (the system hands the app silence instead of an error), so the
+  // hint points at privacy settings too.
+  if (!h.has_signal && h.duration_secs >= FIRST_SIGNAL_GRACE_SECS) {
     return {
       level: 'warning',
       message:

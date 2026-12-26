@@ -1,3 +1,4 @@
+import { onDestroy } from 'svelte';
 import { ocrDocuments, cancelOcrDocuments } from '../api/ocr';
 import { OfflineCancelled } from '../api/invokeWithOfflineHandling';
 import type { OcrFileStatus } from '../components/OcrDropZone.svelte';
@@ -17,7 +18,7 @@ import { sanitizedErr } from '../utils/sanitizedErr';
  * via the returned getters (e.g. `ocr.ocrTextDisplay`); the underlying
  * signals are not exposed.
  */
-export function useOcr() {
+export function useOcr(options?: { shouldCancelOnDestroy?: () => boolean }) {
   let ocrFiles = $state<OcrFileStatus[]>([]);
   let ocrLoading = $state(false);
   let ocrTextOverride = $state<string | null>(null);
@@ -308,6 +309,19 @@ export function useOcr() {
     if (hadInFlight) {
       void cancelOcrDocuments();
     }
+  }
+
+  // Cancel any in-flight backend OCR job when the owning component unmounts
+  // (e.g. tab switch mid-OCR). Guarded with try/catch so direct unit tests
+  // calling `useOcr()` outside a Svelte component context do not throw.
+  try {
+    onDestroy(() => {
+      if (!options?.shouldCancelOnDestroy || options.shouldCancelOnDestroy()) {
+        clearOcr();
+      }
+    });
+  } catch {
+    // Called outside a Svelte component initialization context (e.g. unit tests).
   }
 
   return {

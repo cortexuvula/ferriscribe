@@ -185,6 +185,22 @@ describe('generatedDrafts store — dismiss and retry save', () => {
     expect(retryApiMock).toHaveBeenCalledWith('job-9');
     expect(successToast).toHaveBeenCalledWith('Draft saved to the encrypted local store');
   });
+
+  it('#11-4: sanitizes raw backend errors in logs and toasts (never leaks patient filenames)', async () => {
+    const { log } = await import('../api/logging');
+    listMock.mockRejectedValueOnce(new Error('DB error on Patient_John_Doe.wav'));
+    await generatedDrafts.load();
+    expect(JSON.stringify(vi.mocked(log.warn).mock.calls)).not.toContain('Patient_John_Doe');
+
+    detailMock.mockRejectedValueOnce(new Error('Decrypt failed for Patient_John_Doe.wav'));
+    await generatedDrafts.detail('d-1');
+    expect(JSON.stringify(vi.mocked(log.warn).mock.calls)).not.toContain('Patient_John_Doe');
+
+    dismissApiMock.mockRejectedValueOnce(new Error('Row locked for Patient_John_Doe.wav'));
+    await generatedDrafts.dismiss(draft({}));
+    expect(errorToast).toHaveBeenCalledWith('Dismiss failed: unexpected error');
+    expect(errorToast.mock.calls.at(-1)?.[0]).not.toContain('Patient_John_Doe');
+  });
 });
 
 describe('generatedDrafts store — C4 identity binding, precision, replay, isolation (R4)', () => {

@@ -268,8 +268,12 @@
   }
 
   async function navigateToSoap(tab: string, recordingId: string) {
-    await selectRecording(recordingId);
-    activeTab = tab;
+    try {
+      await selectRecording(recordingId);
+      activeTab = tab;
+    } catch (err) {
+      toasts.error(`Could not open recording: ${sanitizedErr(err)}`);
+    }
   }
 
   function stopAppRuntime() {
@@ -475,7 +479,7 @@
           (event) => {
             if (event.payload.stage === 'failed') {
               toasts.add({
-                message: `Processing failed: ${event.payload.error ?? 'Unknown error'}`,
+                message: `Processing failed: ${sanitizedErr(event.payload.error ?? '')}`,
                 type: 'error',
                 recordingId: event.payload.recording_id,
                 autoDismiss: false,

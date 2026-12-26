@@ -5,8 +5,9 @@
   import { resolveIcdCodes, billingCodesLabel } from '../../icd';
   import { icd9 as icd9Store } from '../../stores/icd9.svelte';
   import { settings } from '../../stores/settings.svelte';
+  import { sanitizedErr } from '../../utils/sanitizedErr';
   import IcdCodeList from '../../components/IcdCodeList.svelte';
-  import type { Recording } from '../../types';
+  import type { GenerationProgressStats, Recording } from '../../types';
 
   type CopyStatus = 'idle' | 'copying' | 'copied';
 
@@ -20,8 +21,14 @@
      *  (tokens/sec, from `metadata.generation_stats`); null hides it. */
     tokensPerSecond?: number | null;
     regenerating?: boolean;
+    /** Live streaming stats while regenerating SOAP from RecordTab. */
+    regenerateProgress?: GenerationProgressStats | null;
+    /** True while a user-initiated regenerate cancellation is unwinding. */
+    regenerateCancelling?: boolean;
     retryingSave?: boolean;
     onCancel: () => void;
+    /** Cancel an active RecordTab SOAP regeneration. */
+    onCancelRegenerate?: () => void;
     onRetry: () => void;
     /** Retry Save Draft — persists a held (preservation_failed) output WITHOUT
      *  re-running inference/full pipeline. Distinct from `onRetry` (full retry). */
@@ -39,8 +46,11 @@
     metadata = null,
     tokensPerSecond = null,
     regenerating = false,
+    regenerateProgress = null,
+    regenerateCancelling = false,
     retryingSave = false,
     onCancel,
+    onCancelRegenerate,
     onRetry,
     onRetrySave,
     onCopySoap,
@@ -71,9 +81,20 @@
     );
   });
 
-  function stageLabel(stage: PipelineStage): string {
-    switch (stage) {
+  function transcriptionStageLabel(subStage: string | null | undefined): string {
+    switch (subStage) {
+      case 'loading': return 'Loading speech model...';
       case 'transcribing': return 'Transcribing audio...';
+      case 'diarizing': return 'Identifying speakers...';
+      case 'refining': return 'Refining speaker turns...';
+      case 'correcting': return 'Applying medical vocabulary...';
+      default: return 'Transcribing audio...';
+    }
+  }
+
+  function stageLabel(stage: PipelineStage, transcriptionStage?: string | null): string {
+    switch (stage) {
+      case 'transcribing': return transcriptionStageLabel(transcriptionStage);
       case 'generating_soap': return 'Generating SOAP note...';
       case 'completed': return 'SOAP note ready';
       case 'cancelled': return 'Processing cancelled';
@@ -146,10 +167,20 @@
       </div>
     </div>
 
-    <p class="pipeline-label">{stageLabel(pipeline.state.current.stage)}</p>
+    <p class="pipeline-label">
+      {stageLabel(pipeline.state.current.stage, pipeline.state.current.transcriptionStage)}
+    </p>
 
     {#if pipeline.state.current.stage === 'generating_soap' && pipeline.state.current.progress}
       <p class="pipeline-progress">{generationProgressText(pipeline.state.current.progress)}</p>
+    {:else if pipeline.state.current.stage === 'completed' && regenerating && (regenerateCancelling || regenerateProgress)}
+      <p class="pipeline-progress">
+        {regenerateCancelling
+          ? 'Cancelling…'
+          : regenerateProgress
+            ? generationProgressText(regenerateProgress)
+            : ''}
+      </p>
     {/if}
 
     <p class="pipeline-elapsed">
@@ -186,6 +217,16 @@
           {#if regenerating}<span class="spinner"></span>{/if}
           {regenerating ? 'Regenerating…' : 'Regenerate'}
         </button>
+        {#if regenerating && onCancelRegenerate}
+          <button
+            class="btn-secondary"
+            onclick={onCancelRegenerate}
+            disabled={regenerateCancelling}
+            aria-label={regenerateCancelling ? 'Cancelling SOAP regeneration' : 'Cancel SOAP regeneration'}
+          >
+            {regenerateCancelling ? 'Cancelling…' : 'Cancel'}
+          </button>
+        {/if}
         <button
           class="btn-primary"
           onclick={onCopySoap}
@@ -217,7 +258,9 @@
     {/if}
 
     {#if pipeline.state.current.stage === 'failed'}
-      <div class="error-text">{pipeline.state.current.error}</div>
+      <div class="error-text">
+        {pipeline.state.current.error ? sanitizedErr(pipeline.state.current.error) : 'Processing failed'}
+      </div>
       <div class="post-actions">
         <button class="btn-primary" onclick={onRetry}>Retry</button>
         {#if onNewEncounter}

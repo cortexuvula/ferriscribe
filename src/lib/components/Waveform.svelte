@@ -8,6 +8,28 @@
   let canvasHeight = $state(80);
   let resizeObserver: ResizeObserver | null = null;
 
+  // Cached resolved theme CSS variables — recomputed only when `theme.current`
+  // or the canvas element changes, never on every ~30 Hz waveform frame.
+  let cachedColors = {
+    bgTertiary: '#2c2e33',
+    border: '#373a40',
+    danger: '#ff6b6b',
+    warning: '#fcc419',
+    accent: '#5c7cfa',
+  };
+
+  function refreshThemeColors() {
+    if (!canvas) return;
+    const style = getComputedStyle(canvas);
+    cachedColors = {
+      bgTertiary: style.getPropertyValue('--bg-tertiary').trim() || '#2c2e33',
+      border: style.getPropertyValue('--border').trim() || '#373a40',
+      danger: style.getPropertyValue('--danger').trim() || '#ff6b6b',
+      warning: style.getPropertyValue('--warning').trim() || '#fcc419',
+      accent: style.getPropertyValue('--accent').trim() || '#5c7cfa',
+    };
+  }
+
   function draw() {
     if (!canvas) return;
     const ctx = canvas.getContext('2d');
@@ -15,14 +37,13 @@
 
     const w = canvas.width;
     const h = canvas.height;
-    const data = audio.state.waveformData;
+    const data = audio.waveformData;
 
-    const style = getComputedStyle(canvas);
     const dpr = window.devicePixelRatio || 1;
-    ctx.fillStyle = style.getPropertyValue('--bg-tertiary').trim() || '#2c2e33';
+    ctx.fillStyle = cachedColors.bgTertiary;
     ctx.fillRect(0, 0, w, h);
 
-    ctx.strokeStyle = style.getPropertyValue('--border').trim() || '#373a40';
+    ctx.strokeStyle = cachedColors.border;
     ctx.lineWidth = dpr;
     ctx.beginPath();
     ctx.moveTo(0, h / 2);
@@ -31,19 +52,12 @@
 
     if (data.length === 0) return;
 
-    const barToken =
+    ctx.fillStyle =
       audio.state.state === 'recording'
-        ? '--danger'
+        ? cachedColors.danger
         : audio.state.state === 'paused'
-          ? '--warning'
-          : '--accent';
-    const barFallback =
-      audio.state.state === 'recording'
-        ? '#ff6b6b'
-        : audio.state.state === 'paused'
-          ? '#fcc419'
-          : '#5c7cfa';
-    ctx.fillStyle = style.getPropertyValue(barToken).trim() || barFallback;
+          ? cachedColors.warning
+          : cachedColors.accent;
 
     const barCount = Math.min(data.length, 64);
     const startIdx = Math.max(0, data.length - barCount);
@@ -68,13 +82,19 @@
     draw();
   }
 
+  // Re-read computed CSS variables ONLY on canvas mount or theme change.
   $effect(() => {
-    // Subscribe to resolved theme & audio state so the canvas repaints
-    // immediately on light/dark theme switches and recording state transitions.
     void theme.current;
+    if (!canvas) return;
+    refreshThemeColors();
+    draw();
+  });
+
+  // Repaint on audio state transitions or ~30 Hz waveform updates using
+  // the cached theme colors (zero getComputedStyle calls per frame).
+  $effect(() => {
     void audio.state.state;
-    // draw() reads audio.state.waveformData internally, so calling it here is
-    // what tracks that reactive dependency and re-runs this effect on change.
+    void audio.waveformData;
     draw();
   });
 
