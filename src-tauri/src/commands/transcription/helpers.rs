@@ -992,8 +992,8 @@ mod tests {
     #[test]
     fn filter_cross_segment_repetitions_drops_long_repeated_phrases() {
         // The user-reported bug: a 10-word phrase repeated 3+ times.
-        // The old MAX_WORDS=5 limit missed these; now any identical
-        // segment repeated 3+ times is dropped.
+        // Substantive (>= 3-word) repeated segments retain the first copy
+        // (real speech before an echo loop) while dropping the duplicates (#7.2).
         let phrase = "I don't know if I was going to go through it";
         let mut t = mk_transcript(vec![
             seg("Patient came in today", 0.0),
@@ -1004,10 +1004,12 @@ mod tests {
         filter_cross_segment_repetitions(&mut t);
         assert_eq!(
             t.segments.len(),
-            1,
-            "repeated long phrases should be dropped"
+            2,
+            "first copy of repeated long phrase should be retained, duplicates dropped"
         );
         assert!(t.text.contains("Patient came in today"));
+        assert_eq!(t.segments[1].text, phrase);
+        assert_eq!(t.text.matches(phrase).count(), 1);
     }
 
     /// #9.6: `mark_recording_failed_db_only` must never overwrite an already
