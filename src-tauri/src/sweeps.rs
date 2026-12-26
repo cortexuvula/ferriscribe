@@ -214,9 +214,12 @@ pub fn encryption_pending_sweep(db: &Database, data_dir: &Path) -> usize {
 /// bytes were genuinely authenticated here.
 ///
 /// Returns true only when the on-disk ciphertext passed complete AES-GCM
-/// authentication. An FE1 magic prefix alone can never satisfy this.
+/// authentication AND (when a Stage02 `PENDING` evidence row exists)
+/// `AudioArtifactsRepo::finalize` succeeded (#9.3). An FE1 magic prefix alone
+/// can never satisfy this, and a transient DB error during state lookup or
+/// finalize returns `false` so `encryption_pending = 1` stays set for retry.
 fn verify_and_ensure_evidence(conn: &medical_db::Connection, id: &Uuid, path: &Path) -> bool {
-    let ciphertext = match std::fs::read(path) {
+    let ciphertext = match medical_security::secure_fs::read_file_nofollow(path) {
         Ok(bytes) => bytes,
         Err(e) => {
             tracing::warn!(
@@ -227,33 +230,50 @@ fn verify_and_ensure_evidence(conn: &medical_db::Connection, id: &Uuid, path: &P
             return false;
         }
     };
-    if let Err(e) = medical_security::file_crypto::decrypt_bytes(&ciphertext) {
-        tracing::warn!(
-            error_kind = file_crypto_error_kind(&e),
-            recording_id = %id,
-            "encryption sweep: full AEAD verification failed"
-        );
-        return false;
-    }
+    let _plaintext = match medical_security::file_crypto::decrypt_bytes(&ciphertext) {
+        Ok(bytes) => zeroize::Zeroizing::new(bytes),
+        Err(e) => {
+            tracing::warn!(
+                error_kind = file_crypto_error_kind(&e),
+                recording_id = %id,
+                "encryption sweep: full AEAD verification failed"
+            );
+            return false;
+        }
+    };
     // Evidence row present and pending (stop-path crash between encrypt
-    // and finalize): close the window now with the verified bytes.
-    if let Ok(Some(state)) = AudioArtifactsRepo::state(conn, id)
-        && state.lifecycle == AudioLifecycle::Pending
-    {
-        let evidence = VerifiedAeadEvidence::from_fully_authenticated_ciphertext(&ciphertext);
-        if let Err(e) = AudioArtifactsRepo::finalize(
-            conn,
-            id,
-            &state.generation,
-            &evidence,
-            state.evidence_category,
-        ) {
+    // and finalize): close the window now with the verified bytes. Fail
+    // closed (return `false`) on state-lookup or finalize errors so the
+    // caller never clears `encryption_pending = 0` while stranding
+    // `audio_artifact_state` in `PENDING`.
+    match AudioArtifactsRepo::state(conn, id) {
+        Ok(Some(state)) if state.lifecycle == AudioLifecycle::Pending => {
+            let evidence = VerifiedAeadEvidence::from_fully_authenticated_ciphertext(&ciphertext);
+            if let Err(e) = AudioArtifactsRepo::finalize(
+                conn,
+                id,
+                &state.generation,
+                &evidence,
+                state.evidence_category,
+            ) {
+                tracing::warn!(
+                    error_kind = db_error_kind(&e),
+                    sqlite_extended_code = db_error_sqlite_code(&e),
+                    recording_id = %id,
+                    "encryption sweep: evidence finalize refused; keeping encryption_pending"
+                );
+                return false;
+            }
+        }
+        Ok(_) => {}
+        Err(e) => {
             tracing::warn!(
                 error_kind = db_error_kind(&e),
                 sqlite_extended_code = db_error_sqlite_code(&e),
                 recording_id = %id,
-                "encryption sweep: evidence finalize refused"
+                "encryption sweep: evidence state lookup failed; keeping encryption_pending"
             );
+            return false;
         }
     }
     true
@@ -686,11 +706,12 @@ pub fn orphaned_transcripts_sweep(db: &Database, data_dir: &Path) -> usize {
     removed
 }
 
-/// Summary of one retention sweep tick (counts + purged IDs only; no PHI).
+/// Summary of one retention sweep tick (counts + purged/trashed IDs only; no PHI).
 #[derive(Debug, Default, Clone, PartialEq, Eq)]
 pub struct RetentionSweepOutcome {
     pub purged_ids: Vec<Uuid>,
     pub trashed_count: usize,
+    pub trashed_ids: Vec<Uuid>,
 }
 
 /// Wire payload for the `"recordings-retention-updated"` Tauri event emitted
@@ -701,6 +722,8 @@ pub struct RecordingsRetentionUpdatedEvent {
     pub purged_count: usize,
     pub trashed_count: usize,
     pub purged_ids: Vec<String>,
+    #[serde(default)]
+    pub trashed_ids: Vec<String>,
 }
 
 /// One tick of the daily retention sweeper. Two idempotent, PHI-safe phases
@@ -838,8 +861,9 @@ pub fn retention_sweep_tick_full<R: tauri::Runtime>(
         match RecordingsRepo::retention_soft_delete_older_than(&conn, days, chrono::Utc::now()) {
             Ok(trashed) if !trashed.is_empty() => {
                 tick_outcome.trashed_count = trashed.len();
+                tick_outcome.trashed_ids = trashed;
                 tracing::info!(
-                    count = trashed.len(),
+                    count = tick_outcome.trashed_count,
                     "retention sweep: moved recordings to trash"
                 );
             }
@@ -868,6 +892,11 @@ pub fn retention_sweep_tick_full<R: tauri::Runtime>(
                 .iter()
                 .map(|id| id.to_string())
                 .collect(),
+            trashed_ids: tick_outcome
+                .trashed_ids
+                .iter()
+                .map(|id| id.to_string())
+                .collect(),
         };
         if let Err(e) = app.emit("recordings-retention-updated", &payload) {
             tracing::warn!(
@@ -878,6 +907,10 @@ pub fn retention_sweep_tick_full<R: tauri::Runtime>(
     }
 
     // ── Phase 3: user_dictionary tombstone pruning (every machine) ─────
+    // Release the tick's pooled connection BEFORE `user_dict_tombstone_sweep`
+    // checks out its own connection — otherwise a 1-connection pool (e.g.
+    // in-memory test DBs) deadlocks until the 30 s r2d2 timeout.
+    drop(conn);
     // Prune expired (>365d) user_dictionary tombstones daily so standalone
     // machines and paired clients never accumulate tombstones indefinitely.
     let _ = user_dict_tombstone_sweep(db);
@@ -4302,6 +4335,7 @@ mod tests {
             retention_sweep_tick_with_hooks(&db, tmp.path(), Some(app.handle()), Some(&co));
         assert_eq!(outcome.purged_ids, vec![aged_trashed.id]);
         assert_eq!(outcome.trashed_count, 1);
+        assert_eq!(outcome.trashed_ids, vec![old_active.id]);
 
         // Retry draft for purged recording evicted; active recording's draft kept.
         assert_eq!(co.retry_draft_count(), 1);
@@ -4316,13 +4350,17 @@ mod tests {
             events[0]["purgedIds"],
             serde_json::json!([aged_trashed.id.to_string()])
         );
-        let _ = old_active;
+        assert_eq!(
+            events[0]["trashedIds"],
+            serde_json::json!([old_active.id.to_string()])
+        );
 
         // Second tick with zero purged & zero trashed emits NO event.
         let outcome2 =
             retention_sweep_tick_with_hooks(&db, tmp.path(), Some(app.handle()), Some(&co));
         assert!(outcome2.purged_ids.is_empty());
         assert_eq!(outcome2.trashed_count, 0);
+        assert!(outcome2.trashed_ids.is_empty());
         assert_eq!(captured.lock().unwrap().len(), 1);
     }
 
@@ -4828,5 +4866,88 @@ mod tests {
         co.commit_frontier(attempt)
             .await
             .expect("commit_frontier must succeed after retention purge cleanup");
+    }
+
+    /// #9.3: when `AudioArtifactsRepo::finalize` fails for a `PENDING` row,
+    /// `verify_and_ensure_evidence` must return `false` so
+    /// `encryption_pending_sweep` keeps `encryption_pending = 1` for retry
+    /// instead of permanently stranding `audio_artifact_state` in `PENDING`.
+    #[test]
+    fn encryption_pending_sweep_keeps_flag_when_artifact_finalize_fails() {
+        let _mock = crate::testutil::KeychainMockGuard::fixed_db_key([0x55u8; 32]);
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let wav_path = tmp.path().join("pending-finalize-fail.wav");
+        medical_security::file_crypto::encrypt_file(&wav_path, b"RIFFfakewavbytes").unwrap();
+
+        let db = Database::open_in_memory().expect("db");
+        let rec = {
+            let conn = db.conn().expect("conn");
+            let rec = Recording::new("pending-finalize-fail.wav", wav_path.clone());
+            RecordingsRepo::insert(&conn, &rec).unwrap();
+            conn.execute(
+                "UPDATE recordings SET encryption_pending = 1 WHERE id = ?1",
+                [rec.id.to_string()],
+            )
+            .unwrap();
+            let reservation = AudioArtifactsRepo::reserve(
+                &conn,
+                &rec.id,
+                medical_db::audio_artifacts::AudioObligation::Required,
+                medical_db::audio_artifacts::AudioPlacement::RequiredHere,
+                medical_db::audio_artifacts::EvidenceCategory::LocalCapture,
+                None,
+            )
+            .unwrap();
+            AudioArtifactsRepo::publish_binding(
+                &conn,
+                &rec.id,
+                &rec.audio_path,
+                Some(rec.audio_path.metadata().unwrap().len()),
+                &reservation.generation,
+                medical_db::audio_artifacts::EvidenceCategory::LocalCapture,
+                None,
+            )
+            .unwrap();
+            // Simulate a transient DB failure during `AudioArtifactsRepo::finalize`.
+            conn.execute_batch(
+                "CREATE TRIGGER fail_artifact_finalize
+                 BEFORE UPDATE ON audio_artifact_state
+                 BEGIN
+                     SELECT RAISE(ABORT, 'simulated finalize failure');
+                 END;",
+            )
+            .unwrap();
+            rec
+        };
+
+        // Sweep must NOT clear `encryption_pending = 0` while finalize fails.
+        encryption_pending_sweep(&db, tmp.path());
+        {
+            let conn = db.conn().expect("conn");
+            let pending = RecordingsRepo::list_encryption_pending(&conn).unwrap();
+            assert!(
+                pending.iter().any(|(id, _)| *id == rec.id),
+                "encryption_pending must stay 1 when AudioArtifactsRepo::finalize fails"
+            );
+            let st = AudioArtifactsRepo::state(&conn, &rec.id).unwrap().unwrap();
+            assert_eq!(st.lifecycle, AudioLifecycle::Pending);
+
+            // Drop the fault trigger — next sweep must finalize AND clear flag.
+            conn.execute_batch("DROP TRIGGER fail_artifact_finalize;")
+                .unwrap();
+        }
+
+        encryption_pending_sweep(&db, tmp.path());
+        {
+            let conn = db.conn().expect("conn");
+            let pending = RecordingsRepo::list_encryption_pending(&conn).unwrap();
+            assert!(
+                !pending.iter().any(|(id, _)| *id == rec.id),
+                "encryption_pending must clear once finalize succeeds"
+            );
+            let st = AudioArtifactsRepo::state(&conn, &rec.id).unwrap().unwrap();
+            assert_eq!(st.lifecycle, AudioLifecycle::Finalized);
+            assert!(st.ciphertext_sha256.is_some());
+        }
     }
 }

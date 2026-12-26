@@ -78,9 +78,12 @@ describe('Stage16 App participant and actual editor integration', () => {
       expect(screen.queryByText('Copy')).toBeNull(); // unchanged empty-copy policy
     }
     await fireEvent.click(screen.getByText('Done'));
-    await waitFor(() => expect(transport.operations.size).toBe(2), { timeout: 3000 });
-    await waitFor(() => expect(editLedger.isSaved(target)).toBe(true));
-    expect([...transport.operations.values()].map((op) => [op.value, op.expectedGeneration])).toEqual([[accepted, '1'], [accepted, '2']]);
+    // Wait past the 1s debounce: because the pre-Done Retry already acknowledged
+    // this exact frontier token, Done must NOT issue a redundant duplicate write (#11-3).
+    await new Promise((r) => setTimeout(r, 1150));
+    expect(transport.operations.size).toBe(1);
+    expect(editLedger.isSaved(target)).toBe(true);
+    expect([...transport.operations.values()].map((op) => [op.value, op.expectedGeneration])).toEqual([[accepted, '1']]);
     expect(recordings.selectedRecording?.transcript).toBe(accepted);
     expect(editorFrontier.token(target)).toBe(1); // Done did not admit stale selected text
   });
@@ -337,5 +340,47 @@ describe('Stage16 App participant and actual editor integration', () => {
     gate.resolve(); await pending;
     expect(recordings.selectedRecording?.id).toBe(OTHER_ID);
     expect(editorFrontier.hasDraft(RECORDING_ID)).toBe(true);
+  });
+
+  it('#11-3: hides Retry save during a healthy 1s debounce in RichEditor', async () => {
+    render(EditorTab, { tabId: 'soap' });
+    await tick();
+    const element = document.querySelector('.ProseMirror') as HTMLElement & { editor: import('@tiptap/core').Editor };
+    expect(element).toBeTruthy();
+    element.editor.commands.setContent('Typing during healthy debounce.', { emitUpdate: true });
+    await tick();
+
+    expect(screen.getByText('Unsaved changes')).toBeTruthy();
+    expect(screen.queryByRole('button', { name: 'Retry save' })).toBeNull();
+  });
+
+  it('#11-7: resets copy-blocked state and save/identity errors when switching selected recordings', async () => {
+    // Recording A lacks copy-safe metadata -> triggers copy-blocked state.
+    recordings.selectedRecording = { ...rec(RECORDING_ID), metadata: { diarization_outcome: 'completed' } };
+    editorFrontier.adoptIdentity(transport.identity(OTHER_ID));
+    render(EditorTab, { tabId: 'transcript' });
+
+    await fireEvent.click(screen.getByRole('button', { name: 'Copy' }));
+    await waitFor(() => expect(screen.getByTestId('copy-block-message')).toBeTruthy());
+
+    // Switch to Recording B -> copy-blocked banner must clear immediately.
+    recordings.selectedRecording = { ...rec(OTHER_ID), metadata: { transcript_format_version: 2 } };
+    await tick();
+    expect(screen.queryByTestId('copy-block-message')).toBeNull();
+    expect((screen.getByRole('button', { name: 'Copy' }) as HTMLButtonElement).disabled).toBe(false);
+  });
+
+  it('#11-10: publicationSealed(target) makes EditorTab readonly until released', async () => {
+    render(EditorTab, { tabId: 'transcript' });
+    const target = editorFrontier.target(RECORDING_ID, 'transcript')!;
+    expect((screen.getByText('Edit') as HTMLButtonElement).disabled).toBe(false);
+
+    editLedger.sealPublication('seal-ui-1', [target]);
+    await tick();
+    expect((screen.getByText('Edit') as HTMLButtonElement).disabled).toBe(true);
+
+    editLedger.releasePublication('seal-ui-1');
+    await tick();
+    expect((screen.getByText('Edit') as HTMLButtonElement).disabled).toBe(false);
   });
 });

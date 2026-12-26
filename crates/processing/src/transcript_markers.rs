@@ -8,10 +8,10 @@
 //! prompt legend can never drift apart.
 //!
 //! The marker is deliberately NOT mis-parseable as a real speaker label:
-//! TranscriptView's text parsers accept only `[Speaker N]` (decimal digits)
-//! and `Speaker N:` — `unassigned` matches neither, so the marker can never
-//! collide with a real label, and a real speaker can never be numbered
-//! "unassigned".
+//! TranscriptView's text parsers accept `[Speaker N]` (decimal digits),
+//! `Speaker N:`, `[Clinician]`, and `[Patient]` — `unassigned` matches none
+//! of them, so the marker can never collide with a real label, and a real
+//! speaker can never be numbered "unassigned".
 
 /// Span-level marker for text the diarizer could not attribute to any
 /// speaker. Replaces the old behavior of silently inheriting the previous

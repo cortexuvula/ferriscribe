@@ -14,7 +14,8 @@ import { editorFrontier } from './editorFrontier';
 import { editLedger } from './editLedger.svelte';
 import { toasts } from './toasts.svelte';
 import { log } from '../api/logging';
-import { formatError } from '../types/errors';
+import { isTauriError } from '../types/errors';
+import { sanitizedErr } from '../utils/sanitizedErr';
 
 export interface DraftInspection {
   readonly draftId: string;
@@ -131,7 +132,11 @@ class GeneratedDraftsStore {
     } catch (e) {
       if (this.loadEpoch !== epoch || this.state.recordingId !== recordingId) return;
       // Missing command (older backend) degrades silently; real errors log.
-      log.warn('Generated drafts list failed', { recordingId, error: formatError(e) });
+      log.warn('Generated drafts list failed', {
+        recordingId,
+        error: sanitizedErr(e),
+        ...(isTauriError(e) ? { errorKind: e.kind } : {}),
+      });
       this.state = { drafts: [], loading: false, recordingId };
     }
   }
@@ -141,7 +146,11 @@ class GeneratedDraftsStore {
     try {
       return await getGeneratedDraft(draftId);
     } catch (e) {
-      log.warn('Generated draft detail failed', { draftId, error: formatError(e) });
+      log.warn('Generated draft detail failed', {
+        draftId,
+        error: sanitizedErr(e),
+        ...(isTauriError(e) ? { errorKind: e.kind } : {}),
+      });
       return null;
     }
   }
@@ -206,7 +215,7 @@ class GeneratedDraftsStore {
       }
       return result;
     } catch (e) {
-      toasts.error(formatError(e) || 'Apply failed');
+      toasts.error(`Apply failed: ${sanitizedErr(e)}`);
       return null;
     }
   }
@@ -218,7 +227,7 @@ class GeneratedDraftsStore {
       toasts.success('Draft dismissed');
       await this.load();
     } catch (e) {
-      toasts.error(formatError(e) || 'Dismiss failed');
+      toasts.error(`Dismiss failed: ${sanitizedErr(e)}`);
     }
   }
 
@@ -235,7 +244,7 @@ class GeneratedDraftsStore {
       for (const draft of held) saved = (await this.retrySave(draft)) && saved;
       return saved;
     } catch (e) {
-      toasts.error(formatError(e) || 'Retry save lookup failed; retained output was not discarded.');
+      toasts.error(`Retry save lookup failed: ${sanitizedErr(e)}; retained output was not discarded.`);
       return false;
     }
   }
@@ -249,7 +258,7 @@ class GeneratedDraftsStore {
       await this.load();
       return true;
     } catch (e) {
-      toasts.error(formatError(e) || 'Retry save failed');
+      toasts.error(`Retry save failed: ${sanitizedErr(e)}`);
       return false;
     }
   }

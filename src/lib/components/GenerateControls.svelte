@@ -34,6 +34,10 @@
     generatedReferral?: string | null;
     generatedLetter?: string | null;
     generatedPeerDiscussion?: string | null;
+    /** True while document OCR is still extracting attached files. */
+    ocrLoading?: boolean;
+    /** True while a transcription/SOAP pipeline is active for this recording. */
+    pipelineActive?: boolean;
     onPhysicianNameChange: (name: string) => void;
     onSpecialtyChange: (specialty: string) => void;
     onDiscussionReasonChange: (reason: string) => void;
@@ -61,6 +65,8 @@
     generatedReferral = null,
     generatedLetter = null,
     generatedPeerDiscussion = null,
+    ocrLoading = false,
+    pipelineActive = false,
     onPhysicianNameChange,
     onSpecialtyChange,
     onDiscussionReasonChange,
@@ -100,6 +106,10 @@
     !!generationState.error &&
       recId !== null &&
       generationState.errorRecordingId === recId,
+  );
+
+  const generationBlocked = $derived(
+    generationState.generating !== null || ocrLoading || pipelineActive,
   );
 
   const visibleDocuments = $derived(documents.filter((doc) =>
@@ -165,10 +175,19 @@
 
 <section class="create-section" aria-labelledby="create-heading">
   <div class="section-heading"><h3 id="create-heading">Create document</h3><span>Configure → Generate → Review</span></div>
+  {#if pipelineActive}
+    <p class="generation-guard-notice" role="status">
+      Transcription pipeline is still running for this recording — generation will be available once it finishes.
+    </p>
+  {:else if ocrLoading}
+    <p class="generation-guard-notice" role="status">
+      Document OCR is still extracting text — wait for it to finish so attached files are included.
+    </p>
+  {/if}
   <div class="soap-primary">
     <div><h4>SOAP note</h4><p>Structured note for this consultation</p></div>
     <div class="primary-actions">
-      <button class="primary" onclick={() => onGenerate('soap')} disabled={generationState.generating !== null}>
+      <button class="primary" onclick={() => onGenerate('soap')} disabled={generationBlocked}>
         {generatingForThis === 'soap' ? 'Generating SOAP note…' : 'Generate SOAP note'}
       </button>
       {#if generatingForThis === 'soap' && onCancel}
@@ -219,7 +238,7 @@
         </div>
       {/if}
       <div class="config-actions">
-        <button class="primary" onclick={() => onGenerate(selectedType)} disabled={generationState.generating !== null}>
+        <button class="primary" onclick={() => onGenerate(selectedType)} disabled={generationBlocked}>
           {generatingForThis === selectedType ? 'Generating…' : `Generate ${selectedDocument.title.toLowerCase()}`}
         </button>
         {#if generatingForThis === selectedType && onCancel}
@@ -262,7 +281,7 @@
     <div class="error-banner" role="alert">
       <span>{generationState.error}</span>
       <div class="error-actions">
-        {#if generationState.lastFailedType}<button onclick={retry} disabled={generationState.generating !== null}>Retry</button>{/if}
+        {#if generationState.lastFailedType}<button onclick={retry} disabled={generationBlocked}>Retry</button>{/if}
         <button onclick={onClearError}>Dismiss</button>
       </div>
     </div>
@@ -276,7 +295,7 @@
           title={doc.title}
           description={doc.description}
           generating={generatingForThis === doc.type}
-          anyGenerating={generationState.generating !== null}
+          anyGenerating={generationBlocked}
           done={!!outputs[doc.type]}
           copyStatus={copyStatus[doc.type]}
           icdCodes={doc.type === 'soap' && recording ? soapIcdCodes : undefined}
@@ -313,6 +332,7 @@
   .btn-cancel { color: var(--danger-text); background: var(--bg-card); border-color: var(--danger); font-weight: 500; }
   .btn-cancel:hover:not(:disabled) { background: var(--danger-bg); border-color: var(--danger); }
   .active-generation-bar { display: flex; flex-wrap: wrap; align-items: center; justify-content: space-between; gap: 12px; padding: 10px 14px; margin-bottom: 12px; background: var(--bg-card); border: 1px solid var(--border); border-radius: var(--radius-md); font-size: 13px; color: var(--text-secondary); }
+  .generation-guard-notice { margin: 0 0 12px; padding: 10px 12px; background: var(--warning-bg); border: 1px solid color-mix(in srgb, var(--warning) 35%, transparent); border-radius: var(--radius-sm); font-size: 13px; color: var(--warning-text); }
   .document-choice { display: flex; flex-wrap: wrap; gap: 8px; margin-top: 16px; }
   .document-choice button[aria-pressed='true'] { border-color: var(--accent); background: var(--accent-light); color: var(--text-primary); font-weight: 600; }
   .document-configuration { margin-top: 16px; padding: 16px; border-left: 2px solid var(--border); background: var(--bg-card); }

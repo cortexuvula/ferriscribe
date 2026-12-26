@@ -43,6 +43,8 @@ use medical_translation::session::{
     Speaker, TranslationEntry, TranslationMode, TranslationSession,
 };
 
+use medical_processing::transcript_post::is_cohere_transcript;
+
 use crate::commands::load_app_config;
 use crate::commands::providers::{COHERE_LANGUAGE_ERROR, capture_dispatch, language_guard};
 use crate::commands::transcription::helpers::{
@@ -1002,13 +1004,40 @@ enum Utterance {
     Refused(String),
 }
 
+/// Compute whole-clip RMS in `f64` precision. Returns `0.0` on empty slices.
+fn compute_audio_rms(samples: &[f32]) -> f32 {
+    if samples.is_empty() {
+        return 0.0;
+    }
+    ((samples
+        .iter()
+        .map(|s| {
+            let f = *s as f64;
+            f * f
+        })
+        .sum::<f64>()
+        / samples.len() as f64)
+        .sqrt()) as f32
+}
+
 /// Clean a raw STT transcript for live translation: reject repeated-phrase
-/// hallucinations FIRST (before segment repetition filters can collapse them
-/// into a plausible single phrase), then collapse segment repetitions.
+/// hallucinations ONLY on silent non-Cohere audio FIRST (before segment
+/// repetition filters can collapse them into a plausible single phrase), then
+/// collapse segment repetitions.
+///
+/// Mirrors `transcription/inner.rs::is_silent_whisper_hallucination`:
+/// `translation_capture_stop` already rejects silent clips before STT, so
+/// gating on `rms < 0.001` and `!is_cohere_transcript` ensures genuine emphatic
+/// non-silent utterances (`"No. No. No."`, `"Yes. Yes. Yes."`) and Cohere
+/// verbatim output are never dropped.
 fn postprocess_utterance_transcript(
     mut transcript: medical_core::types::stt::Transcript,
+    rms: f32,
 ) -> String {
-    if is_repeated_phrase_hallucination(&transcript.text) {
+    if !is_cohere_transcript(&transcript)
+        && (!rms.is_finite() || rms < 0.001)
+        && is_repeated_phrase_hallucination(&transcript.text)
+    {
         return String::new();
     }
     filter_segment_repetitions(&mut transcript);
@@ -1068,6 +1097,7 @@ async fn transcribe_utterance(
         diarize: false,
         ..SttConfig::default()
     };
+    let rms = compute_audio_rms(&audio.samples);
     let transcript = dispatch
         .stt
         .as_ref()
@@ -1080,7 +1110,7 @@ async fn transcribe_utterance(
         .transcribe(audio, stt_config, CancellationToken::default())
         .await?;
     Ok(Utterance::Transcript(postprocess_utterance_transcript(
-        transcript,
+        transcript, rms,
     )))
 }
 
@@ -1242,20 +1272,11 @@ pub async fn translation_capture_stop(
     // Silence guard before the (multi-second) STT call: whisper hallucinates
     // plausible text on near-silence or steady room hum. Check both whole-clip
     // RMS and the watchdog's `has_signal` speech-chunk flag.
-    let rms = ((audio
-        .samples
-        .iter()
-        .map(|s| {
-            let f = *s as f64;
-            f * f
-        })
-        .sum::<f64>()
-        / audio.samples.len() as f64)
-        .sqrt()) as f32;
+    let rms = compute_audio_rms(&audio.samples);
     let no_speech_signal = health_snap
         .as_ref()
         .is_some_and(|h| h.total_samples > 0 && !h.has_signal);
-    if rms < 0.001 || no_speech_signal {
+    if !rms.is_finite() || rms < 0.001 || no_speech_signal {
         if let Some(err) = health_snap.as_ref().and_then(|h| h.stream_error.as_deref()) {
             return Err(AppError::audio(format!("Microphone stream error: {err}")));
         }
@@ -2322,24 +2343,54 @@ mod tests {
     }
 
     #[test]
-    fn postprocess_utterance_filters_whisper_hallucinations() {
+    fn postprocess_utterance_filters_silent_whisper_hallucinations_only() {
         use medical_core::types::stt::{Transcript, TranscriptSegment};
 
-        let hallucinated = Transcript {
-            text: "Thank you. Thank you. Thank you. Thank you.".into(),
+        let mk = |text: &str, provider: &str| Transcript {
+            text: text.into(),
             segments: vec![TranscriptSegment {
                 start: 0.0,
                 end: 2.0,
-                text: "Thank you. Thank you. Thank you. Thank you.".into(),
+                text: text.into(),
                 speaker: None,
                 confidence: None,
             }],
             language: Some("en".into()),
             duration_seconds: Some(2.0),
-            provider: "local".into(),
+            provider: provider.into(),
             metadata: serde_json::Value::Null,
         };
-        assert_eq!(postprocess_utterance_transcript(hallucinated), "");
+
+        // Silent Whisper clip with repeated-phrase hallucination -> dropped.
+        assert_eq!(
+            postprocess_utterance_transcript(
+                mk("Thank you. Thank you. Thank you. Thank you.", "local"),
+                0.0
+            ),
+            ""
+        );
+
+        // Non-silent emphatic patient/clinician speech MUST survive on Whisper.
+        assert_eq!(
+            postprocess_utterance_transcript(mk("No. No. No.", "local"), 0.05),
+            "No. No. No."
+        );
+        assert_eq!(
+            postprocess_utterance_transcript(mk("Yes. Yes. Yes.", "local"), 0.05),
+            "Yes. Yes. Yes."
+        );
+
+        // Cohere verbatim output bypasses repeated-phrase drop even at low RMS.
+        assert_eq!(
+            postprocess_utterance_transcript(mk("No. No. No.", "cohere-local"), 0.0),
+            "No. No. No."
+        );
+        let mut remote_cohere = mk("Yes. Yes. Yes.", "remote");
+        remote_cohere.metadata = serde_json::json!({"stt_engine": "cohere"});
+        assert_eq!(
+            postprocess_utterance_transcript(remote_cohere, 0.0),
+            "Yes. Yes. Yes."
+        );
 
         let real = Transcript {
             text: "  Take two tablets after meals.  ".into(),
@@ -2350,7 +2401,7 @@ mod tests {
             metadata: serde_json::Value::Null,
         };
         assert_eq!(
-            postprocess_utterance_transcript(real),
+            postprocess_utterance_transcript(real, 0.05),
             "Take two tablets after meals."
         );
     }

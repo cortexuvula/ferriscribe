@@ -34,27 +34,10 @@ const PREFERRED_RATES: &[u32] = &[16_000, 22_050, 44_100, 48_000];
 // Helpers
 // ──────────────────────────────────────────────────────────────────────────────
 
-/// Returns `(supported_rates, supported_channels)` for a device.
-///
-/// Tries input configs first, falls back to output configs. Rates are filtered
-/// to `PREFERRED_RATES` (16k, 22.05k, 44.1k, 48k) and both lists are
-/// deduplicated and sorted.
-pub fn supported_configs(device: &cpal::Device) -> (Vec<u32>, Vec<u16>) {
-    // Try input configs first, then output configs.
-    let ranges: Vec<cpal::SupportedStreamConfigRange> = device
-        .supported_input_configs()
-        .map(|i| i.collect())
-        .unwrap_or_default();
-
-    let ranges = if ranges.is_empty() {
-        device
-            .supported_output_configs()
-            .map(|i| i.collect::<Vec<_>>())
-            .unwrap_or_default()
-    } else {
-        ranges
-    };
-
+/// Extract `(supported_rates, supported_channels)` from a slice of cpal config
+/// ranges. Rates are filtered to `PREFERRED_RATES` and both lists are sorted
+/// and deduplicated.
+fn extract_rates_and_channels(ranges: &[cpal::SupportedStreamConfigRange]) -> (Vec<u32>, Vec<u16>) {
     let mut rates: Vec<u32> = PREFERRED_RATES
         .iter()
         .copied()
@@ -74,13 +57,35 @@ pub fn supported_configs(device: &cpal::Device) -> (Vec<u32>, Vec<u16>) {
     (rates, channels)
 }
 
+/// Returns `(supported_rates, supported_channels)` for a device in the
+/// requested direction (`is_input == true` queries input configs only;
+/// `is_input == false` queries output configs only).
+///
+/// Rates are filtered to `PREFERRED_RATES` (16k, 22.05k, 44.1k, 48k) and both
+/// lists are deduplicated and sorted.
+pub fn supported_configs(device: &cpal::Device, is_input: bool) -> (Vec<u32>, Vec<u16>) {
+    let ranges: Vec<cpal::SupportedStreamConfigRange> = if is_input {
+        device
+            .supported_input_configs()
+            .map(|i| i.collect())
+            .unwrap_or_default()
+    } else {
+        device
+            .supported_output_configs()
+            .map(|i| i.collect())
+            .unwrap_or_default()
+    };
+
+    extract_rates_and_channels(&ranges)
+}
+
 fn device_to_audio_device(
     device: &cpal::Device,
     is_input: bool,
     is_default: bool,
 ) -> Option<AudioDevice> {
     let name = device.name().ok()?;
-    let (sample_rates, channels) = supported_configs(device);
+    let (sample_rates, channels) = supported_configs(device, is_input);
     Some(AudioDevice {
         name,
         is_input,
@@ -248,5 +253,53 @@ mod tests {
         let back: AudioDevice = serde_json::from_str(&json).expect("deserialize");
         assert_eq!(back.name, "Test Mic");
         assert_eq!(back.sample_rates, vec![16_000, 44_100]);
+    }
+
+    #[test]
+    fn extract_rates_and_channels_filters_and_dedups() {
+        let ranges = vec![
+            cpal::SupportedStreamConfigRange::new(
+                2,
+                cpal::SampleRate(44_100),
+                cpal::SampleRate(96_000),
+                cpal::SupportedBufferSize::Unknown,
+                cpal::SampleFormat::F32,
+            ),
+            cpal::SupportedStreamConfigRange::new(
+                1,
+                cpal::SampleRate(16_000),
+                cpal::SampleRate(16_000),
+                cpal::SupportedBufferSize::Unknown,
+                cpal::SampleFormat::I16,
+            ),
+            cpal::SupportedStreamConfigRange::new(
+                2,
+                cpal::SampleRate(48_000),
+                cpal::SampleRate(48_000),
+                cpal::SupportedBufferSize::Unknown,
+                cpal::SampleFormat::F32,
+            ),
+        ];
+        let (rates, channels) = extract_rates_and_channels(&ranges);
+        assert_eq!(rates, vec![16_000, 44_100, 48_000]);
+        assert_eq!(channels, vec![1, 2]);
+    }
+
+    #[test]
+    fn supported_configs_queries_only_requested_direction() {
+        let src = include_str!("device.rs");
+        let body = src
+            .split("pub fn supported_configs(")
+            .nth(1)
+            .and_then(|s| s.split("fn device_to_audio_device(").next())
+            .expect("supported_configs present");
+        assert!(
+            body.contains("if is_input"),
+            "supported_configs must branch on is_input instead of always querying input first"
+        );
+        assert!(
+            !body.contains("if ranges.is_empty()"),
+            "supported_configs must not fall back across input/output directions"
+        );
     }
 }

@@ -10,7 +10,6 @@ export type RecordingState = 'idle' | 'recording' | 'paused' | 'stopped';
 export interface AudioStoreState {
   state: RecordingState;
   elapsed: number;
-  waveformData: number[];
   /** Latest watchdog snapshot (null when not recording). */
   health: AudioHealthEvent | null;
   deviceName: string | null;
@@ -23,7 +22,6 @@ export interface AudioStoreState {
 const initialState: AudioStoreState = {
   state: 'idle',
   elapsed: 0,
-  waveformData: [],
   health: null,
   deviceName: null,
   lastRecordingId: null,
@@ -35,13 +33,16 @@ class AudioStore {
   state = $state<AudioStoreState>({
     state: 'idle',
     elapsed: 0,
-    waveformData: [],
     health: null,
     deviceName: null,
     lastRecordingId: null,
     lastRecordingHealth: null,
     error: null,
   });
+
+  /** Dedicated reactive signal for ~30 Hz waveform frames so high-frequency
+   *  updates do not clone `state` or re-render non-waveform header consumers. */
+  waveformData = $state<number[]>([]);
 
   // Private non-reactive internal state
   private timer: ReturnType<typeof setInterval> | null = null;
@@ -87,10 +88,7 @@ class AudioStore {
     this.teardownListeners();
     const epoch = this.listenerEpoch;
     const waveformUnlisten = await listen<number[]>('waveform-data', (event) => {
-      this.state = {
-        ...this.state,
-        waveformData: [...this.state.waveformData, ...event.payload].slice(-256),
-      };
+      this.waveformData = [...this.waveformData, ...event.payload].slice(-256);
     });
     if (epoch !== this.listenerEpoch) {
       waveformUnlisten();
@@ -153,11 +151,11 @@ class AudioStore {
         return;
       }
       log.info('Recording started', { recordingId, device: device ?? 'default' });
+      this.waveformData = [];
       this.state = {
         ...this.state,
         state: 'recording',
         elapsed: 0,
-        waveformData: [],
         health: null,
         deviceName: device,
         lastRecordingId: recordingId,
@@ -243,10 +241,10 @@ class AudioStore {
     // "Pause/Stop/Cancel" to "New Recording" immediately. The backend stop
     // (drain-thread join + encryption + DB insert) runs concurrently and
     // reconciles lastRecordingId when done.
+    this.waveformData = []; // clear the visualizer so it returns to a flat line
     this.state = {
       ...this.state,
       state: 'stopped',
-      waveformData: [], // clear the visualizer so it returns to a flat line
       health: null,
       lastRecordingId: this.state.lastRecordingId, // keep existing until backend confirms
     };
@@ -303,6 +301,7 @@ class AudioStore {
     } finally {
       this.teardownListeners();
       if (epoch === this.transitionEpoch) {
+        this.waveformData = [];
         this.state = { ...initialState };
       }
       this._busy = false;
@@ -314,6 +313,7 @@ class AudioStore {
     ++this.transitionEpoch;
     this.clearTimer();
     this.teardownListeners();
+    this.waveformData = [];
     this.state = { ...initialState };
   }
 
@@ -339,10 +339,7 @@ class AudioStore {
   }
 
   pushWaveform(data: number[]) {
-    this.state = {
-      ...this.state,
-      waveformData: [...this.state.waveformData, ...data].slice(-256),
-    };
+    this.waveformData = [...this.waveformData, ...data].slice(-256);
   }
 
   /** Recover state from the backend on startup — if a recording is still
@@ -367,11 +364,11 @@ class AudioStore {
       }
 
       const initialElapsed = Math.floor(snap.elapsed_secs ?? 0);
+      this.waveformData = [];
       this.state = {
         ...this.state,
         state: snap.paused ? 'paused' : 'recording',
         elapsed: initialElapsed,
-        waveformData: [],
         health: null,
         lastRecordingId: snap.recording_id,
         error: null,

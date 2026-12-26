@@ -4,6 +4,9 @@ import type { UnlistenFn } from '@tauri-apps/api/event';
 let capturedHandler:
   | ((event: { payload: { recording_id: string; stage: string; error?: string } }) => void)
   | null = null;
+let capturedTranscriptionStageHandler:
+  | ((event: { payload: { recordingId: string; stage: string } }) => void)
+  | null = null;
 const {
   unlistenSpies,
   processRecordingMock,
@@ -35,6 +38,8 @@ vi.mock('@tauri-apps/api/event', () => ({
   listen: vi.fn(async (eventName: string, handler: any) => {
     if (eventName === 'pipeline-progress') {
       capturedHandler = handler;
+    } else if (eventName === 'transcription-stage') {
+      capturedTranscriptionStageHandler = handler;
     }
     const unlistenSpy = vi.fn();
     unlistenSpies.push(unlistenSpy);
@@ -124,6 +129,42 @@ describe('pipeline auto-select on completion', () => {
     handler({ payload: { recording_id: 'rec-1', stage: 'completed' } });
     expect(selectRecordingMock).toHaveBeenCalledTimes(1);
     expect(selectRecordingMock).toHaveBeenCalledWith('rec-1');
+  });
+
+  it('#11-6: refreshes selectedRecording on completion even when current was cleared or replaced by another recording', () => {
+    pipeline.launch('rec-1');
+    recordingsState.selectedRecording = { id: 'rec-1' };
+    // Case 1: current replaced by rec-2
+    pipeline.launch('rec-2');
+    handler({ payload: { recording_id: 'rec-1', stage: 'completed' } });
+    expect(selectRecordingMock).toHaveBeenCalledTimes(1);
+    expect(selectRecordingMock).toHaveBeenCalledWith('rec-1');
+
+    // Case 2: current cleared while rec-2 is selected
+    selectRecordingMock.mockClear();
+    recordingsState.selectedRecording = { id: 'rec-2' };
+    pipeline.clearCurrent();
+    handler({ payload: { recording_id: 'rec-2', stage: 'completed' } });
+    expect(selectRecordingMock).toHaveBeenCalledTimes(1);
+    expect(selectRecordingMock).toHaveBeenCalledWith('rec-2');
+  });
+
+  it('#11-15: updates transcriptionStage from scoped transcription-stage events and clears it on stage transition', () => {
+    pipeline.launch('rec-1');
+    pipeline.launch('rec-2');
+    expect(pipeline.state.active['rec-1'].transcriptionStage).toBeNull();
+
+    capturedTranscriptionStageHandler!({ payload: { recordingId: 'rec-1', stage: 'diarizing' } });
+    expect(pipeline.state.active['rec-1'].transcriptionStage).toBe('diarizing');
+    expect(pipeline.state.active['rec-2'].transcriptionStage).toBeNull();
+
+    // Transitioning rec-1 to generating_soap clears transcriptionStage.
+    handler({ payload: { recording_id: 'rec-1', stage: 'generating_soap' } });
+    expect(pipeline.state.active['rec-1'].transcriptionStage).toBeNull();
+
+    // Late transcription-stage event outside transcribing is ignored.
+    capturedTranscriptionStageHandler!({ payload: { recordingId: 'rec-1', stage: 'refining' } });
+    expect(pipeline.state.active['rec-1'].transcriptionStage).toBeNull();
   });
 
   it('logs sanitized error and swallows selectRecording rejection (#12-4)', async () => {
@@ -310,7 +351,7 @@ describe('pipeline duplicate-launch guard, PHI logging, cleanup & listener lifec
     unlistenSpies.length = 0;
     await pipeline.init();
     const firstBatch = [...unlistenSpies];
-    expect(firstBatch.length).toBe(3);
+    expect(firstBatch.length).toBe(4);
 
     // Second init must tear down the first batch.
     await pipeline.init();

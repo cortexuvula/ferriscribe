@@ -12,11 +12,6 @@ use medical_db::Connection;
 use medical_db::generations::GenerationsRepo;
 use uuid::Uuid;
 
-use crate::state::AppState;
-
-// `Manager` provides `AppHandle::state::<T>()` used by the content-sync push.
-use tauri::Manager;
-
 /// Whitelist of fields that the frontend is allowed to edit. Anything
 /// else returns an error. Keeps the surface tight; non-text fields like
 /// patient_name, tags, metadata get their own commands.
@@ -95,53 +90,6 @@ pub(crate) async fn save_recording_field_core(
     })
     .await
     .map_err(crate::commands::join_err)?
-}
-
-/// Save a clinician-edited text field on a recording.
-///
-/// Thinly wraps [`save_recording_field_core`] + a best-effort content-sync
-/// push so the inner logic can be unit-tested without `tauri::State`.
-#[tauri::command]
-pub async fn save_recording_field(
-    app: tauri::AppHandle,
-    state: tauri::State<'_, AppState>,
-    recording_id: String,
-    field: String,
-    value: String,
-) -> AppResult<()> {
-    let db = state.db.clone();
-    save_recording_field_core(&db, &recording_id, &field, &value).await?;
-
-    // Best-effort content sync push (fire-and-forget, debounced ~2s). The
-    // debounce coaleses back-to-back edits (e.g. the frontend saving SOAP
-    // then referral within the same second) into a single push batch. The
-    // owned `PairedConnection` is moved into the task and `ContentRemote`
-    // borrows it from within the task scope, mirroring the condition-chip
-    // push pattern.
-    let app_clone = app.clone();
-    let rec_id = recording_id.clone();
-    tokio::spawn(async move {
-        tokio::time::sleep(std::time::Duration::from_secs(2)).await;
-        let st = app_clone.state::<AppState>();
-        if let Some((conn, bearer, client)) =
-            crate::commands::content_sync::content_sync_target(&st).await
-            && let Some(remote) =
-                crate::content_remote::ContentRemote::from(&conn, Some(bearer), client)
-        {
-            let db = st.db.clone();
-            let rec_id_clone = rec_id.clone();
-            let push_result = tokio::task::spawn_blocking(move || -> AppResult<_> {
-                let c = db.conn()?;
-                crate::commands::content_sync::build_sync_recording(&c, &rec_id_clone)
-            })
-            .await;
-            if let Ok(Ok(sync_rec)) = push_result {
-                let _ = remote.push(vec![sync_rec]).await;
-            }
-        }
-    });
-
-    Ok(())
 }
 
 /// Inner logic — testable without `tauri::State`.

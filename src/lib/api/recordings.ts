@@ -214,6 +214,9 @@ export interface RecordingsRetentionUpdatedPayload {
   purgedCount: number;
   trashedCount: number;
   purgedIds: string[];
+  /** Exact IDs auto-moved to Trash by the retention sweeper. Optional for
+   *  compatibility with older backends/mocks. */
+  trashedIds?: string[];
 }
 
 /** Preview the exact-set "Purge Now" candidate set from the backend. MUST

@@ -12,10 +12,12 @@ vi.mock('./OfflineRecordBanner.svelte', async () => ({
 }));
 
 import RecordingHeader from './RecordingHeader.svelte';
+import { audio } from '../stores/audio.svelte';
 import { translation } from '../stores/translation.svelte';
 
 afterEach(() => {
   cleanup();
+  audio.reset();
   translation.destroy();
 });
 
@@ -41,5 +43,20 @@ describe('RecordingHeader translation capture guard', () => {
 
     await fireEvent.click(recordBtn);
     expect(onStart).toHaveBeenCalledTimes(1);
+  });
+
+  it('#11-11: disables transport buttons while audio.busy is true (including + New Recording during optimistic stop)', async () => {
+    const onNewRecording = vi.fn();
+    audio.state = { ...audio.state, state: 'stopped', lastRecordingId: 'rec-1' };
+    const busySpy = vi.spyOn(audio, 'busy', 'get').mockReturnValue(true);
+    try {
+      render(RecordingHeader, { props: { onNewRecording } });
+      const newBtn = screen.getByRole('button', { name: /New Recording/i }) as HTMLButtonElement;
+      expect(newBtn.disabled).toBe(true);
+      await fireEvent.click(newBtn);
+      expect(onNewRecording).not.toHaveBeenCalled();
+    } finally {
+      busySpy.mockRestore();
+    }
   });
 });

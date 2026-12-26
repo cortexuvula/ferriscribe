@@ -649,37 +649,12 @@ impl RecordingsRepo {
 
     /// Return a page of lightweight summaries, newest first.
     ///
-    /// Results are ordered by `created_at DESC`. Use `limit` and `offset` for
-    /// pagination.
+    /// Delegates to [`Self::query`] so `list_all` shares the narrow summary
+    /// projection (no full PHI document columns), deterministic
+    /// `julianday(created_at) DESC, id DESC` ordering, and strict error
+    /// propagation (no silent dropping of unreadable rows).
     pub fn list_all(conn: &Connection, limit: u32, offset: u32) -> DbResult<Vec<RecordingSummary>> {
-        let mut stmt = conn.prepare(
-            "SELECT id, filename, transcript, soap_note, referral, letter, peer_discussion, chat,
-                    patient_name, audio_path, duration_seconds, file_size_bytes,
-                    stt_provider, ai_provider, tags, processing_status, created_at, metadata,
-                    updated_at
-             FROM recordings
-             WHERE deleted_at IS NULL
-             ORDER BY created_at DESC
-             LIMIT ?1 OFFSET ?2",
-        )?;
-
-        let recordings = stmt
-            .query_map(rusqlite::params![limit, offset], |row| {
-                Self::row_to_recording(row)
-            })?
-            .filter_map(|r| {
-                r.map_err(|e| {
-                    tracing::warn!(
-                        error_kind = crate::sqlite_error_category(&e),
-                        "dropping unreadable row"
-                    )
-                })
-                .ok()
-            })
-            .map(|rec| RecordingSummary::from(&rec))
-            .collect();
-
-        Ok(recordings)
+        Self::query(conn, None, None, limit, offset)
     }
 
     /// Timestamp-only availability projection for the recordings calendar:
@@ -2478,27 +2453,84 @@ impl RecordingsRepo {
     /// Flip any recordings stuck in `Processing` state to `Failed` with the
     /// given reason.
     ///
-    /// Called at app startup so prior-session crashes or hard quits don't
-    /// leave recordings permanently spinning.
+    /// Recover any active recordings stuck in `Processing` from a prior
+    /// session crash or hard quit.
+    ///
+    /// Runs inside an `IMMEDIATE` transaction so every updated row:
+    /// - restores `Completed` when a non-empty transcript already exists
+    ///   (crash mid-re-transcription) and marks `Failed` otherwise;
+    /// - bumps `updated_at` so `changed_since` delta sync propagates the
+    ///   recovery to paired peers;
+    /// - upserts the `"processing_status"` LWW revision row in
+    ///   `recording_field_revisions`.
     ///
     /// Returns the number of rows updated.
     pub fn fail_stuck_processing(conn: &Connection, reason: &str) -> DbResult<u32> {
         // Status is stored as serialized JSON tagged with `"status":"processing"`.
         // Match the tag as a stable substring — cheaper than deserialising every row.
+        let now = Utc::now();
+        let now_rfc3339 = now.to_rfc3339();
         let failed = ProcessingStatus::Failed {
             error: reason.to_string(),
             retry_count: 0,
         };
         let failed_json =
             serde_json::to_string(&failed).map_err(|e| DbError::Migration(e.to_string()))?;
-        let updated = conn.execute(
-            "UPDATE recordings
-             SET processing_status = ?1
-             WHERE processing_status LIKE '%\"status\":\"processing\"%'
-             AND deleted_at IS NULL",
-            rusqlite::params![failed_json],
-        )?;
-        Ok(updated as u32)
+        let completed = ProcessingStatus::Completed { completed_at: now };
+        let completed_json =
+            serde_json::to_string(&completed).map_err(|e| DbError::Migration(e.to_string()))?;
+
+        let tx = crate::unchecked_transaction_immediate(conn)?;
+        let stuck_rows: Vec<(String, Option<String>)> = {
+            let mut stmt = tx.prepare(
+                "SELECT id, transcript FROM recordings
+                 WHERE processing_status LIKE '%\"status\":\"processing\"%'
+                 AND deleted_at IS NULL",
+            )?;
+            let mapped = stmt.query_map([], |row| {
+                Ok((row.get::<_, String>(0)?, row.get::<_, Option<String>>(1)?))
+            })?;
+            mapped.collect::<rusqlite::Result<Vec<_>>>()?
+        };
+
+        if stuck_rows.is_empty() {
+            tx.commit()?;
+            return Ok(0);
+        }
+
+        let mut updated = 0u32;
+        for (id_str, transcript_opt) in stuck_rows {
+            let has_transcript = transcript_opt
+                .as_deref()
+                .is_some_and(|t| !t.trim().is_empty());
+            let next_status = if has_transcript {
+                &completed_json
+            } else {
+                &failed_json
+            };
+            let affected = tx.execute(
+                "UPDATE recordings
+                 SET processing_status = ?1, updated_at = ?2
+                 WHERE id = ?3
+                   AND processing_status LIKE '%\"status\":\"processing\"%'
+                   AND deleted_at IS NULL",
+                rusqlite::params![next_status, &now_rfc3339, &id_str],
+            )?;
+            if affected == 1 {
+                if let Ok(uuid) = Uuid::parse_str(&id_str) {
+                    crate::content_sync::ContentSyncRepo::upsert_revision(
+                        &tx,
+                        &uuid,
+                        "processing_status",
+                        &now_rfc3339,
+                        None,
+                    )?;
+                }
+                updated += 1;
+            }
+        }
+        tx.commit()?;
+        Ok(updated)
     }
 
     /// Mark a recording's background encryption as complete (clears the
@@ -4973,5 +5005,78 @@ mod tests {
         tx.commit().expect("outer tx must still commit cleanly");
         assert!(conn.is_autocommit());
         assert_eq!(RecordingsRepo::count(&conn).unwrap(), 1);
+    }
+
+    /// #9.5: `fail_stuck_processing` restores `Completed` when a non-empty
+    /// transcript already exists (crash mid-re-transcription), marks `Failed`
+    /// when no transcript exists, bumps `updated_at`, and upserts the
+    /// `"processing_status"` LWW revision row for every updated recording.
+    #[test]
+    fn fail_stuck_processing_preserves_completed_with_transcript_bumps_updated_at_and_revisions() {
+        let conn = migrated_conn();
+        let old_ts = "2020-01-01T00:00:00Z";
+
+        let mut retranscribing = new_rec();
+        retranscribing.transcript = Some("Prior completed transcript.".into());
+        retranscribing.status = ProcessingStatus::Processing {
+            started_at: Utc::now(),
+        };
+        RecordingsRepo::insert(&conn, &retranscribing).unwrap();
+        conn.execute(
+            "UPDATE recordings SET updated_at = ?1 WHERE id = ?2",
+            rusqlite::params![old_ts, retranscribing.id.to_string()],
+        )
+        .unwrap();
+
+        let mut fresh_stuck = new_rec();
+        fresh_stuck.transcript = None;
+        fresh_stuck.status = ProcessingStatus::Processing {
+            started_at: Utc::now(),
+        };
+        RecordingsRepo::insert(&conn, &fresh_stuck).unwrap();
+        conn.execute(
+            "UPDATE recordings SET updated_at = ?1 WHERE id = ?2",
+            rusqlite::params![old_ts, fresh_stuck.id.to_string()],
+        )
+        .unwrap();
+
+        let count = RecordingsRepo::fail_stuck_processing(&conn, "app crashed").unwrap();
+        assert_eq!(count, 2);
+
+        let loaded_re = RecordingsRepo::get_by_id(&conn, &retranscribing.id).unwrap();
+        assert!(
+            matches!(loaded_re.status, ProcessingStatus::Completed { .. }),
+            "stuck re-transcription with existing transcript must restore Completed, got {:?}",
+            loaded_re.status
+        );
+        let loaded_fresh = RecordingsRepo::get_by_id(&conn, &fresh_stuck.id).unwrap();
+        assert!(
+            matches!(loaded_fresh.status, ProcessingStatus::Failed { .. }),
+            "stuck fresh recording without transcript must flip to Failed, got {:?}",
+            loaded_fresh.status
+        );
+
+        for id in [retranscribing.id, fresh_stuck.id] {
+            let updated_at: String = conn
+                .query_row(
+                    "SELECT updated_at FROM recordings WHERE id = ?1",
+                    [id.to_string()],
+                    |r| r.get(0),
+                )
+                .unwrap();
+            assert_ne!(updated_at, old_ts, "updated_at must be bumped for {id}");
+            let rev_count: i64 = conn
+                .query_row(
+                    "SELECT COUNT(*) FROM recording_field_revisions
+                     WHERE recording_id = ?1 AND field = 'processing_status'",
+                    [id.to_string()],
+                    |r| r.get(0),
+                )
+                .unwrap();
+            assert_eq!(
+                rev_count, 1,
+                "processing_status LWW revision must be upserted for {id}"
+            );
+        }
     }
 }

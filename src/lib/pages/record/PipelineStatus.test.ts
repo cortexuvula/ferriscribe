@@ -6,11 +6,16 @@ import type { UnlistenFn } from '@tauri-apps/api/event';
 let pipelineProgressHandler:
   | ((event: { payload: { recording_id: string; stage: string; error?: string } }) => void)
   | null = null;
+let transcriptionStageHandler:
+  | ((event: { payload: { recordingId: string; stage: string } }) => void)
+  | null = null;
 
 vi.mock('@tauri-apps/api/event', () => ({
   listen: vi.fn(async (eventName: string, handler: unknown) => {
     if (eventName === 'pipeline-progress') {
       pipelineProgressHandler = handler as NonNullable<typeof pipelineProgressHandler>;
+    } else if (eventName === 'transcription-stage') {
+      transcriptionStageHandler = handler as NonNullable<typeof transcriptionStageHandler>;
     }
     const unlisten: UnlistenFn = vi.fn();
     return unlisten;
@@ -233,5 +238,52 @@ describe('PipelineStatus.svelte live generation progress', () => {
       setIntervalSpy.mockRestore();
       clearIntervalSpy.mockRestore();
     }
+  });
+
+  it('#11-15: renders granular transcription-stage labels and falls back safely for unknown stages', async () => {
+    pipeline.launch('rec-stages');
+    render(PipelineStatus, { props: makeProps() });
+
+    expect(screen.getByText('Transcribing audio...')).toBeTruthy();
+
+    transcriptionStageHandler!({ payload: { recordingId: 'rec-stages', stage: 'loading' } });
+    await screen.findByText('Loading speech model...');
+
+    transcriptionStageHandler!({ payload: { recordingId: 'rec-stages', stage: 'diarizing' } });
+    await screen.findByText('Identifying speakers...');
+
+    transcriptionStageHandler!({ payload: { recordingId: 'rec-stages', stage: 'refining' } });
+    await screen.findByText('Refining speaker turns...');
+
+    // Unknown/unrecognized stage gracefully falls back instead of rendering raw strings.
+    transcriptionStageHandler!({ payload: { recordingId: 'rec-stages', stage: 'future_stage' } });
+    await screen.findByText('Transcribing audio...');
+  });
+
+  it('#11-15: shows live regenerateProgress and a Cancel button during RecordTab SOAP Regenerate', async () => {
+    const onCancelRegenerate = vi.fn();
+    pipeline.launch('rec-regen');
+    pipelineProgressHandler!({
+      payload: { recording_id: 'rec-regen', stage: 'completed' },
+    });
+
+    render(PipelineStatus, {
+      props: {
+        ...makeProps(),
+        regenerating: true,
+        regenerateProgress: { tokens: 64, elapsed_ms: 2000, tokens_per_second: 32.0 },
+        regenerateCancelling: false,
+        onCancelRegenerate,
+      },
+    });
+
+    await waitFor(() => {
+      expect(document.querySelector('.pipeline-progress')?.textContent).toBe(
+        'Generating… 64 tokens · 32.0 tok/s',
+      );
+    });
+    const cancelBtn = screen.getByRole('button', { name: 'Cancel SOAP regeneration' });
+    cancelBtn.click();
+    expect(onCancelRegenerate).toHaveBeenCalledTimes(1);
   });
 });

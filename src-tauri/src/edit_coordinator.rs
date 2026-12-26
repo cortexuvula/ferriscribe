@@ -481,6 +481,35 @@ struct Registry {
     non_settled_ops: HashSet<Uuid>,
 }
 
+impl Registry {
+    /// True when `entry` is still genuinely unresolved for retirement or
+    /// producer frontier checks (IPC-4):
+    /// - `Pending` / `InFlight` are always unresolved.
+    /// - `Applied` / `Stale` / `Refused` are not unresolved.
+    /// - Historical `Conflict` / `Failed` entries are resolved once a newer
+    ///   sequence on the exact same `(session_id, recording_id, incarnation,
+    ///   field)` has durably `Applied` (`max_applied_seq > entry.operation.sequence`),
+    ///   matching `edit_frontier::has_unsettled` and frontend `editLedger`.
+    fn is_entry_unresolved(&self, entry: &OpEntry) -> bool {
+        if !entry.state.unresolved() {
+            return false;
+        }
+        if matches!(entry.state, OpState::Pending | OpState::InFlight) {
+            return true;
+        }
+        let key = TargetKey {
+            session_id: entry.operation.session_id,
+            recording_id: entry.operation.recording_id,
+            incarnation: entry.operation.incarnation,
+            field: entry.operation.field,
+        };
+        !self
+            .max_applied_seq
+            .get(&key)
+            .is_some_and(|&max_seq| max_seq > entry.operation.sequence)
+    }
+}
+
 /// Shared cross-writer admission key: producer publishes, editor saves,
 /// mobile `document_put` and explicit draft apply all contend on the
 /// recording target itself — the per-session `TargetKey` orders sequences
@@ -515,6 +544,10 @@ struct RendezvousCollector {
 
 /// A pending draft that failed to persist to DB, held in process-owned
 /// retry memory. These never fall back to plaintext files.
+///
+/// Implements [`Drop`] to zeroize PHI fields (`body`, `bound_metadata_json`,
+/// `captured_inputs_json`, `last_error`) as soon as a retry draft is
+/// persisted, evicted, or discarded (#9.9).
 #[derive(Debug, Clone)]
 #[allow(dead_code)]
 pub struct RetryDraft {
@@ -535,10 +568,71 @@ pub struct RetryDraft {
     pub created_at: String,
 }
 
+impl Drop for RetryDraft {
+    fn drop(&mut self) {
+        self.body.zeroize();
+        self.bound_metadata_json.zeroize();
+        self.captured_inputs_json.zeroize();
+        self.last_error.zeroize();
+    }
+}
+
+/// Lightweight per-recording projection of a [`RetryDraft`] for list views
+/// (#9.9): avoids cloning full bodies or `bound_metadata_json` across all
+/// recordings when rendering one recording's draft banner.
+#[derive(Debug, Clone)]
+pub struct RetryDraftSummary {
+    pub job_id: Uuid,
+    pub recording_id: Uuid,
+    pub field: ContentField,
+    pub doc_type: String,
+    pub body_preview: String,
+    pub conflict_reason: String,
+    pub created_at: String,
+    pub captured_target_generation: i64,
+    pub observed_target_generation: i64,
+    pub provider_name: String,
+    pub model_name: String,
+}
+
+fn retry_body_preview(body: &str) -> String {
+    let trimmed = body.trim();
+    let mut preview: String = trimmed.chars().take(160).collect();
+    if trimmed.chars().count() > 160 {
+        preview.push('…');
+    }
+    preview
+}
+
 /// Maximum number of retry entries in the bounded process-owned memory.
 /// When at capacity, new producer starts are refused before inference.
 #[allow(dead_code)]
 pub const MAX_RETRY_DRAFTS: usize = 64;
+
+/// Unified retry-memory and producer-admission state guarded by a single mutex
+/// (#9.4): eliminates TOCTOU races between exit sealing, capacity reservation,
+/// stored draft count, and pre-inference sub-counting.
+#[derive(Default)]
+struct RetryState {
+    /// E2: bounded process-owned retry memory for unpersisted drafts.
+    drafts: HashMap<Uuid, RetryDraft>,
+    /// E2/C2: pre-inference + in-publish capacity reservations. Counted
+    /// together with stored entries against `MAX_RETRY_DRAFTS`.
+    reservations: usize,
+    /// Subset of `reservations` still in cancellable pre-inference work.
+    /// Excluded from the exit-barrier retry-draft refusal.
+    pre_inference_reservations: usize,
+    /// E2/C2 (R4): once set, new producer admission (reservations) is sealed
+    /// for the coordinated exit barrier.
+    producer_admission_sealed: bool,
+}
+
+impl RetryState {
+    fn outstanding_publish_reservations(&self) -> usize {
+        self.reservations
+            .saturating_sub(self.pre_inference_reservations)
+    }
+}
 
 struct Inner {
     app_epoch: Uuid,
@@ -554,23 +648,8 @@ struct Inner {
     hooks: StdMutex<Vec<HookFn>>,
     /// E15-3 seam: the persistence-layer stamp source.
     clock: ClockFn,
-    /// E2: bounded process-owned retry memory for unpersisted drafts.
-    retry_drafts: StdMutex<HashMap<Uuid, RetryDraft>>,
-    /// E2/C2: pre-inference + in-publish capacity reservations. Counted together
-    /// with stored entries against MAX_RETRY_DRAFTS so a full memory refuses
-    /// new producer starts BEFORE inference.
-    retry_reservations: std::sync::atomic::AtomicUsize,
-    /// Subset of `retry_reservations` still in cancellable pre-inference work
-    /// (WAV load / STT / LLM generation, before any output has entered
-    /// publication). Excluded from the exit-barrier retry-draft refusal so
-    /// Cmd+Q / Restart can cancel in-flight pre-inference pipelines cleanly
-    /// while still refusing on actual stored retry drafts or active
-    /// post-inference publishes.
-    pre_inference_reservations: std::sync::atomic::AtomicUsize,
-    /// E2/C2 (R4): once set, new producer admission (reservations) is
-    /// sealed for the coordinated exit barrier — no new producer can start
-    /// mid-close; outstanding reservations then hold the barrier.
-    producer_admission_sealed: std::sync::atomic::AtomicBool,
+    /// Unified retry drafts + reservation counters + exit admission seal (#9.4).
+    retry_state: StdMutex<RetryState>,
     /// E2/C1: live frontend answers to producer publication rendezvous
     /// nonces (removed on completion or timeout).
     rendezvous_collectors: StdMutex<HashMap<Uuid, Arc<StdMutex<RendezvousCollector>>>>,
@@ -605,10 +684,7 @@ impl EditCoordinator {
                 shared_admissions: StdMutex::new(HashMap::new()),
                 hooks: StdMutex::new(Vec::new()),
                 clock: live_clock(),
-                retry_drafts: StdMutex::new(HashMap::new()),
-                retry_reservations: std::sync::atomic::AtomicUsize::new(0),
-                pre_inference_reservations: std::sync::atomic::AtomicUsize::new(0),
-                producer_admission_sealed: std::sync::atomic::AtomicBool::new(false),
+                retry_state: StdMutex::new(RetryState::default()),
                 rendezvous_collectors: StdMutex::new(HashMap::new()),
                 #[cfg(test)]
                 publication_transport: StdMutex::new(None),
@@ -634,10 +710,7 @@ impl EditCoordinator {
                 shared_admissions: StdMutex::new(HashMap::new()),
                 hooks: StdMutex::new(Vec::new()),
                 clock,
-                retry_drafts: StdMutex::new(HashMap::new()),
-                retry_reservations: std::sync::atomic::AtomicUsize::new(0),
-                pre_inference_reservations: std::sync::atomic::AtomicUsize::new(0),
-                producer_admission_sealed: std::sync::atomic::AtomicBool::new(false),
+                retry_state: StdMutex::new(RetryState::default()),
                 rendezvous_collectors: StdMutex::new(HashMap::new()),
                 #[cfg(test)]
                 publication_transport: StdMutex::new(None),
@@ -759,10 +832,9 @@ impl EditCoordinator {
     ) -> Result<(), CoordinatorError> {
         let mut registry = self.inner.registry.lock().await;
         self.authenticate(&registry, ctx, session_id, None)?;
-        let unresolved = registry
-            .ops
-            .values()
-            .any(|entry| entry.operation.session_id == *session_id && entry.state.unresolved());
+        let unresolved = registry.ops.values().any(|entry| {
+            entry.operation.session_id == *session_id && registry.is_entry_unresolved(entry)
+        });
         if unresolved {
             return Err(CoordinatorError::RetireRefused(*session_id));
         }
@@ -1735,12 +1807,12 @@ impl EditCoordinator {
     /// release with the guard and silently consume another producer's slot).
     #[allow(dead_code)]
     pub fn check_retry_capacity(&self) -> Result<(), String> {
-        let mem = self.inner.retry_drafts.lock().unwrap();
-        if mem.len() >= MAX_RETRY_DRAFTS {
+        let state = self.inner.retry_state.lock().unwrap();
+        if state.drafts.len() >= MAX_RETRY_DRAFTS {
             return Err(format!(
                 "retry memory full ({}/{MAX_RETRY_DRAFTS}); \
                  resolve pending drafts or wait for retry",
-                mem.len()
+                state.drafts.len()
             ));
         }
         Ok(())
@@ -1749,13 +1821,33 @@ impl EditCoordinator {
     /// Number of unresolved retry drafts.
     #[allow(dead_code)]
     pub fn retry_draft_count(&self) -> usize {
-        self.inner.retry_drafts.lock().unwrap().len()
+        self.inner.retry_state.lock().unwrap().drafts.len()
     }
 
     /// Has any unresolved retry draft?
     #[allow(dead_code)]
     pub fn has_retry_drafts(&self) -> bool {
-        !self.inner.retry_drafts.lock().unwrap().is_empty()
+        !self.inner.retry_state.lock().unwrap().drafts.is_empty()
+    }
+
+    /// Explicitly discard an unpersisted retry draft by `job_id` (#9.1),
+    /// zeroizing its PHI on drop. Returns `true` if an entry was removed.
+    pub fn discard_retry_draft(&self, job_id: Uuid) -> bool {
+        let removed = self
+            .inner
+            .retry_state
+            .lock()
+            .unwrap()
+            .drafts
+            .remove(&job_id)
+            .is_some();
+        if removed {
+            tracing::info!(
+                job_id = %job_id,
+                "edit_coordinator: discarded retry draft from process memory"
+            );
+        }
+        removed
     }
 
     /// Evict any in-memory retry drafts belonging to permanently purged
@@ -1771,10 +1863,12 @@ impl EditCoordinator {
         if purged_ids.is_empty() {
             return 0;
         }
-        let mut mem = self.inner.retry_drafts.lock().unwrap();
-        let before = mem.len();
-        mem.retain(|_, draft| !purged_ids.contains(&draft.recording_id));
-        let evicted = before - mem.len();
+        let mut state = self.inner.retry_state.lock().unwrap();
+        let before = state.drafts.len();
+        state
+            .drafts
+            .retain(|_, draft| !purged_ids.contains(&draft.recording_id));
+        let evicted = before - state.drafts.len();
         if evicted > 0 {
             tracing::info!(
                 evicted,
@@ -1860,20 +1954,29 @@ impl EditCoordinator {
     /// If the target recording is confirmed permanently purged (absent from
     /// `recordings` and recorded in `purged_recordings`), the draft is evicted
     /// from memory rather than deadlocking close/quit/restart barriers forever.
-    /// On any other failure (including a purged-and-reinserted incarnation
-    /// mismatch), the draft stays in memory and the error is returned.
+    /// If the target recording is in Trash (`deleted_at IS NOT NULL`) or has
+    /// been purged and reinserted under a superseded incarnation (#9.1), the
+    /// draft is refused (never inserted onto a trashed or replacement row) and
+    /// evicted from memory so `persist_all_retry_drafts()` cannot deadlock
+    /// Quit/Close/Restart.
+    /// On any transient DB error, the draft stays in memory and the error is
+    /// returned.
     /// C6: NEVER remove the entry before the await — cancellation during
     /// `spawn_blocking` would lose the only copy. Clone for the worker,
-    /// remove only after durable commit or confirmed permanent purge.
+    /// remove only after durable commit or confirmed terminal lifecycle state.
     pub async fn retry_preserve_draft(&self, job_id: Uuid) -> Result<(), String> {
         enum RetryPersistOutcome {
             Persisted,
             EvictedPurged,
+            EvictedNotActive,
+            EvictedSupersededIncarnation(String),
         }
 
         let draft = {
-            let mem = self.inner.retry_drafts.lock().unwrap();
-            mem.get(&job_id)
+            let state = self.inner.retry_state.lock().unwrap();
+            state
+                .drafts
+                .get(&job_id)
                 .cloned()
                 .ok_or_else(|| format!("job {job_id} not found in retry memory"))?
         };
@@ -1891,14 +1994,14 @@ impl EditCoordinator {
                 recording_id: draft_for_worker.recording_id,
                 incarnation: draft_for_worker.incarnation,
                 field: draft_for_worker.field,
-                doc_type: draft_for_worker.doc_type,
-                body: draft_for_worker.body,
-                bound_metadata_json: draft_for_worker.bound_metadata_json,
+                doc_type: draft_for_worker.doc_type.clone(),
+                body: draft_for_worker.body.clone(),
+                bound_metadata_json: draft_for_worker.bound_metadata_json.clone(),
                 captured_target_generation: draft_for_worker.captured_target_generation,
-                captured_inputs_json: draft_for_worker.captured_inputs_json,
+                captured_inputs_json: draft_for_worker.captured_inputs_json.clone(),
                 observed_target_generation: draft_for_worker.observed_target_generation,
-                provider_name: draft_for_worker.provider_name,
-                model_name: draft_for_worker.model_name,
+                provider_name: draft_for_worker.provider_name.clone(),
+                model_name: draft_for_worker.model_name.clone(),
                 conflict_reason: cr,
                 created_at: chrono::DateTime::parse_from_rfc3339(&draft_for_worker.created_at)
                     .map(|dt| dt.with_timezone(&chrono::Utc))
@@ -1908,28 +2011,26 @@ impl EditCoordinator {
             let tx = medical_db::unchecked_transaction_immediate(&conn)
                 .map_err(|e| format!("begin: {e}"))?;
 
-            // Lifecycle (R4): validate the LIVE incarnation inside the same
-            // admitted INSERT transaction. A purged-and-reinserted recording
-            // (same UUID, new incarnation) must refuse — attaching this old
-            // candidate to the replacement recording would later fail backup
-            // verification. Refusal keeps the retry entry in memory (never
-            // cleared on a stale binding).
-            //
-            // However, if the recording is CONFIRMED permanently purged
-            // (absent from `recordings` AND present in `purged_recordings`),
-            // it can never be persisted — evict it so it neither retains PHI
-            // in RAM nor deadlocks quit/close/restart barriers forever.
-            let live = match ContentIdentityRepo::snapshot(&tx, &new_draft.recording_id) {
-                Ok(live) => live,
-                Err(identity_err) => {
-                    let rec_id = new_draft.recording_id.to_string();
-                    let exists_in_recordings: bool = tx
-                        .query_row(
-                            "SELECT EXISTS(SELECT 1 FROM recordings WHERE id = ?1)",
-                            [&rec_id],
-                            |r| r.get(0),
-                        )
-                        .unwrap_or(true);
+            // #9.1: require `deleted_at IS NULL` before inserting a draft.
+            // A soft-deleted (Trash) row must never receive a ghost conflict
+            // draft, and a permanently purged row must evict cleanly.
+            let rec_id = new_draft.recording_id.to_string();
+            let active_row: Option<bool> = match tx.query_row(
+                "SELECT deleted_at IS NULL FROM recordings WHERE id = ?1",
+                [&rec_id],
+                |r| r.get(0),
+            ) {
+                Ok(is_active) => Some(is_active),
+                Err(rusqlite::Error::QueryReturnedNoRows) => None,
+                Err(e) => return Err(format!("recording active check: {e}")),
+            };
+
+            match active_row {
+                Some(false) => {
+                    let _ = tx.rollback();
+                    return Ok(RetryPersistOutcome::EvictedNotActive);
+                }
+                None => {
                     let exists_in_purged: bool = tx
                         .query_row(
                             "SELECT EXISTS(SELECT 1 FROM purged_recordings WHERE id = ?1)",
@@ -1937,19 +2038,29 @@ impl EditCoordinator {
                             |r| r.get(0),
                         )
                         .unwrap_or(false);
-                    if !exists_in_recordings && exists_in_purged {
+                    let _ = tx.rollback();
+                    if exists_in_purged {
                         return Ok(RetryPersistOutcome::EvictedPurged);
                     }
-                    return Err(format!("identity read: {identity_err}"));
+                    return Err(format!("recording {} not found", new_draft.recording_id));
                 }
-            };
+                Some(true) => {}
+            }
+
+            // Lifecycle (R4 / #9.1): validate the LIVE incarnation inside the
+            // same admitted INSERT transaction. A purged-and-reinserted
+            // recording (same UUID, new incarnation) must refuse AND evict the
+            // stale candidate rather than attaching stale output or deadlocking
+            // Quit/Close/Restart forever.
+            let live = ContentIdentityRepo::snapshot(&tx, &new_draft.recording_id)
+                .map_err(|e| format!("identity read: {e}"))?;
             if live.incarnation != new_draft.incarnation {
-                return Err(format!(
+                let _ = tx.rollback();
+                return Ok(RetryPersistOutcome::EvictedSupersededIncarnation(format!(
                     "recording {} was purged and reinserted — a new incarnation ({}) \
-                     cannot bind this draft (incarnation {}); refusing rather than \
-                     attaching stale output",
+                     cannot bind this draft (incarnation {}); evicted stale output",
                     new_draft.recording_id, live.incarnation, new_draft.incarnation
-                ));
+                )));
             }
 
             GeneratedDraftsRepo::insert_in_tx(&tx, &new_draft)
@@ -1963,19 +2074,60 @@ impl EditCoordinator {
         match result {
             Ok(Ok(RetryPersistOutcome::Persisted)) => {
                 // Remove from memory only after durable commit.
-                self.inner.retry_drafts.lock().unwrap().remove(&job_id);
+                self.inner
+                    .retry_state
+                    .lock()
+                    .unwrap()
+                    .drafts
+                    .remove(&job_id);
                 Ok(())
             }
             Ok(Ok(RetryPersistOutcome::EvictedPurged)) => {
-                self.inner.retry_drafts.lock().unwrap().remove(&job_id);
+                self.inner
+                    .retry_state
+                    .lock()
+                    .unwrap()
+                    .drafts
+                    .remove(&job_id);
                 tracing::info!(
                     recording_id = %draft.recording_id,
                     "edit_coordinator: evicted retry draft for permanently purged recording"
                 );
                 Ok(())
             }
+            Ok(Ok(RetryPersistOutcome::EvictedNotActive)) => {
+                self.inner
+                    .retry_state
+                    .lock()
+                    .unwrap()
+                    .drafts
+                    .remove(&job_id);
+                tracing::info!(
+                    recording_id = %draft.recording_id,
+                    job_id = %job_id,
+                    "edit_coordinator: evicted retry draft for trashed (non-active) recording"
+                );
+                Err(format!(
+                    "recording {} is in Trash; draft cannot be persisted onto a trashed recording",
+                    draft.recording_id
+                ))
+            }
+            Ok(Ok(RetryPersistOutcome::EvictedSupersededIncarnation(reason))) => {
+                self.inner
+                    .retry_state
+                    .lock()
+                    .unwrap()
+                    .drafts
+                    .remove(&job_id);
+                tracing::info!(
+                    recording_id = %draft.recording_id,
+                    job_id = %job_id,
+                    "edit_coordinator: evicted retry draft with superseded incarnation"
+                );
+                Err(reason)
+            }
             Ok(Err(e)) => {
-                // Draft stays in memory on failure (never removed).
+                // Draft stays in memory on transient failure (never removed).
                 Err(e)
             }
             Err(e) => {
@@ -1986,7 +2138,9 @@ impl EditCoordinator {
     }
 
     /// Store a draft into process-owned retry memory (E2 preservation-failure
-    /// recovery). Returns an error if the retry memory is at capacity.
+    /// recovery). Returns an error if the conflict reason is a terminal
+    /// lifecycle refusal (`"not_active"`, `"incarnation"`) or if retry memory
+    /// is at capacity.
     #[allow(dead_code, clippy::too_many_arguments)]
     pub fn store_retry_draft(
         &self,
@@ -2004,7 +2158,14 @@ impl EditCoordinator {
         conflict_reason: &str,
         last_error: &str,
     ) -> Result<(), String> {
-        let mut mem = self.inner.retry_drafts.lock().unwrap();
+        if crate::commands::generation::e2_publish::ProducerPublishOutcome::is_terminal_lifecycle_reason(
+            conflict_reason,
+        ) {
+            return Err(format!(
+                "terminal lifecycle refusal ({conflict_reason}) is not retryable"
+            ));
+        }
+        let mut state = self.inner.retry_state.lock().unwrap();
         // C2 (R4): capacity here is the STORED map only. The producer already
         // reserved its slot BEFORE inference, so its reservation is not an
         // additional occupant; requiring a free reservation slot here would
@@ -2012,7 +2173,7 @@ impl EditCoordinator {
         // The reservation is released exactly once by its own guard on drop —
         // storing must NOT release one (that would double-release and consume
         // another producer's slot).
-        if mem.len() >= MAX_RETRY_DRAFTS {
+        if state.drafts.len() >= MAX_RETRY_DRAFTS {
             return Err("retry draft memory at capacity; save and retry later".into());
         }
         let draft = RetryDraft {
@@ -2032,20 +2193,48 @@ impl EditCoordinator {
             last_error: last_error.to_string(),
             created_at: chrono::Utc::now().to_rfc3339(),
         };
-        mem.insert(draft.job_id, draft);
-        drop(mem);
+        state.drafts.insert(draft.job_id, draft);
+        drop(state);
         Ok(())
     }
 
-    /// Return a copy of all current retry drafts for diagnostics/UI.
+    /// Return a copy of all current retry drafts for diagnostics/tests.
     #[allow(dead_code)]
     pub fn list_retry_drafts(&self) -> Vec<RetryDraft> {
         self.inner
-            .retry_drafts
+            .retry_state
             .lock()
             .unwrap()
+            .drafts
             .values()
             .cloned()
+            .collect()
+    }
+
+    /// Return lightweight summaries of retry drafts for ONE recording (#9.9),
+    /// computing the 160-char preview under the lock without cloning full
+    /// bodies or `bound_metadata_json` across unrelated recordings.
+    pub fn list_retry_drafts_for_recording(&self, recording_id: Uuid) -> Vec<RetryDraftSummary> {
+        self.inner
+            .retry_state
+            .lock()
+            .unwrap()
+            .drafts
+            .values()
+            .filter(|entry| entry.recording_id == recording_id)
+            .map(|entry| RetryDraftSummary {
+                job_id: entry.job_id,
+                recording_id: entry.recording_id,
+                field: entry.field,
+                doc_type: entry.doc_type.clone(),
+                body_preview: retry_body_preview(&entry.body),
+                conflict_reason: entry.conflict_reason.clone(),
+                created_at: entry.created_at.clone(),
+                captured_target_generation: entry.captured_target_generation,
+                observed_target_generation: entry.observed_target_generation,
+                provider_name: entry.provider_name.clone(),
+                model_name: entry.model_name.clone(),
+            })
             .collect()
     }
 
@@ -2062,16 +2251,19 @@ impl EditCoordinator {
     pub async fn persist_all_retry_drafts(&self) -> usize {
         const MAX_PASSES: usize = 4;
         for _pass in 0..MAX_PASSES {
-            let ids: Vec<Uuid> = {
-                let mem = self.inner.retry_drafts.lock().unwrap();
-                mem.keys().copied().collect()
+            let (ids, publish_res) = {
+                let state = self.inner.retry_state.lock().unwrap();
+                (
+                    state.drafts.keys().copied().collect::<Vec<_>>(),
+                    state.outstanding_publish_reservations(),
+                )
             };
             if ids.is_empty() {
                 // C2 (R4): an EMPTY map is NOT completion while active
                 // post-inference publish tasks still hold reservations — their
                 // output is not yet durable, so the barrier must hold.
                 // Cancellable pre-inference reservations do not block exit.
-                return self.outstanding_publish_reservations();
+                return publish_res;
             }
             let mut progressed = false;
             for id in &ids {
@@ -2080,8 +2272,8 @@ impl EditCoordinator {
                 }
             }
             let remaining = {
-                let mem = self.inner.retry_drafts.lock().unwrap();
-                mem.len() + self.outstanding_publish_reservations()
+                let state = self.inner.retry_state.lock().unwrap();
+                state.drafts.len() + state.outstanding_publish_reservations()
             };
             if remaining == 0 {
                 return 0;
@@ -2092,36 +2284,38 @@ impl EditCoordinator {
                 return remaining;
             }
         }
-        self.inner.retry_drafts.lock().unwrap().len() + self.outstanding_publish_reservations()
+        let state = self.inner.retry_state.lock().unwrap();
+        state.drafts.len() + state.outstanding_publish_reservations()
     }
 
     /// Total number of outstanding capacity reservations (pre-inference +
     /// post-inference publish).
     #[allow(dead_code)]
     pub fn outstanding_reservations(&self) -> usize {
-        self.inner
-            .retry_reservations
-            .load(std::sync::atomic::Ordering::SeqCst)
+        self.inner.retry_state.lock().unwrap().reservations
     }
 
     /// Number of outstanding post-inference (active-publish) reservations that
     /// must hold the coordinated exit barrier.
     #[allow(dead_code)]
     pub fn outstanding_publish_reservations(&self) -> usize {
-        use std::sync::atomic::Ordering;
-        let total = self.inner.retry_reservations.load(Ordering::SeqCst);
-        let pre = self.inner.pre_inference_reservations.load(Ordering::SeqCst);
-        total.saturating_sub(pre)
+        self.inner
+            .retry_state
+            .lock()
+            .unwrap()
+            .outstanding_publish_reservations()
     }
 
     /// Seal new producer admission for the coordinated exit barrier (C2/R4).
-    /// After this, `reserve_retry_capacity` refuses new producers; the exit
+    /// After this, `reserve_retry_capacity*` refuses new producers; the exit
     /// check then refuses while any reservation or retry draft remains.
     #[allow(dead_code)]
     pub fn seal_producer_admission(&self) {
         self.inner
-            .producer_admission_sealed
-            .store(true, std::sync::atomic::Ordering::SeqCst);
+            .retry_state
+            .lock()
+            .unwrap()
+            .producer_admission_sealed = true;
     }
 
     /// C2 (R5): re-admit new producer starts after a refused/cancelled exit.
@@ -2132,8 +2326,10 @@ impl EditCoordinator {
     #[allow(dead_code)]
     pub fn unseal_producer_admission(&self) {
         self.inner
-            .producer_admission_sealed
-            .store(false, std::sync::atomic::Ordering::SeqCst);
+            .retry_state
+            .lock()
+            .unwrap()
+            .producer_admission_sealed = false;
     }
 
     /// Authoritative frontier recheck (C1b/R4): re-scan the backend registry
@@ -2159,7 +2355,7 @@ impl EditCoordinator {
             }
             let relevant = entry.operation.field == target_field
                 || input_fields.contains(&entry.operation.field);
-            if relevant && entry.state.unresolved() {
+            if relevant && registry.is_entry_unresolved(entry) {
                 return false;
             }
         }
@@ -2205,79 +2401,71 @@ impl EditCoordinator {
 
     // ── Stage17 R3: pre-inference retry-capacity reservation (C2) ─────────
 
-    /// Reserve one bounded retry-capacity slot BEFORE inference. Counted
-    /// together with stored entries against [`MAX_RETRY_DRAFTS`]; when the
-    /// pool is full the new producer start is refused cleanly here rather
-    /// than evicting an unpersisted draft later. The RAII guard releases
-    /// the reservation EXACTLY once on drop (Applied / durably DraftRetained
-    /// / stored PreservationFailed paths) — `store_retry_draft` never
-    /// releases a reservation, so there is no double-release.
-    pub fn reserve_retry_capacity(&self) -> Result<RetryReservation, String> {
-        use std::sync::atomic::Ordering;
-        if self.inner.producer_admission_sealed.load(Ordering::SeqCst) {
+    /// Reserve one bounded retry-capacity slot BEFORE inference, atomically
+    /// checking exit-barrier sealing, stored drafts + active reservations
+    /// capacity, and (when `pre_inference` is `true`) marking the reservation
+    /// as cancellable pre-inference under ONE mutex (#9.4) so neither a seal
+    /// TOCTOU nor a transient spike in `outstanding_publish_reservations()`
+    /// can occur.
+    pub fn reserve_retry_capacity_with_mode(
+        &self,
+        pre_inference: bool,
+    ) -> Result<RetryReservation, String> {
+        let mut state = self.inner.retry_state.lock().unwrap();
+        if state.producer_admission_sealed {
             return Err(
                 "producer admission is sealed for the exit barrier; no new jobs can start"
                     .to_string(),
             );
         }
-        let mem_len = self.inner.retry_drafts.lock().unwrap().len();
-        let reservations = self.inner.retry_reservations.load(Ordering::SeqCst);
+        let mem_len = state.drafts.len();
+        let reservations = state.reservations;
         if mem_len + reservations >= MAX_RETRY_DRAFTS {
             return Err(format!(
                 "retry memory at capacity ({mem_len} stored + {reservations} reserved / \
                  {MAX_RETRY_DRAFTS}); resolve existing drafts before starting new jobs"
             ));
         }
-        let prev = self.inner.retry_reservations.fetch_add(1, Ordering::SeqCst);
-        // Re-check under the increment to close the concurrent-reserve race.
-        if mem_len + prev + 1 > MAX_RETRY_DRAFTS {
-            self.inner.retry_reservations.fetch_sub(1, Ordering::SeqCst);
-            return Err(format!(
-                "retry memory at capacity ({mem_len} stored + {} reserved / \
-                 {MAX_RETRY_DRAFTS}); resolve existing drafts before starting new jobs",
-                prev
-            ));
+        state.reservations += 1;
+        if pre_inference {
+            state.pre_inference_reservations += 1;
         }
         Ok(RetryReservation {
             coordinator: self.clone(),
-            in_pre_inference: false,
+            in_pre_inference: pre_inference,
         })
     }
 
-    /// Release one pre-inference sub-counter (when entering publication or
-    /// dropping a pre-inference reservation).
-    fn release_pre_inference_reservation(&self) {
-        use std::sync::atomic::Ordering;
-        let mut current = self.inner.pre_inference_reservations.load(Ordering::SeqCst);
-        while current > 0 {
-            match self.inner.pre_inference_reservations.compare_exchange(
-                current,
-                current - 1,
-                Ordering::SeqCst,
-                Ordering::SeqCst,
-            ) {
-                Ok(_) => return,
-                Err(actual) => current = actual,
-            }
-        }
+    /// Reserve one bounded retry-capacity slot BEFORE inference (defaults to
+    /// post-inference mode for callers that promote/demote explicitly).
+    pub fn reserve_retry_capacity(&self) -> Result<RetryReservation, String> {
+        self.reserve_retry_capacity_with_mode(false)
     }
 
-    /// Release one reservation (called by `RetryReservation::drop` and by
-    /// the store-side reservation conversion).
-    fn release_retry_reservation(&self) {
-        use std::sync::atomic::Ordering;
-        let mut current = self.inner.retry_reservations.load(Ordering::SeqCst);
-        while current > 0 {
-            match self.inner.retry_reservations.compare_exchange(
-                current,
-                current - 1,
-                Ordering::SeqCst,
-                Ordering::SeqCst,
-            ) {
-                Ok(_) => return,
-                Err(actual) => current = actual,
-            }
+    /// Atomically mark a reservation as pre-inference (used by legacy callers
+    /// that call `reserve_retry_capacity()` followed by `mark_pre_inference()`).
+    fn add_pre_inference_reservation(&self) {
+        let mut state = self.inner.retry_state.lock().unwrap();
+        state.pre_inference_reservations = state
+            .pre_inference_reservations
+            .saturating_add(1)
+            .min(state.reservations);
+    }
+
+    /// Release one pre-inference sub-counter (when entering publication).
+    fn release_pre_inference_reservation(&self) {
+        let mut state = self.inner.retry_state.lock().unwrap();
+        state.pre_inference_reservations = state.pre_inference_reservations.saturating_sub(1);
+    }
+
+    /// Atomically release one reservation (and its pre-inference count when
+    /// applicable) on `RetryReservation::drop`.
+    fn release_retry_reservation(&self, was_pre_inference: bool) {
+        let mut state = self.inner.retry_state.lock().unwrap();
+        if was_pre_inference {
+            state.pre_inference_reservations = state.pre_inference_reservations.saturating_sub(1);
         }
+        state.reservations = state.reservations.saturating_sub(1);
     }
 
     #[cfg(test)]
@@ -2366,7 +2554,7 @@ impl EditCoordinator {
                 }
                 let relevant = entry.operation.field == target_field
                     || input_fields.contains(&entry.operation.field);
-                if relevant && entry.state.unresolved() {
+                if relevant && registry.is_entry_unresolved(entry) {
                     dirty = true;
                     break;
                 }
@@ -2454,9 +2642,26 @@ impl EditCoordinator {
         fence
     }
 
-    /// Resolve one frontend rendezvous ack (called by the
-    /// `ack_producer_publish_rendezvous` Tauri command). Returns whether
-    /// the nonce was still live.
+    /// Authenticated wrapper for [`Self::resolve_rendezvous_ack`] (#9.16):
+    /// verifies that `ack.session_id` belongs to the calling webview's
+    /// [`TrustedContext`] (live epoch, unretired, matching webview label)
+    /// before recording the rendezvous answer.
+    pub async fn resolve_rendezvous_ack_authenticated(
+        &self,
+        ctx: &TrustedContext,
+        nonce: Uuid,
+        ack: RendezvousAck,
+    ) -> Result<bool, CoordinatorError> {
+        {
+            let registry = self.inner.registry.lock().await;
+            self.authenticate(&registry, ctx, &ack.session_id, None)?;
+        }
+        Ok(self.resolve_rendezvous_ack(nonce, ack))
+    }
+
+    /// Resolve one frontend rendezvous ack. Returns whether the nonce was
+    /// still live. Production IPC must call
+    /// [`Self::resolve_rendezvous_ack_authenticated`].
     pub fn resolve_rendezvous_ack(&self, nonce: Uuid, ack: RendezvousAck) -> bool {
         let collectors = self.inner.rendezvous_collectors.lock().unwrap();
         if let Some(collector) = collectors.get(&nonce) {
@@ -2548,10 +2753,7 @@ impl RetryReservation {
     /// Mark this reservation as still in cancellable pre-inference work.
     pub fn mark_pre_inference(&mut self) {
         if !self.in_pre_inference {
-            self.coordinator
-                .inner
-                .pre_inference_reservations
-                .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            self.coordinator.add_pre_inference_reservation();
             self.in_pre_inference = true;
         }
     }
@@ -2568,10 +2770,8 @@ impl RetryReservation {
 
 impl Drop for RetryReservation {
     fn drop(&mut self) {
-        if self.in_pre_inference {
-            self.coordinator.release_pre_inference_reservation();
-        }
-        self.coordinator.release_retry_reservation();
+        self.coordinator
+            .release_retry_reservation(self.in_pre_inference);
     }
 }
 
@@ -3447,5 +3647,311 @@ mod tests {
             co.commit_frontier(attempt).await.is_err(),
             "unrelated recording's unsettled ops must continue to hold commit_frontier"
         );
+    }
+
+    /// IPC-4: once a newer sequence on the same `(session, recording,
+    /// incarnation, field)` durably applies (`max_applied_seq > seq`), a
+    /// superseded historical `Conflict` or `Failed` op must NOT poison
+    /// `producer_frontier_recheck`, `producer_frontier_check`, or
+    /// `retire_session`. Conversely, an UN-superseded `Conflict` MUST still
+    /// block retirement and mark the frontier dirty.
+    #[tokio::test]
+    async fn ipc4_superseded_conflict_and_failed_ops_do_not_poison_frontier_or_retire() {
+        let db = Arc::new(medical_db::Database::open_in_memory().unwrap());
+        let co = EditCoordinator::new(Arc::clone(&db));
+        let rec = medical_core::types::recording::Recording::new(
+            "ipc4.wav",
+            std::path::PathBuf::from("/tmp/ipc4.wav"),
+        );
+        let inc = {
+            let conn = db.conn().unwrap();
+            medical_db::recordings::RecordingsRepo::insert(&conn, &rec).unwrap();
+            ContentIdentityRepo::snapshot(&conn, &rec.id)
+                .unwrap()
+                .incarnation
+        };
+        let ctx = TrustedContext {
+            webview_label: "main".into(),
+        };
+        let session = co.begin_session(&ctx).await.unwrap();
+
+        // Register seq 1 with stale expected_generation=99 -> Conflict!
+        let op1_id = Uuid::new_v4();
+        co.register_operation(
+            &ctx,
+            RegisterRequest {
+                operation_id: op1_id,
+                app_epoch: co.app_epoch(),
+                session_id: session.session_id,
+                recording_id: rec.id,
+                incarnation: inc,
+                field: ContentField::SoapNote,
+                sequence: "1".into(),
+                expected_generation: "99".into(),
+                value: "conflicting edit".into(),
+            },
+        )
+        .await
+        .unwrap();
+        let outcome1 = co.save_operation(&ctx, &op1_id).await.unwrap();
+        assert!(matches!(outcome1, SaveOutcome::Conflict { .. }));
+
+        // Before recovery: un-superseded conflict blocks recheck and retire.
+        assert!(
+            !co.producer_frontier_recheck(rec.id, inc, ContentField::SoapNote, &[])
+                .await
+        );
+        assert!(matches!(
+            co.retire_session(&ctx, &session.session_id).await,
+            Err(CoordinatorError::RetireRefused(_))
+        ));
+
+        // Now register & save seq 2 with the live expected_generation=0 -> Applied!
+        let op2_id = Uuid::new_v4();
+        co.register_operation(
+            &ctx,
+            RegisterRequest {
+                operation_id: op2_id,
+                app_epoch: co.app_epoch(),
+                session_id: session.session_id,
+                recording_id: rec.id,
+                incarnation: inc,
+                field: ContentField::SoapNote,
+                sequence: "2".into(),
+                expected_generation: "0".into(),
+                value: "recovered edit".into(),
+            },
+        )
+        .await
+        .unwrap();
+        let outcome2 = co.save_operation(&ctx, &op2_id).await.unwrap();
+        assert!(matches!(outcome2, SaveOutcome::Applied(_)));
+
+        // After recovery: `max_applied_seq == 2 > 1` supersedes seq 1!
+        assert!(
+            co.producer_frontier_recheck(rec.id, inc, ContentField::SoapNote, &[])
+                .await,
+            "superseded Conflict must not poison producer_frontier_recheck"
+        );
+        co.retire_session(&ctx, &session.session_id)
+            .await
+            .expect("retire_session must succeed once historical Conflict is superseded");
+        // With session cleanly retired and seq 1 superseded, frontier_check is clean.
+        let fence = co
+            .producer_frontier_check(None, rec.id, inc, ContentField::SoapNote, &[])
+            .await;
+        assert!(
+            fence.is_clean(),
+            "superseded Conflict must not poison producer_frontier_check"
+        );
+    }
+
+    /// #9.1 + #9.9: `store_retry_draft` refuses terminal lifecycle reasons,
+    /// `retry_preserve_draft` refuses & evicts trashed rows without inserting
+    /// ghost drafts, `discard_retry_draft` removes entries cleanly, and
+    /// `list_retry_drafts_for_recording` filters to one recording with preview.
+    #[tokio::test]
+    async fn retry_draft_lifecycle_guards_discard_and_filtered_listing() {
+        let db = Arc::new(medical_db::Database::open_in_memory().unwrap());
+        let co = EditCoordinator::new(Arc::clone(&db));
+        let rec1 = medical_core::types::recording::Recording::new(
+            "r1.wav",
+            std::path::PathBuf::from("/tmp/r1.wav"),
+        );
+        let rec2 = medical_core::types::recording::Recording::new(
+            "r2.wav",
+            std::path::PathBuf::from("/tmp/r2.wav"),
+        );
+        let (inc1, inc2) = {
+            let conn = db.conn().unwrap();
+            medical_db::recordings::RecordingsRepo::insert(&conn, &rec1).unwrap();
+            medical_db::recordings::RecordingsRepo::insert(&conn, &rec2).unwrap();
+            (
+                ContentIdentityRepo::snapshot(&conn, &rec1.id)
+                    .unwrap()
+                    .incarnation,
+                ContentIdentityRepo::snapshot(&conn, &rec2.id)
+                    .unwrap()
+                    .incarnation,
+            )
+        };
+
+        // Terminal lifecycle refusals must be rejected by store_retry_draft.
+        assert!(
+            co.store_retry_draft(
+                Uuid::new_v4(),
+                rec1.id,
+                inc1,
+                ContentField::SoapNote,
+                "soap",
+                "body",
+                "{}",
+                0,
+                "{}",
+                "ollama",
+                "m",
+                "not_active",
+                "trashed",
+            )
+            .is_err()
+        );
+        assert!(
+            co.store_retry_draft(
+                Uuid::new_v4(),
+                rec1.id,
+                inc1,
+                ContentField::SoapNote,
+                "soap",
+                "body",
+                "{}",
+                0,
+                "{}",
+                "ollama",
+                "m",
+                "incarnation",
+                "reinserted",
+            )
+            .is_err()
+        );
+
+        // Store one retry draft per recording; verify filtered summary listing.
+        let job1 = Uuid::new_v4();
+        let job2 = Uuid::new_v4();
+        let long_body = "A".repeat(200);
+        co.store_retry_draft(
+            job1,
+            rec1.id,
+            inc1,
+            ContentField::SoapNote,
+            "soap",
+            &long_body,
+            r#"{"big":true}"#,
+            0,
+            "{}",
+            "ollama",
+            "m",
+            "db_pool",
+            "busy",
+        )
+        .unwrap();
+        co.store_retry_draft(
+            job2,
+            rec2.id,
+            inc2,
+            ContentField::Letter,
+            "letter",
+            "short",
+            "{}",
+            0,
+            "{}",
+            "ollama",
+            "m",
+            "db_pool",
+            "busy",
+        )
+        .unwrap();
+
+        let rec1_summaries = co.list_retry_drafts_for_recording(rec1.id);
+        assert_eq!(rec1_summaries.len(), 1);
+        assert_eq!(rec1_summaries[0].job_id, job1);
+        assert_eq!(rec1_summaries[0].body_preview.chars().count(), 161);
+        assert!(rec1_summaries[0].body_preview.ends_with('…'));
+
+        // Soft-delete rec1 -> retry_preserve_draft must NOT insert a ghost draft
+        // onto the trashed row and must evict it from retry memory.
+        {
+            let conn = db.conn().unwrap();
+            medical_db::recordings::RecordingsRepo::soft_delete(&conn, &rec1.id).unwrap();
+        }
+        assert!(co.retry_preserve_draft(job1).await.is_err());
+        {
+            let conn = db.conn().unwrap();
+            let drafts = medical_db::generated_drafts::GeneratedDraftsRepo::list_summaries(
+                &conn, &rec1.id, true,
+            )
+            .unwrap();
+            assert!(
+                drafts.is_empty(),
+                "must never persist a ghost draft onto a trashed recording"
+            );
+        }
+        assert_eq!(co.list_retry_drafts_for_recording(rec1.id).len(), 0);
+
+        // Explicit discard removes job2 and unblocks exit barrier.
+        assert!(co.discard_retry_draft(job2));
+        assert!(!co.discard_retry_draft(job2));
+        assert_eq!(co.persist_all_retry_drafts().await, 0);
+    }
+
+    /// #9.4: atomic `reserve_retry_capacity_with_mode(true)` never transiently
+    /// spikes `outstanding_publish_reservations()` and enforces seal + cap
+    /// atomically under the single `retry_state` mutex.
+    #[test]
+    fn atomic_pre_inference_reservation_never_spikes_publish_count_and_honors_seal() {
+        let db = Arc::new(medical_db::Database::open_in_memory().unwrap());
+        let co = EditCoordinator::new(db);
+
+        let pre = co.reserve_retry_capacity_with_mode(true).unwrap();
+        assert_eq!(co.outstanding_reservations(), 1);
+        assert_eq!(co.outstanding_publish_reservations(), 0);
+
+        co.seal_producer_admission();
+        assert!(co.reserve_retry_capacity_with_mode(true).is_err());
+        assert!(co.reserve_retry_capacity_with_mode(false).is_err());
+
+        co.unseal_producer_admission();
+        let mut guards = vec![pre];
+        while let Ok(g) = co.reserve_retry_capacity_with_mode(true) {
+            guards.push(g);
+        }
+        assert_eq!(guards.len(), MAX_RETRY_DRAFTS);
+        assert_eq!(co.outstanding_reservations(), MAX_RETRY_DRAFTS);
+        assert_eq!(co.outstanding_publish_reservations(), 0);
+        drop(guards);
+        assert_eq!(co.outstanding_reservations(), 0);
+    }
+
+    /// #9.16: `resolve_rendezvous_ack_authenticated` rejects spoofed webviews
+    /// and unknown/retired sessions while accepting the owning webview.
+    #[tokio::test]
+    async fn resolve_rendezvous_ack_authenticated_enforces_trusted_webview() {
+        let db = Arc::new(medical_db::Database::open_in_memory().unwrap());
+        let co = EditCoordinator::new(db);
+        let owner_ctx = TrustedContext {
+            webview_label: "main".into(),
+        };
+        let spoof_ctx = TrustedContext {
+            webview_label: "other-webview".into(),
+        };
+        let session = co.begin_session(&owner_ctx).await.unwrap();
+        let nonce = Uuid::new_v4();
+
+        let err = co
+            .resolve_rendezvous_ack_authenticated(
+                &spoof_ctx,
+                nonce,
+                RendezvousAck {
+                    session_id: session.session_id,
+                    clean: true,
+                    has_unresolved_local_work: false,
+                },
+            )
+            .await
+            .expect_err("spoofed webview must be refused");
+        assert!(matches!(err, CoordinatorError::SpoofedWebview { .. }));
+
+        let ok = co
+            .resolve_rendezvous_ack_authenticated(
+                &owner_ctx,
+                nonce,
+                RendezvousAck {
+                    session_id: session.session_id,
+                    clean: true,
+                    has_unresolved_local_work: false,
+                },
+            )
+            .await
+            .expect("owning webview must authenticate");
+        assert!(!ok, "unknown nonce returns Ok(false)");
     }
 }

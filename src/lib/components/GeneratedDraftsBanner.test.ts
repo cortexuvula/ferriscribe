@@ -457,4 +457,29 @@ describe('GeneratedDraftsBanner — Stage17 W1-correction-2999 (R9-W1)', () => {
       editorHost.remove();
     }
   });
+
+  it('#11-9: dismissing the currently previewed draft closes the preview drawer even when other drafts remain', async () => {
+    draftFixtures = [
+      draft({ draftId: 'd-1', jobId: 'job-1', field: 'soap_note' }),
+      draft({ draftId: 'd-2', jobId: 'job-2', field: 'referral' }),
+    ];
+    detailMock.mockResolvedValue({
+      ...draft({ draftId: 'd-1', jobId: 'job-1', field: 'soap_note' }),
+      incarnation: 'inc',
+      body: 'Dismissed draft PHI body',
+    });
+    dismissMock.mockImplementationOnce(async (d: DraftSummary) => {
+      draftFixtures = draftFixtures.filter((x) => x.draftId !== d.draftId);
+    });
+
+    render(GeneratedDraftsBanner);
+    await fireEvent.click(screen.getByRole('button', { name: 'Preview kept SOAP note draft' }));
+    await screen.findByRole('dialog');
+    expect(screen.getByLabelText('Generated draft text').textContent).toContain('Dismissed draft PHI body');
+
+    await fireEvent.click(screen.getByRole('button', { name: 'Dismiss kept SOAP note draft' }));
+    await tick();
+    expect(dismissMock).toHaveBeenCalledTimes(1);
+    expect(screen.queryByRole('dialog')).toBeNull();
+  });
 });

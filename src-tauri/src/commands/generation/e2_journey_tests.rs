@@ -618,10 +618,18 @@ async fn c2_retry_refuses_reincarnated_recording() {
         result.is_err(),
         "old-incarnation draft must not attach to the replacement recording"
     );
+    // #9.1: a superseded-incarnation draft can never be bound to the
+    // replacement recording, so retry_preserve_draft evicts it instead of
+    // leaving it to permanently deadlock Quit/Close/Restart.
     assert_eq!(
         state.edit_coordinator.retry_draft_count(),
-        1,
-        "refused retry must not clear the old retry candidate"
+        0,
+        "superseded-incarnation draft must be evicted so exit barrier cannot deadlock"
+    );
+    assert_eq!(
+        state.edit_coordinator.persist_all_retry_drafts().await,
+        0,
+        "exit barrier must not deadlock on a superseded-incarnation recording"
     );
 }
 

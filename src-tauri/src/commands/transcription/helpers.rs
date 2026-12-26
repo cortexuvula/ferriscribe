@@ -1,12 +1,12 @@
-//! Audio loading, hallucination detection, orphaned-transcript persistence,
+//! Audio loading, hallucination detection, stage-progress emission,
 //! and failure-bookkeeping for [`super::inner`].
 
 use std::sync::Arc;
 
+use chrono::Utc;
 use medical_core::error::{AppError, AppResult};
 use medical_core::types::recording::ProcessingStatus;
 use medical_core::types::stt::AudioData;
-use medical_db::recordings::RecordingsRepo;
 use tauri::Emitter;
 
 // Single source of truth for post-decode transcript transforms — lives in
@@ -22,43 +22,41 @@ pub(super) use medical_processing::transcript_post::{
     format_transcript_with_speakers, is_cohere_transcript,
 };
 
-/// Write an orphaned transcript (one whose DB persistence failed despite
-/// successful transcription) to an **encrypted** file inside
-/// `app_data_dir/orphaned_transcripts/`. Returns the full path so the
-/// caller can log it for manual recovery.
-///
-/// Lives inside the app data directory (same PHI boundary as the DB itself);
-/// avoids putting raw transcript text into the global tracing pipeline.
-/// Encrypted with the same AES-256-GCM file key as audio recordings so the
-/// plaintext never sits on disk. If encryption fails (keychain unavailable),
-/// falls back to plaintext rather than losing the transcript entirely — the
-/// caller logs the path either way.
-#[allow(dead_code)]
-pub(super) fn persist_orphaned_transcript(
-    app_data_dir: &std::path::Path,
-    recording_id: &uuid::Uuid,
-    transcript: &str,
-) -> std::io::Result<std::path::PathBuf> {
-    let dir = app_data_dir.join("orphaned_transcripts");
-    std::fs::create_dir_all(&dir)?;
-    let path = dir.join(format!("{recording_id}.enc"));
-    // Best-effort encryption: the transcript is a recovery artifact and
-    // must not be lost, so fall back to plaintext if the keychain is down.
-    match medical_security::file_crypto::encrypt_file(&path, transcript.as_bytes()) {
-        Ok(()) => {}
-        Err(medical_security::file_crypto::FileCryptoError::Keychain(_)) => {
-            // No keychain — write plaintext .txt so the data isn't lost.
-            let plain = dir.join(format!("{recording_id}.txt"));
-            std::fs::write(&plain, transcript)?;
-            return Ok(plain);
-        }
-        Err(e) => {
-            return Err(std::io::Error::other(format!(
-                "encrypt orphaned transcript: {e}"
-            )));
-        }
-    }
-    Ok(path)
+/// Scoped per-recording transcription stage event payload (`"transcription-stage"`),
+/// emitted alongside backward-compatible `"transcription-progress"` strings so
+/// the frontend can display granular stages per recording.
+#[derive(Debug, Clone, serde::Serialize)]
+#[serde(rename_all = "camelCase")]
+pub(super) struct TranscriptionStageEvent<'a> {
+    pub recording_id: &'a str,
+    pub stage: &'a str,
+}
+
+/// Emit both the legacy `"transcription-progress"` bare string and the scoped
+/// `"transcription-stage"` JSON payload `{ recordingId, stage }`.
+pub(super) fn emit_transcription_stage<R: tauri::Runtime>(
+    app: &tauri::AppHandle<R>,
+    recording_id: &str,
+    stage: &str,
+) {
+    let _ = app.emit("transcription-progress", stage);
+    emit_transcription_stage_only(app, recording_id, stage);
+}
+
+/// Emit ONLY the scoped `"transcription-stage"` JSON payload (for granular
+/// intermediate stages such as `"refining"`, `"correcting"`, `"saving"`).
+pub(super) fn emit_transcription_stage_only<R: tauri::Runtime>(
+    app: &tauri::AppHandle<R>,
+    recording_id: &str,
+    stage: &str,
+) {
+    let _ = app.emit(
+        "transcription-stage",
+        TranscriptionStageEvent {
+            recording_id,
+            stage,
+        },
+    );
 }
 
 /// Compute the divisor used to normalize integer WAV samples to `[-1.0, 1.0]`.
@@ -386,57 +384,135 @@ pub(crate) fn load_wav_to_audio_data_checked(
     })
 }
 
-/// Persist `Failed` status for a recording. Ignores DB errors — the caller is
-/// already returning the original error, so a DB write failure here would only
-/// obscure it. This is the testable half of `mark_recording_failed`.
+/// Recover `processing_status` after a pre-publish failure or cancellation
+/// (#9.6 + #9.7).
 ///
-/// Column-scoped persist: the caller's in-memory snapshot predates the
-/// (possibly minutes-long) STT call, so a whole-row update would revert any
-/// column another writer saved meanwhile (editor autosave, a concurrent
-/// generator). Only the status column (plus the updated_at stamp) is written.
+/// Runs inside a single `IMMEDIATE` transaction:
+/// - Only transitions active (`deleted_at IS NULL`) rows that are currently in
+///   `Processing` (`processing_status LIKE '%"status":"processing"%'`), so a
+///   concurrently `Completed` row is never overwritten with `Failed`.
+/// - When a non-empty persisted `transcript` already exists on the row (e.g.
+///   a failed or cancelled re-transcription), restores `Completed` instead of
+///   clobbering it with `Failed`.
+/// - Otherwise writes `Failed { error: err_msg, retry_count: 0 }`.
+/// - Bumps `updated_at` and upserts the `"processing_status"` LWW revision in
+///   the same transaction so paired sync stays consistent.
+/// - Logs only PHI-safe error categories and SQLite codes (never `%e`).
 pub(super) async fn mark_recording_failed_db_only(
     db: &Arc<medical_db::Database>,
     recording: medical_core::types::recording::Recording,
     err_msg: String,
 ) {
-    let status_json = match serde_json::to_string(&ProcessingStatus::Failed {
+    let failed_json = match serde_json::to_string(&ProcessingStatus::Failed {
         error: err_msg,
         retry_count: 0,
     }) {
         Ok(json) => json,
-        Err(e) => {
-            tracing::warn!(error = %e, "could not serialize Failed status; recording stays Processing");
+        Err(_) => {
+            tracing::warn!(
+                error_kind = "serde_serialize",
+                recording_id = %recording.id,
+                "could not serialize Failed status; recording stays Processing"
+            );
             return;
         }
     };
     let recording_id = recording.id;
     let db = Arc::clone(db);
     let _ = tokio::task::spawn_blocking(move || {
-        if let Ok(conn) = db.conn()
-            && let Err(e) = RecordingsRepo::persist_producer_update(
-                &conn,
-                &recording_id,
-                &medical_db::recordings::ProducerPersist {
-                    processing_status: Some(status_json),
-                    ..Default::default()
-                },
-            )
+        let conn = match db.conn() {
+            Ok(c) => c,
+            Err(e) => {
+                tracing::warn!(
+                    error_kind = crate::phi_safe_log::db_error_kind(&e),
+                    sqlite_extended_code = crate::phi_safe_log::db_error_sqlite_code(&e),
+                    recording_id = %recording_id,
+                    "failed to open DB while updating recording status after transcription failure"
+                );
+                return;
+            }
+        };
+        if let Err(e) =
+            recover_processing_status_on_failure_in_db(&conn, &recording_id, &failed_json)
         {
-            // The failure-marker write itself failed. The recording will stay
-            // stuck in `Processing` in the DB; surface this in the log so it's
-            // debuggable instead of silently dropping the error.
             tracing::warn!(
-                error = %e,
-                rec = %recording_id,
-                "failed to mark recording Failed in DB"
+                error_kind = crate::phi_safe_log::db_error_kind(&e),
+                sqlite_extended_code = crate::phi_safe_log::db_error_sqlite_code(&e),
+                recording_id = %recording_id,
+                "failed to update recording processing_status in DB"
             );
         }
     })
     .await;
 }
 
-/// Mark a recording as `Failed`, persist the status, and emit
-/// `transcription-progress: "failed"` so the frontend spinner clears.
+/// Core `IMMEDIATE` transaction for [`mark_recording_failed_db_only`].
+fn recover_processing_status_on_failure_in_db(
+    conn: &rusqlite::Connection,
+    recording_id: &uuid::Uuid,
+    failed_json: &str,
+) -> medical_db::DbResult<bool> {
+    let id_str = recording_id.to_string();
+    let tx = medical_db::unchecked_transaction_immediate(conn)?;
+
+    let existing_transcript: Option<Option<String>> = match tx.query_row(
+        "SELECT transcript FROM recordings
+          WHERE id = ?1 AND deleted_at IS NULL
+            AND processing_status LIKE '%\"status\":\"processing\"%'",
+        [&id_str],
+        |r| r.get(0),
+    ) {
+        Ok(val) => Some(val),
+        Err(rusqlite::Error::QueryReturnedNoRows) => None,
+        Err(e) => return Err(medical_db::DbError::Sqlite(e)),
+    };
+
+    let Some(transcript_opt) = existing_transcript else {
+        let _ = tx.rollback();
+        return Ok(false);
+    };
+
+    let now = Utc::now();
+    let now_rfc3339 = now.to_rfc3339();
+    let has_persisted_transcript = transcript_opt
+        .as_deref()
+        .is_some_and(|t| !t.trim().is_empty());
+
+    let completed_json;
+    let next_status = if has_persisted_transcript {
+        completed_json = serde_json::to_string(&ProcessingStatus::Completed { completed_at: now })
+            .map_err(|e| medical_db::DbError::Migration(e.to_string()))?;
+        completed_json.as_str()
+    } else {
+        failed_json
+    };
+
+    let affected = tx.execute(
+        "UPDATE recordings SET processing_status = ?1, updated_at = ?2
+          WHERE id = ?3 AND deleted_at IS NULL
+            AND processing_status LIKE '%\"status\":\"processing\"%'",
+        rusqlite::params![next_status, &now_rfc3339, &id_str],
+    )?;
+    if affected != 1 {
+        let _ = tx.rollback();
+        return Ok(false);
+    }
+
+    medical_db::content_sync::ContentSyncRepo::upsert_revision(
+        &tx,
+        recording_id,
+        "processing_status",
+        &now_rfc3339,
+        None,
+    )?;
+    tx.commit()?;
+    Ok(true)
+}
+
+/// Mark a recording as `Failed` (or restore `Completed` when a persisted
+/// transcript already exists), persist the status, and emit
+/// `transcription-progress` + `transcription-stage: "failed"` so the frontend
+/// spinner clears.
 ///
 /// Returns the error message unchanged so callers can
 /// `return Err(mark_recording_failed(...).await);`.
@@ -446,9 +522,10 @@ pub(super) async fn mark_recording_failed(
     recording: medical_core::types::recording::Recording,
     err_msg: String,
 ) -> String {
+    let recording_id = recording.id.to_string();
     mark_recording_failed_db_only(db, recording, err_msg.clone()).await;
     // Emit failure is non-fatal: at worst the frontend spinner stays visible until the next state change.
-    let _ = app.emit("transcription-progress", "failed");
+    emit_transcription_stage(app, &recording_id, "failed");
     err_msg
 }
 
@@ -459,6 +536,7 @@ mod tests {
     use chrono::Utc;
     use medical_core::types::recording::{ProcessingStatus, Recording};
     use medical_db::Database;
+    use medical_db::recordings::RecordingsRepo;
     use std::path::PathBuf;
     use std::sync::Arc;
 
@@ -557,7 +635,14 @@ mod tests {
 
         let conn = db.conn().expect("conn");
         let loaded = RecordingsRepo::get_by_id(&conn, &id).expect("get");
-        assert!(matches!(loaded.status, ProcessingStatus::Failed { .. }));
+        // #9.6: a failed re-transcription on a recording that already has a
+        // persisted transcript restores `Completed` instead of clobbering it
+        // with `Failed`, while keeping the old transcript & fold evidence intact.
+        assert!(
+            matches!(loaded.status, ProcessingStatus::Completed { .. }),
+            "expected Completed to be restored when transcript exists, got {:?}",
+            loaded.status
+        );
         assert_eq!(
             loaded.transcript.as_deref(),
             Some("Speaker 1: legacy folded text"),
@@ -811,52 +896,6 @@ mod tests {
         assert_eq!(compute_int_max_val(32).unwrap(), 2_147_483_648.0);
     }
 
-    #[test]
-    fn persist_orphaned_transcript_writes_file_in_subdir() {
-        use std::fs;
-        use uuid::Uuid;
-        let tmp = tempfile::tempdir().expect("tempdir");
-        let id = Uuid::new_v4();
-        let transcript = "patient says hello";
-
-        // Keychain isolation: the mock provider (fixed synthetic key) makes
-        // the encrypt deterministic and keeps the test off the real OS
-        // keychain; the fixture dir is a tempdir, pairing the synthetic
-        // key with throwaway data.
-        let _mock = crate::testutil::KeychainMockGuard::fixed_db_key([0xAAu8; 32]);
-        let path = persist_orphaned_transcript(tmp.path(), &id, transcript).expect("persist");
-
-        assert!(path.starts_with(tmp.path().join("orphaned_transcripts")));
-        let fname = path.file_name().unwrap().to_string_lossy().into_owned();
-        // With the mock provider installed encryption always succeeds, so
-        // the artifact is the .enc form — the plaintext .txt fallback is a
-        // production-only degradation path (no keychain available).
-        let stem = fname
-            .strip_suffix(".enc")
-            .unwrap_or_else(|| panic!("expected encrypted .enc artifact, got: {fname}"));
-        assert_eq!(stem, id.to_string());
-        let bytes = fs::read(&path).expect("read");
-        assert!(bytes.starts_with(medical_security::file_crypto::MAGIC));
-        let decrypted =
-            medical_security::file_crypto::decrypt_bytes(&bytes).expect("decryption roundtrip");
-        assert_eq!(String::from_utf8(decrypted).unwrap(), transcript);
-    }
-
-    #[test]
-    fn persist_orphaned_transcript_creates_subdir_if_missing() {
-        use uuid::Uuid;
-        let tmp = tempfile::tempdir().expect("tempdir");
-        let id = Uuid::new_v4();
-
-        // Subdir doesn't exist yet
-        assert!(!tmp.path().join("orphaned_transcripts").exists());
-
-        let _mock = crate::testutil::KeychainMockGuard::fixed_db_key([0xABu8; 32]);
-        persist_orphaned_transcript(tmp.path(), &id, "x").expect("persist");
-
-        assert!(tmp.path().join("orphaned_transcripts").is_dir());
-    }
-
     // ---- filter_cross_segment_repetitions tests ----
 
     use medical_core::types::stt::{Transcript, TranscriptSegment};
@@ -953,8 +992,8 @@ mod tests {
     #[test]
     fn filter_cross_segment_repetitions_drops_long_repeated_phrases() {
         // The user-reported bug: a 10-word phrase repeated 3+ times.
-        // The old MAX_WORDS=5 limit missed these; now any identical
-        // segment repeated 3+ times is dropped.
+        // Substantive (>= 3-word) repeated segments retain the first copy
+        // (real speech before an echo loop) while dropping the duplicates (#7.2).
         let phrase = "I don't know if I was going to go through it";
         let mut t = mk_transcript(vec![
             seg("Patient came in today", 0.0),
@@ -965,9 +1004,120 @@ mod tests {
         filter_cross_segment_repetitions(&mut t);
         assert_eq!(
             t.segments.len(),
-            1,
-            "repeated long phrases should be dropped"
+            2,
+            "first copy of repeated long phrase should be retained, duplicates dropped"
         );
         assert!(t.text.contains("Patient came in today"));
+        assert_eq!(t.segments[1].text, phrase);
+        assert_eq!(t.text.matches(phrase).count(), 1);
+    }
+
+    /// #9.6: `mark_recording_failed_db_only` must never overwrite an already
+    /// `Completed` recording with `Failed`, and must stamp the
+    /// `"processing_status"` LWW revision whenever it does transition a row.
+    #[tokio::test]
+    async fn mark_recording_failed_does_not_overwrite_completed_and_stamps_lww_revision() {
+        let db = Arc::new(Database::open_in_memory().expect("db"));
+
+        // 1. Already-Completed row must stay Completed untouched.
+        let mut completed_rec = Recording::new("done.wav", PathBuf::from("/tmp/done.wav"));
+        completed_rec.status = ProcessingStatus::Completed {
+            completed_at: Utc::now(),
+        };
+        let completed_id = completed_rec.id;
+        {
+            let conn = db.conn().unwrap();
+            RecordingsRepo::insert(&conn, &completed_rec).unwrap();
+        }
+        mark_recording_failed_db_only(&db, completed_rec, "late failure".to_string()).await;
+        {
+            let conn = db.conn().unwrap();
+            let loaded = RecordingsRepo::get_by_id(&conn, &completed_id).unwrap();
+            assert!(
+                matches!(loaded.status, ProcessingStatus::Completed { .. }),
+                "Completed recording must never be overwritten with Failed: {:?}",
+                loaded.status
+            );
+        }
+
+        // 2. Processing row without transcript transitions to Failed AND stamps
+        //    the `processing_status` LWW revision row.
+        let processing_rec = mk_recording();
+        let processing_id = processing_rec.id;
+        {
+            let conn = db.conn().unwrap();
+            RecordingsRepo::insert(&conn, &processing_rec).unwrap();
+        }
+        mark_recording_failed_db_only(&db, processing_rec, "stt crash".to_string()).await;
+        {
+            let conn = db.conn().unwrap();
+            let loaded = RecordingsRepo::get_by_id(&conn, &processing_id).unwrap();
+            assert!(matches!(loaded.status, ProcessingStatus::Failed { .. }));
+            let rev_count: i64 = conn
+                .query_row(
+                    "SELECT COUNT(*) FROM recording_field_revisions
+                     WHERE recording_id = ?1 AND field = 'processing_status'",
+                    [processing_id.to_string()],
+                    |r| r.get(0),
+                )
+                .unwrap();
+            assert_eq!(
+                rev_count, 1,
+                "processing_status LWW revision must be stamped"
+            );
+        }
+    }
+
+    /// #9.7: `helpers.rs` production code must not log raw `error = %` / `error = ?`.
+    #[test]
+    fn helpers_avoids_raw_error_logging() {
+        let src = include_str!("helpers.rs");
+        let prod = &src[..src.find("#[cfg(test)]").expect("tests mod")];
+        for banned in ["error = %", "error = ?", "err = %", "err = ?"] {
+            assert!(
+                !prod.contains(banned),
+                "transcription/helpers.rs production code must not contain `{banned}`"
+            );
+        }
+    }
+
+    /// Contract 2: `emit_transcription_stage` emits BOTH legacy
+    /// `"transcription-progress"` (string) and scoped `"transcription-stage"`
+    /// (`{ recordingId, stage }`).
+    #[test]
+    fn emit_transcription_stage_emits_legacy_and_scoped_events() {
+        use std::sync::Mutex;
+        use tauri::Listener as _;
+
+        let app = tauri::test::mock_app();
+        let legacy: Arc<Mutex<Vec<String>>> = Arc::new(Mutex::new(Vec::new()));
+        let scoped: Arc<Mutex<Vec<serde_json::Value>>> = Arc::new(Mutex::new(Vec::new()));
+
+        let l_clone = Arc::clone(&legacy);
+        app.listen("transcription-progress", move |event| {
+            let val: String = serde_json::from_str(event.payload()).expect("string payload");
+            l_clone.lock().unwrap().push(val);
+        });
+        let s_clone = Arc::clone(&scoped);
+        app.listen("transcription-stage", move |event| {
+            let val: serde_json::Value =
+                serde_json::from_str(event.payload()).expect("json payload");
+            s_clone.lock().unwrap().push(val);
+        });
+
+        emit_transcription_stage(app.handle(), "rec-123", "transcribing");
+        emit_transcription_stage_only(app.handle(), "rec-123", "refining");
+
+        assert_eq!(*legacy.lock().unwrap(), vec!["transcribing"]);
+        let scoped_events = scoped.lock().unwrap().clone();
+        assert_eq!(scoped_events.len(), 2);
+        assert_eq!(
+            scoped_events[0],
+            serde_json::json!({"recordingId": "rec-123", "stage": "transcribing"})
+        );
+        assert_eq!(
+            scoped_events[1],
+            serde_json::json!({"recordingId": "rec-123", "stage": "refining"})
+        );
     }
 }

@@ -9,8 +9,8 @@ import { flushSync } from 'svelte';
 const mockAudio = vi.hoisted(() => ({
   state: {
     state: 'idle' as 'idle' | 'recording' | 'paused' | 'stopped',
-    waveformData: [0.5, 0.8] as number[],
   },
+  waveformData: [0.5, 0.8] as number[],
 }));
 
 vi.mock('../stores/audio.svelte', () => ({
@@ -60,7 +60,7 @@ describe('Waveform', () => {
 
   beforeEach(() => {
     mockAudio.state.state = 'idle';
-    mockAudio.state.waveformData = [0.5, 0.8];
+    mockAudio.waveformData = [0.5, 0.8];
     theme.set('dark');
 
     mockCtx = createMockContext();
@@ -133,5 +133,18 @@ describe('Waveform', () => {
     mockAudio.state.state = 'paused';
     render(Waveform);
     expect(mockCtx._fillStyles.at(-1)).toBe('#fcc419');
+  });
+
+  it('caches computed theme colors instead of calling getComputedStyle on every draw (#11-17)', () => {
+    render(Waveform);
+    const styleCallsOnMount = vi.mocked(window.getComputedStyle).mock.calls.length;
+    expect(styleCallsOnMount).toBe(1);
+
+    // Changing theme refreshes cached colors once.
+    cssVars['--bg-tertiary'] = '#f8f9fa';
+    flushSync(() => {
+      theme.set('light');
+    });
+    expect(vi.mocked(window.getComputedStyle).mock.calls.length).toBe(2);
   });
 });

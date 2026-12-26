@@ -227,10 +227,11 @@ pub(super) async fn run_producer_publish(
             }
         };
 
-        // 4. PreservationFailed → bounded process-owned retry memory. The
-        //    result is NEVER ignored: a capacity refusal is a loud error
-        //    (the reservation held by the producer should have prevented
-        //    it; if it nevertheless fires, operators must see it).
+        // 4. PreservationFailed → bounded process-owned retry memory ONLY for
+        //    retryable failures (#9.1). Terminal lifecycle refusals
+        //    ("not_active", "incarnation") can never be persisted to the
+        //    original recording and MUST NOT enter retry_drafts (where they
+        //    would deadlock Quit/Close/Restart or attach ghost drafts to Trash).
         if let ProducerPublishOutcome::PreservationFailed {
             job_id,
             recording_id,
@@ -240,35 +241,44 @@ pub(super) async fn run_producer_publish(
             error,
         } = &outcome
         {
-            match coordinator.store_retry_draft(
-                *job_id,
-                *recording_id,
-                *incarnation,
-                *field,
-                &start.doc_type,
-                &body,
-                &bound_metadata_json,
-                start.captured_target_generation,
-                &start.captured_inputs_json,
-                &start.provider_name,
-                &start.model_name,
-                conflict_reason,
-                error,
-            ) {
-                Ok(()) => {
-                    tracing::warn!(
-                        recording_id = %recording_id,
-                        job_id = %job_id,
-                        "producer output preserved in process retry memory"
-                    );
-                }
-                Err(capacity_err) => {
-                    tracing::error!(
-                        recording_id = %recording_id,
-                        job_id = %job_id,
-                        error = %capacity_err,
-                        "producer output could not be preserved: retry memory at capacity —                          resolve existing drafts and regenerate"
-                    );
+            if ProducerPublishOutcome::is_terminal_lifecycle_reason(conflict_reason) {
+                tracing::info!(
+                    recording_id = %recording_id,
+                    job_id = %job_id,
+                    conflict_reason = %conflict_reason,
+                    "skipping retry memory for terminal producer lifecycle refusal"
+                );
+            } else {
+                match coordinator.store_retry_draft(
+                    *job_id,
+                    *recording_id,
+                    *incarnation,
+                    *field,
+                    &start.doc_type,
+                    &body,
+                    &bound_metadata_json,
+                    start.captured_target_generation,
+                    &start.captured_inputs_json,
+                    &start.provider_name,
+                    &start.model_name,
+                    conflict_reason,
+                    error,
+                ) {
+                    Ok(()) => {
+                        tracing::warn!(
+                            recording_id = %recording_id,
+                            job_id = %job_id,
+                            "producer output preserved in process retry memory"
+                        );
+                    }
+                    Err(capacity_err) => {
+                        tracing::error!(
+                            recording_id = %recording_id,
+                            job_id = %job_id,
+                            error = %capacity_err,
+                            "producer output could not be preserved: retry memory at capacity —                              resolve existing drafts and regenerate"
+                        );
+                    }
                 }
             }
         }
@@ -329,14 +339,13 @@ pub(super) async fn run_generation_command(
     inner: impl std::future::Future<Output = AppResult<super::GenerationOutcome>>,
 ) -> AppResult<super::GenerationOutcome> {
     // Validate context size before emitting started (fail fast, consistent with SOAP).
-    if let Some(ctx) = context
-        && ctx.len() > MAX_CONTEXT_CHARS
-    {
-        return Err(AppError::InvalidInput(format!(
-            "Context too large: {} chars, limit is {}",
-            ctx.len(),
-            MAX_CONTEXT_CHARS
-        )));
+    if let Some(ctx) = context {
+        let char_count = ctx.chars().count();
+        if char_count > MAX_CONTEXT_CHARS {
+            return Err(AppError::InvalidInput(format!(
+                "Context too large: {char_count} chars, limit is {MAX_CONTEXT_CHARS}"
+            )));
+        }
     }
 
     let _ = app.emit(

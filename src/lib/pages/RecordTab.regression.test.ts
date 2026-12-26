@@ -15,7 +15,7 @@ const h = vi.hoisted(() => ({
   audioBusy: false,
   translationCaptureActive: false,
   startRecording: vi.fn(),
-  stop: vi.fn(async () => 'rec-1'),
+  stop: vi.fn(async (): Promise<string | null> => 'rec-1'),
   reset: vi.fn(),
   pipelineCurrent: null as null | {
     recordingId: string;
@@ -44,7 +44,11 @@ const h = vi.hoisted(() => ({
   },
   dialogOpen: vi.fn(async () => null as string | null),
   importAudioFile: vi.fn(async () => 'rec-uploaded-99'),
-  getRecording: vi.fn(async (_id: string) => ({
+  getRecording: vi.fn(async (_id: string): Promise<{
+    id: string;
+    soap_note: string;
+    metadata: Record<string, unknown> | null;
+  }> => ({
     id: 'rec-1',
     soap_note: 'Subjective: Follow-up visit.',
     metadata: null,
@@ -654,5 +658,177 @@ describe('RecordTab regressions (P1-34, P1-35)', () => {
     await vi.waitFor(() => expect(screen.getByText('Audio File Imported')).toBeTruthy());
     await vi.waitFor(() => expect(screen.getByRole('button', { name: 'Process Recording' })).toBeTruthy());
     expect(screen.getByRole('button', { name: /Upload Audio File/i })).toBeTruthy();
+  });
+
+  it('#11-1 (Critical PHI bleed): remounting RecordTab with Patient A selected and Patient B owned never hydrates Patient A PHI or submits it to Process/Retry/Regenerate', async () => {
+    h.selectedRecording = {
+      id: 'rec-patient-A',
+      metadata: {
+        context: 'Patient A confidential note',
+        patient_context: {
+          medications: ['Warfarin 5mg'],
+          allergies: ['Sulfa'],
+          conditions: ['Atrial Fibrillation'],
+        },
+      },
+    };
+    h.getRecording.mockImplementation(async (id: string) => ({
+      id,
+      soap_note: id === 'rec-patient-B' ? 'Patient B SOAP' : 'Patient A SOAP',
+      metadata:
+        id === 'rec-patient-B'
+          ? {
+              context: 'Patient B visit note',
+              patient_context: {
+                medications: ['Ibuprofen 200mg'],
+                allergies: [],
+                conditions: ['Ankle sprain'],
+              },
+            }
+          : null,
+    }));
+
+    // 1. Stopped Patient B encounter on RecordTab while Patient A is selected in RecordingsTab.
+    h.audioState = { state: 'stopped', lastRecordingId: 'rec-patient-B', lastRecordingHealth: null };
+    const v1 = render(RecordTab);
+    // Must never hydrate Patient A's PHI; hydrates Patient B's own metadata instead.
+    await vi.waitFor(() =>
+      expect((document.querySelector('#rt-conditions') as HTMLTextAreaElement).value).toBe('Ankle sprain'),
+    );
+    expect((document.querySelector('#rt-conditions') as HTMLTextAreaElement).value).not.toContain('Atrial Fibrillation');
+
+    await fireEvent.click(screen.getByRole('button', { name: /Process Recording/i }));
+    await vi.waitFor(() => expect(h.pipelineLaunch).toHaveBeenCalledTimes(1));
+    expect(h.pipelineLaunch).toHaveBeenCalledWith(
+      'rec-patient-B',
+      'Patient B visit note',
+      undefined,
+      expect.objectContaining({ medications: ['Ibuprofen 200mg'], conditions: ['Ankle sprain'] }),
+    );
+    v1.unmount();
+
+    // 2. Failed Patient B pipeline on RecordTab while Patient A is selected -> Retry submits Patient B only.
+    h.pipelineRetry.mockClear();
+    h.audioState = { state: 'idle', lastRecordingId: null, lastRecordingHealth: null };
+    h.pipelineCurrent = {
+      recordingId: 'rec-patient-B',
+      stage: 'failed',
+      error: 'unexpected error',
+      startedAt: Date.now() - 1000,
+      finishedAt: Date.now(),
+    };
+    const v2 = render(RecordTab);
+    await vi.waitFor(() =>
+      expect((document.querySelector('#rt-conditions') as HTMLTextAreaElement).value).toBe('Ankle sprain'),
+    );
+    await fireEvent.click(screen.getByRole('button', { name: 'Retry' }));
+    expect(h.pipelineRetry).toHaveBeenCalledWith(
+      'rec-patient-B',
+      'Patient B visit note',
+      undefined,
+      expect.objectContaining({ conditions: ['Ankle sprain'] }),
+    );
+    v2.unmount();
+
+    // 3. Completed Patient B pipeline while Patient A is selected -> Regenerate submits Patient B only.
+    h.generateSoap.mockClear();
+    h.pipelineCurrent = {
+      recordingId: 'rec-patient-B',
+      stage: 'completed',
+      startedAt: Date.now() - 1000,
+      finishedAt: Date.now(),
+    };
+    render(RecordTab);
+    await vi.waitFor(() =>
+      expect((document.querySelector('#rt-conditions') as HTMLTextAreaElement).value).toBe('Ankle sprain'),
+    );
+    await fireEvent.click(screen.getByRole('button', { name: /Regenerate/i }));
+    await vi.waitFor(() => expect(h.generateSoap).toHaveBeenCalledTimes(1));
+    expect(h.generateSoap).toHaveBeenCalledWith(
+      'rec-patient-B',
+      undefined,
+      'Patient B visit note',
+      expect.objectContaining({ conditions: ['Ankle sprain'] }),
+    );
+  });
+
+  it('#11-5: unmounting RecordTab mid-stop still runs auto_generate_soap and warns on silent recordings', async () => {
+    // 1. Auto-SOAP launches even when clinician navigates away during audio.stop() drain.
+    let resolveStop!: (id: string | null) => void;
+    h.autoGenerateSoap = true;
+    h.audioState = { state: 'recording', lastRecordingId: 'rec-mid-stop', lastRecordingHealth: null };
+    h.stop.mockImplementationOnce(() => new Promise<string | null>((r) => { resolveStop = r; }));
+
+    const view1 = render(RecordTab);
+    const conditions = document.querySelector('#rt-conditions') as HTMLTextAreaElement;
+    await fireEvent.input(conditions, { target: { value: 'Acute otitis media' } });
+    conditions.blur();
+
+    await fireEvent.keyDown(window, { code: 'Space' });
+    expect(h.stop).toHaveBeenCalledTimes(1);
+    view1.unmount();
+
+    resolveStop('rec-mid-stop');
+    await vi.waitFor(() => expect(h.pipelineLaunch).toHaveBeenCalledTimes(1));
+    expect(h.pipelineLaunch).toHaveBeenCalledWith(
+      'rec-mid-stop',
+      undefined,
+      undefined,
+      expect.objectContaining({ conditions: ['Acute otitis media'] }),
+    );
+
+    // 2. Silent stop while unmounted still surfaces a warning toast (never silently dropped).
+    h.toastAdd.mockClear();
+    h.autoGenerateSoap = false;
+    h.audioState = { state: 'recording', lastRecordingId: 'rec-silent-unmount', lastRecordingHealth: null };
+    h.checkAudioLevels.mockResolvedValueOnce({ rms: 0, is_silent: true });
+    h.stop.mockImplementationOnce(() => new Promise<string | null>((r) => { resolveStop = r; }));
+
+    const view2 = render(RecordTab);
+    await fireEvent.keyDown(window, { code: 'Space' });
+    view2.unmount();
+
+    resolveStop('rec-silent-unmount');
+    await vi.waitFor(() =>
+      expect(h.toastAdd).toHaveBeenCalledWith(
+        expect.objectContaining({
+          type: 'error',
+          recordingId: 'rec-silent-unmount',
+          message: expect.stringContaining('Silent recording detected'),
+        }),
+      ),
+    );
+  });
+
+  it('#11-11: Space shortcut ignores key-repeat, modifier keys (Ctrl/Alt/Meta), focused links, and active pipelines', async () => {
+    h.audioState = { state: 'idle', lastRecordingId: null, lastRecordingHealth: null };
+    render(RecordTab);
+
+    // Repeat event ignored.
+    await fireEvent.keyDown(window, { code: 'Space', repeat: true });
+    // Modifier combos ignored.
+    await fireEvent.keyDown(window, { code: 'Space', ctrlKey: true });
+    await fireEvent.keyDown(window, { code: 'Space', altKey: true });
+    await fireEvent.keyDown(window, { code: 'Space', metaKey: true });
+    // Link target ignored.
+    const link = document.createElement('a');
+    link.href = '#';
+    document.body.appendChild(link);
+    await fireEvent.keyDown(link, { code: 'Space', bubbles: true });
+    link.remove();
+
+    expect(h.startRecording).not.toHaveBeenCalled();
+
+    // Active pipeline in flight: Space must NOT start a new recording or clearCurrent().
+    h.audioState = { state: 'stopped', lastRecordingId: 'rec-running', lastRecordingHealth: null };
+    h.pipelineCurrent = {
+      recordingId: 'rec-running',
+      stage: 'transcribing',
+      startedAt: Date.now(),
+      finishedAt: null,
+    };
+    await fireEvent.keyDown(window, { code: 'Space' });
+    expect(h.startRecording).not.toHaveBeenCalled();
+    expect(h.pipelineClearCurrent).not.toHaveBeenCalled();
   });
 });

@@ -47,7 +47,7 @@ describe('AudioStore', () => {
   it('starts in idle state', () => {
     expect(audio.state.state).toBe('idle');
     expect(audio.state.elapsed).toBe(0);
-    expect(audio.state.waveformData).toEqual([]);
+    expect(audio.waveformData).toEqual([]);
     expect(audio.state.error).toBeNull();
   });
 
@@ -57,16 +57,19 @@ describe('AudioStore', () => {
     audio.reset();
     expect(audio.state.state).toBe('idle');
     expect(audio.state.elapsed).toBe(0);
-    expect(audio.state.waveformData).toEqual([]);
+    expect(audio.waveformData).toEqual([]);
   });
 
-  it('pushWaveform appends and caps at 256 samples', () => {
+  it('pushWaveform appends and caps at 256 samples without cloning audio.state (#11-17)', () => {
+    const stateBefore = audio.state;
     audio.pushWaveform([0.1, 0.2, 0.3]);
-    expect(audio.state.waveformData).toEqual([0.1, 0.2, 0.3]);
+    expect(audio.waveformData).toEqual([0.1, 0.2, 0.3]);
+    expect(audio.state).toBe(stateBefore);
     // Push more than 256 to test the cap
     const big = Array.from({ length: 300 }, (_, i) => i / 300);
     audio.pushWaveform(big);
-    expect(audio.state.waveformData.length).toBe(256);
+    expect(audio.waveformData.length).toBe(256);
+    expect(audio.state).toBe(stateBefore);
   });
 
   it('startRecording transitions to recording state', async () => {
@@ -135,7 +138,7 @@ describe('AudioStore', () => {
     audio.pushWaveform([0.5]);
     audio.destroy();
     // Should not throw; state unchanged by destroy (only internal cleanup)
-    expect(audio.state.waveformData).toEqual([0.5]);
+    expect(audio.waveformData).toEqual([0.5]);
   });
 
   it('rehydrate recovers a running orphan recording', async () => {

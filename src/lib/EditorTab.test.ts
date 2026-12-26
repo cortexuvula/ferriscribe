@@ -120,12 +120,6 @@ const mockRecordings = {
   syncPending: false,
   lastSyncedAt: null,
   lastSyncError: null,
-  protectFromRemoteUpdate: () => {
-    // no-op in mock
-  },
-  unprotectFromRemoteUpdate: () => {
-    // no-op in mock
-  },
   load: vi.fn(),
   loadMore: vi.fn(),
   search: vi.fn(),

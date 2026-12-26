@@ -29,7 +29,20 @@
   $effect(() => {
     void frontier;
     void selectedId;
-    if (inspection && !generatedDrafts.inspectionCurrent(inspection)) closePreview();
+    const currentMatching = matching;
+    if (inspection && !generatedDrafts.inspectionCurrent(inspection)) {
+      closePreview();
+      return;
+    }
+    if (
+      previewOpen &&
+      previewDraft &&
+      !currentMatching.some(
+        (d) => d.draftId === previewDraft?.draftId && d.jobId === previewDraft?.jobId,
+      )
+    ) {
+      closePreview();
+    }
   });
 
   let previewDraft = $state<DraftDetail | null>(null);
@@ -209,6 +222,13 @@
     markDraftBusy(d.jobId);
     try {
       await generatedDrafts.dismiss(d);
+      if (
+        previewDraft?.draftId === d.draftId ||
+        previewDraft?.jobId === d.jobId ||
+        inspection?.draftId === d.draftId
+      ) {
+        closePreview();
+      }
     } finally {
       unmarkDraftBusy(d.jobId);
     }

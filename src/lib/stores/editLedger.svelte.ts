@@ -77,13 +77,18 @@ export type LedgerOpState =
   | 'registration-failed';
 
 interface LedgerOp {
-  readonly envelope: EditOperationEnvelope;
-  /** Deep-frozen: history is immutable, changed values get NEW ops. */
+  /** Deep-frozen: history is immutable, changed values get NEW ops.
+   *  Superseded acknowledged ops have their plaintext `value` pruned to ''
+   *  (replacing the reference with a fresh frozen metadata envelope) to
+   *  bound PHI residency in heap memory. */
+  envelope: EditOperationEnvelope;
   state: LedgerOpState;
   /** Dirty-frontier token of the entry when this op was dispatched. */
   readonly tokenAtDispatch: number;
   receipt: EditReceiptWire | null;
   error: string | null;
+  /** False when the backend reported a non-retryable failure for this opId. */
+  retryable: boolean;
 }
 
 interface LedgerEntry {
@@ -214,6 +219,8 @@ class EditLedger {
   private frozenAttempt: string | null = null;
   private publications = new Map<string, EditTarget[]>();
   private releasedPublications = new Set<string>();
+  /** In-flight acknowledge calls keyed by operationId (dedupes concurrent retries). */
+  private acknowledgingOps = new Set<string>();
   /** Synchronous target-qualified input seal, installed BEFORE clean ACK. */
   sealPublication(nonce: string, targets: EditTarget[]): boolean {
     if (this.releasedPublications.has(nonce)) return false;
@@ -376,6 +383,23 @@ class EditLedger {
     return this.entryOf(target).ops.map((op) => op.state);
   }
 
+  /** True if an operation for the target's current dirtyToken is already in
+   *  flight (registering, registered, or saving) — prevents duplicate dispatch
+   *  when debounce timers or manual retries overlap. */
+  hasInFlightForCurrentToken(target: EditTarget): boolean {
+    const entry = this.entries.get(this.safeKeyOf(target));
+    if (!entry) return false;
+    return entry.ops.some(
+      (op) => op.tokenAtDispatch === entry.dirtyToken && INFLIGHT_STATES.has(op.state),
+    );
+  }
+
+  /** Whether a failed operation is marked retryable with the same operationId. */
+  isOpRetryable(target: EditTarget, operationId: string): boolean {
+    const op = this.entryOf(target).ops.find((o) => o.envelope.operationId === operationId);
+    return op ? op.retryable : false;
+  }
+
   /** Frozen (immutable) view of one operation's envelope. */
   envelopeOf(target: EditTarget, operationId: string): Readonly<EditOperationEnvelope> | null {
     return this.entryOf(target).ops.find((op) => op.envelope.operationId === operationId)?.envelope ?? null;
@@ -406,8 +430,16 @@ class EditLedger {
     if (this.frozenAttempt !== null) {
       throw new Error(`editLedger: dispatch frozen by closing attempt ${this.frozenAttempt}`);
     }
+    if (this.publicationSealed(target)) {
+      throw new Error('editLedger: dispatch sealed by active publication');
+    }
     const entry = this.entryOf(target);
-    if (entry.latestValue !== value) this.acceptInput(target, value);
+    if (entry.latestValue !== value) {
+      const admitted = this.acceptInput(target, value);
+      if (typeof admitted !== 'number') {
+        throw new Error(`editLedger: input refused (${admitted.reason})`);
+      }
+    }
     const envelope: EditOperationEnvelope = deepFreeze({
       operationId: crypto.randomUUID(),
       appEpoch: this.requireSession().appEpoch,
@@ -421,7 +453,14 @@ class EditLedger {
     });
     validateEditOperationEnvelope(envelope);
     const tokenAtDispatch = entry.dirtyToken;
-    const op: LedgerOp = { envelope, state: 'registering', tokenAtDispatch, receipt: null, error: null };
+    const op: LedgerOp = {
+      envelope,
+      state: 'registering',
+      tokenAtDispatch,
+      receipt: null,
+      error: null,
+      retryable: true,
+    };
     entry.ops.push(op);
     entry.nextSequence = nextDecimal(entry.nextSequence);
     this.notify();
@@ -486,7 +525,7 @@ class EditLedger {
         if (BigInt(result.receipt.resultGeneration) > BigInt(entry.baseGeneration)) {
           entry.baseGeneration = result.receipt.resultGeneration;
         }
-        await this.runAcknowledge(op);
+        await this.runAcknowledge(entry, op);
         return;
       }
       case 'stale':
@@ -504,6 +543,7 @@ class EditLedger {
         return;
       case 'failed':
         op.state = 'failed';
+        op.retryable = result.retryable;
         op.error = result.reason;
         return;
     }
@@ -512,14 +552,37 @@ class EditLedger {
     }
   }
 
-  private async runAcknowledge(op: LedgerOp): Promise<void> {
+  /** Prune plaintext PHI from superseded historical acknowledged ops on
+   *  `entry`, keeping metadata (operationId, sequence, expectedGeneration)
+   *  intact and frozen while releasing prior full-document strings for GC. */
+  private pruneSupersededAcknowledgedPlaintext(entry: LedgerEntry, newestAcked: LedgerOp): void {
+    const newestSeq = BigInt(newestAcked.envelope.sequence);
+    for (const older of entry.ops) {
+      if (
+        older !== newestAcked &&
+        older.state === 'acknowledged' &&
+        BigInt(older.envelope.sequence) < newestSeq &&
+        older.envelope.value !== ''
+      ) {
+        older.envelope = deepFreeze({ ...older.envelope, value: '' });
+      }
+    }
+  }
+
+  private async runAcknowledge(entry: LedgerEntry, op: LedgerOp): Promise<void> {
+    if (op.state === 'acknowledged') return;
+    const opId = op.envelope.operationId;
+    if (this.acknowledgingOps.has(opId)) return;
+    this.acknowledgingOps.add(opId);
     try {
       await acknowledgeEditOperation(op.envelope);
       op.state = 'acknowledged';
+      this.pruneSupersededAcknowledgedPlaintext(entry, op);
     } catch (err) {
       // Durable but unacknowledged: stays 'applied', retryable.
       op.error = err instanceof Error ? err.message : String(err);
     } finally {
+      this.acknowledgingOps.delete(opId);
       this.notify();
     }
   }
@@ -529,7 +592,7 @@ class EditLedger {
     const entry = this.entryOf(target);
     const op = [...entry.ops].reverse().find((o) => o.state === 'applied');
     if (!op) throw new Error('editLedger: no applied-unacknowledged operation to acknowledge');
-    await this.runAcknowledge(op);
+    await this.runAcknowledge(entry, op);
   }
 
   /**
@@ -541,6 +604,9 @@ class EditLedger {
     const op = entry.ops.find((o) => o.envelope.operationId === operationId);
     if (!op) throw new Error(`editLedger: unknown operation ${operationId}`);
     if (op.state === 'acknowledged') return;
+    if (op.state === 'failed' && !op.retryable) {
+      throw new Error(`editLedger: operation ${operationId} failed permanently and is not retryable`);
+    }
     await this.runSave(entry, op);
   }
 
@@ -703,6 +769,7 @@ class EditLedger {
     this.entries = new Map();
     this.publications.clear();
     this.releasedPublications.clear();
+    this.acknowledgingOps.clear();
     this.frozenAttempt = null;
     this.notify();
   }

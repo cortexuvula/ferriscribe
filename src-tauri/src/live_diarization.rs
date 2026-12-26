@@ -52,17 +52,59 @@ struct ActiveWorker {
     handle: thread::JoinHandle<Option<LiveDiarizationSession>>,
 }
 
+enum WorkerState {
+    Idle,
+    Running(ActiveWorker),
+    Finishing {
+        generation: u64,
+        cancel: CancellationToken,
+    },
+}
+
+struct ManagerState {
+    worker: WorkerState,
+    generation: u64,
+}
+
 struct CachedResult {
     recording_id: Uuid,
     precomputed: PrecomputedDiarization,
     inserted_at: Instant,
 }
 
+struct CacheState {
+    entries: VecDeque<CachedResult>,
+    shut_down: bool,
+}
+
+/// Drop guard that transitions `WorkerState::Finishing` back to `Idle` on every
+/// exit path from `finish_and_store` (success, early return, error, or panic),
+/// matched by `generation` so it never clobbers a newer worker.
+struct FinishStateGuard<'a> {
+    state: &'a Mutex<ManagerState>,
+    generation: u64,
+}
+
+impl Drop for FinishStateGuard<'_> {
+    fn drop(&mut self) {
+        let mut guard = self
+            .state
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        if matches!(
+            guard.worker,
+            WorkerState::Finishing { generation, .. } if generation == self.generation
+        ) {
+            guard.worker = WorkerState::Idle;
+        }
+    }
+}
+
 /// Manages the single live streaming diarization background worker and a
 /// bounded, TTL-expiring cache of precomputed results keyed by recording UUID.
 pub struct LiveDiarizationManager {
-    active: Mutex<Option<ActiveWorker>>,
-    cache: Mutex<VecDeque<CachedResult>>,
+    state: Mutex<ManagerState>,
+    cache: Mutex<CacheState>,
     ttl: Duration,
 }
 
@@ -81,8 +123,14 @@ impl LiveDiarizationManager {
     /// Create a manager with a custom cache TTL (used by unit tests).
     pub(crate) fn with_ttl(ttl: Duration) -> Self {
         Self {
-            active: Mutex::new(None),
-            cache: Mutex::new(VecDeque::with_capacity(MAX_CACHED_RESULTS)),
+            state: Mutex::new(ManagerState {
+                worker: WorkerState::Idle,
+                generation: 0,
+            }),
+            cache: Mutex::new(CacheState {
+                entries: VecDeque::with_capacity(MAX_CACHED_RESULTS),
+                shut_down: false,
+            }),
             ttl,
         }
     }
@@ -90,9 +138,9 @@ impl LiveDiarizationManager {
     /// Start a background streaming diarization worker for a live recording.
     ///
     /// Returns `Some(SyncSender<Vec<f32>>)` to attach to
-    /// `CaptureHandle::set_audio_tap`, or `None` cleanly if no diarization
-    /// models are installed or session initialization fails. Never fails or
-    /// blocks recording startup.
+    /// `CaptureHandle::set_audio_tap`, or `None` cleanly if the manager has
+    /// shut down, no diarization models are installed, or session initialization
+    /// fails. Never fails or blocks recording startup.
     pub fn start(
         &self,
         sample_rate: u32,
@@ -100,6 +148,15 @@ impl LiveDiarizationManager {
         models_dir: PathBuf,
         max_speakers: Option<usize>,
     ) -> Option<mpsc::SyncSender<Vec<f32>>> {
+        if self
+            .cache
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .shut_down
+        {
+            return None;
+        }
+
         // Defensive hygiene: cancel and join any lingering previous worker so
         // at most one streaming diarization thread ever exists.
         self.cancel();
@@ -134,11 +191,26 @@ impl LiveDiarizationManager {
 
         match spawn_res {
             Ok(handle) => {
-                let mut active = self
-                    .active
+                // Re-check shutdown after spawn so a concurrent quit cancels
+                // the freshly spawned worker immediately.
+                if self
+                    .cache
+                    .lock()
+                    .unwrap_or_else(|poisoned| poisoned.into_inner())
+                    .shut_down
+                {
+                    cancel.cancel();
+                    if let Ok(Some(mut s)) = handle.join() {
+                        s.cancel();
+                    }
+                    return None;
+                }
+                let mut state = self
+                    .state
                     .lock()
                     .unwrap_or_else(|poisoned| poisoned.into_inner());
-                *active = Some(ActiveWorker { cancel, handle });
+                state.generation = state.generation.wrapping_add(1);
+                state.worker = WorkerState::Running(ActiveWorker { cancel, handle });
                 tracing::debug!(
                     engine,
                     sample_rate,
@@ -161,19 +233,57 @@ impl LiveDiarizationManager {
     /// final clustering, and cache the resulting [`PrecomputedDiarization`]
     /// under `recording_id`.
     ///
+    /// Keeps the worker's [`CancellationToken`] registered under
+    /// [`WorkerState::Finishing`] so a concurrent `cancel()` or `shutdown()`
+    /// aborts in-flight finalization and prevents post-shutdown cache insertion.
+    /// When `dropped_chunks > 0`, cancels the worker *before* joining so queued
+    /// PCM chunks are immediately drained and zeroized without running ONNX.
+    ///
     /// Intended to be called from `tokio::task::spawn_blocking`.
     pub fn finish_and_store(&self, recording_id: Uuid, dropped_chunks: usize) {
-        let worker = {
-            let mut active = self
-                .active
+        let (worker, generation) = {
+            let mut state = self
+                .state
                 .lock()
                 .unwrap_or_else(|poisoned| poisoned.into_inner());
-            active.take()
+            let prev = std::mem::replace(&mut state.worker, WorkerState::Idle);
+            match prev {
+                WorkerState::Running(worker) => {
+                    state.generation = state.generation.wrapping_add(1);
+                    let generation = state.generation;
+                    state.worker = WorkerState::Finishing {
+                        generation,
+                        cancel: worker.cancel.clone(),
+                    };
+                    (worker, generation)
+                }
+                other => {
+                    state.worker = other;
+                    return;
+                }
+            }
         };
 
-        let Some(worker) = worker else {
-            return;
+        let _finish_guard = FinishStateGuard {
+            state: &self.state,
+            generation,
         };
+
+        // Fast-path discard: if capture dropped audio-tap chunks, cancel the
+        // worker BEFORE joining so up to 64 queued PCM chunks are immediately
+        // drained and zeroized without burning ONNX inference.
+        if dropped_chunks > 0 {
+            worker.cancel.cancel();
+            if let Ok(Some(mut session)) = worker.handle.join() {
+                session.cancel();
+            }
+            tracing::debug!(
+                %recording_id,
+                dropped_chunks,
+                "Live diarization cancelled before join due to dropped chunks; falling back to offline"
+            );
+            return;
+        }
 
         let session = match worker.handle.join() {
             Ok(Some(session)) => session,
@@ -187,23 +297,28 @@ impl LiveDiarizationManager {
             }
         };
 
-        let mut session = session;
-        if dropped_chunks > 0 {
-            session.note_dropped_chunks(dropped_chunks);
+        if worker.cancel.is_cancelled() {
+            let mut session = session;
+            session.cancel();
+            return;
         }
 
         match session.finish(Some(&worker.cancel)) {
             Ok(StreamingDiarizationOutcome::Ready(out)) => {
+                if worker.cancel.is_cancelled() {
+                    return;
+                }
                 let engine = out.engine;
                 let turns_count = out.turns.len();
                 let precomputed = out.to_precomputed();
-                self.insert_cached(recording_id, precomputed);
-                tracing::debug!(
-                    %recording_id,
-                    engine,
-                    turns = turns_count,
-                    "Live diarization precomputed result cached"
-                );
+                if self.insert_cached(recording_id, precomputed) {
+                    tracing::debug!(
+                        %recording_id,
+                        engine,
+                        turns = turns_count,
+                        "Live diarization precomputed result cached"
+                    );
+                }
             }
             Ok(StreamingDiarizationOutcome::FallbackNeeded(reason)) => {
                 tracing::debug!(
@@ -222,18 +337,28 @@ impl LiveDiarizationManager {
         }
     }
 
-    /// Cancel any active worker, wait for it to exit, and zeroize its in-RAM
-    /// PCM buffers immediately.
+    /// Cancel any active or finishing worker, wait for a running worker to
+    /// exit, and zeroize its in-RAM PCM buffers immediately.
     pub fn cancel(&self) {
-        let worker = {
-            let mut active = self
-                .active
+        let taken = {
+            let mut state = self
+                .state
                 .lock()
                 .unwrap_or_else(|poisoned| poisoned.into_inner());
-            active.take()
+            match std::mem::replace(&mut state.worker, WorkerState::Idle) {
+                WorkerState::Idle => None,
+                WorkerState::Running(worker) => Some(worker),
+                WorkerState::Finishing { generation, cancel } => {
+                    cancel.cancel();
+                    // Keep `Finishing` registered until `FinishStateGuard`
+                    // drops so repeated `cancel()` calls remain idempotent.
+                    state.worker = WorkerState::Finishing { generation, cancel };
+                    None
+                }
+            }
         };
 
-        if let Some(worker) = worker {
+        if let Some(worker) = taken {
             worker.cancel.cancel();
             if let Ok(Some(mut session)) = worker.handle.join() {
                 session.cancel();
@@ -242,15 +367,19 @@ impl LiveDiarizationManager {
         }
     }
 
-    /// Cancel any active worker and drop all cached results (used on app quit /
-    /// drop).
+    /// Mark the manager shut down, clear all cached results (preventing any
+    /// subsequent post-shutdown cache insertion), and cancel any running or
+    /// finishing worker (used on app quit / drop).
     pub fn shutdown(&self) {
+        {
+            let mut cache = self
+                .cache
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            cache.shut_down = true;
+            cache.entries.clear();
+        }
         self.cancel();
-        let mut cache = self
-            .cache
-            .lock()
-            .unwrap_or_else(|poisoned| poisoned.into_inner());
-        cache.clear();
     }
 
     /// Consume and remove a cached [`PrecomputedDiarization`] for
@@ -261,31 +390,47 @@ impl LiveDiarizationManager {
             .cache
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner());
-        prune_expired(&mut cache, now, self.ttl);
-        let pos = cache.iter().position(|e| &e.recording_id == recording_id)?;
-        cache.remove(pos).map(|e| e.precomputed)
+        prune_expired(&mut cache.entries, now, self.ttl);
+        let pos = cache
+            .entries
+            .iter()
+            .position(|e| &e.recording_id == recording_id)?;
+        cache.entries.remove(pos).map(|e| e.precomputed)
     }
 
     /// Insert a precomputed result into the bounded cache, evicting expired
-    /// entries and (if still at capacity) the oldest entry.
-    pub(crate) fn insert_cached(&self, recording_id: Uuid, precomputed: PrecomputedDiarization) {
+    /// entries and (if still at capacity) the oldest entry. Returns `false`
+    /// without inserting if [`Self::shutdown`] has already been called.
+    pub(crate) fn insert_cached(
+        &self,
+        recording_id: Uuid,
+        precomputed: PrecomputedDiarization,
+    ) -> bool {
         let now = Instant::now();
         let mut cache = self
             .cache
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner());
-        prune_expired(&mut cache, now, self.ttl);
-        if let Some(pos) = cache.iter().position(|e| e.recording_id == recording_id) {
-            cache.remove(pos);
+        if cache.shut_down {
+            return false;
         }
-        while cache.len() >= MAX_CACHED_RESULTS {
-            cache.pop_front();
+        prune_expired(&mut cache.entries, now, self.ttl);
+        if let Some(pos) = cache
+            .entries
+            .iter()
+            .position(|e| e.recording_id == recording_id)
+        {
+            cache.entries.remove(pos);
         }
-        cache.push_back(CachedResult {
+        while cache.entries.len() >= MAX_CACHED_RESULTS {
+            cache.entries.pop_front();
+        }
+        cache.entries.push_back(CachedResult {
             recording_id,
             precomputed,
             inserted_at: now,
         });
+        true
     }
 
     #[cfg(test)]
@@ -293,15 +438,19 @@ impl LiveDiarizationManager {
         self.cache
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .entries
             .len()
     }
 
     #[cfg(test)]
     fn has_active_worker(&self) -> bool {
-        self.active
-            .lock()
-            .unwrap_or_else(|poisoned| poisoned.into_inner())
-            .is_some()
+        !matches!(
+            self.state
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner())
+                .worker,
+            WorkerState::Idle
+        )
     }
 }
 
@@ -548,5 +697,70 @@ mod tests {
         assert_eq!(drain_and_zeroize_rx(&rx), 5);
         assert!(rx.try_recv().is_err(), "channel must be completely drained");
         drop(tx);
+    }
+
+    #[test]
+    fn shutdown_cancels_in_flight_finishing_token_and_blocks_post_shutdown_cache_inserts() {
+        let mgr = LiveDiarizationManager::new();
+        let token = CancellationToken::new();
+        {
+            let mut state = mgr.state.lock().unwrap();
+            state.generation = 1;
+            state.worker = WorkerState::Finishing {
+                generation: 1,
+                cancel: token.clone(),
+            };
+        }
+        assert!(mgr.has_active_worker());
+        assert!(!token.is_cancelled());
+
+        // Calling `cancel()` during `Finishing` must fire the in-flight token.
+        mgr.cancel();
+        assert!(
+            token.is_cancelled(),
+            "cancel() must cancel in-flight Finishing token"
+        );
+
+        // Calling `shutdown()` must clear cache and block any subsequent `insert_cached`.
+        let id = Uuid::new_v4();
+        assert!(mgr.insert_cached(id, sample_precomputed("community-1", 0)));
+        assert_eq!(mgr.cache_len(), 1);
+
+        mgr.shutdown();
+        assert_eq!(mgr.cache_len(), 0);
+        assert!(
+            !mgr.insert_cached(Uuid::new_v4(), sample_precomputed("community-1", 1)),
+            "insert_cached must reject entries after shutdown()"
+        );
+        assert_eq!(mgr.cache_len(), 0);
+    }
+
+    #[test]
+    fn finish_with_dropped_chunks_cancels_worker_before_join_even_while_sender_is_held() {
+        let tmp = tempfile::tempdir().unwrap();
+        for model in stt_models::available_pyannote_models(tmp.path()) {
+            let path = stt_models::pyannote_model_path(tmp.path(), &model.filename);
+            std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+            let f = std::fs::File::create(&path).unwrap();
+            f.set_len(model.size_bytes).unwrap();
+        }
+
+        let mgr = LiveDiarizationManager::new();
+        let tx = mgr
+            .start(16_000, 1, tmp.path().to_path_buf(), None)
+            .expect("worker should start");
+        tx.send(vec![0.05_f32; 320]).unwrap();
+        // Deliberately keep `tx` alive! If `finish_and_store` joined BEFORE
+        // cancelling `worker.cancel`, it would deadlock waiting on `tx` to drop
+        // (and drain queued chunks through ONNX). Cancelling before join returns
+        // promptly and drops the receiver.
+        let id = Uuid::new_v4();
+        mgr.finish_and_store(id, 3);
+        assert!(!mgr.has_active_worker());
+        assert!(mgr.take_precomputed(&id).is_none());
+        assert!(
+            tx.try_send(vec![0.0_f32; 16]).is_err(),
+            "worker must have exited and dropped rx after pre-join cancel"
+        );
     }
 }

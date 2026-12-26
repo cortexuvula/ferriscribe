@@ -1,6 +1,7 @@
 <script lang="ts">
   import { pushOverlay, isTopmostOverlay, trapTabWithin } from '../stores/overlay';
   import { recordings } from '../stores/recordings.svelte';
+  import { editorFrontier } from '../stores/editorFrontier';
   import { settings } from '../stores/settings.svelte';
 
   /// Move-by-date-range (Active list): ONE dialog — two native date
@@ -33,6 +34,10 @@
   let previewRequestId = 0;
 
   const retentionDays = $derived(settings.trashRetentionDays);
+  const hasUnsavedDrafts = $derived.by(() => {
+    void $editorFrontier;
+    return editorFrontier.hasAnyDraft();
+  });
 
   let root: HTMLElement | undefined = $state();
   let unregister: (() => void) | null = null;
@@ -255,6 +260,11 @@
               After that, cleanup permanently deletes their audio, transcripts, SOAP
               notes and generated documents.
             </p>
+            {#if hasUnsavedDrafts}
+              <p class="move-error" role="status">
+                Warning: unsaved edits on recordings in this range will be discarded if moved to Trash.
+              </p>
+            {/if}
           {/if}
         {:else if phase === 'deleting'}
           <p class="move-preview">Moving…</p>

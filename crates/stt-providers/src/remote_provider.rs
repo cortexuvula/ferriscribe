@@ -180,12 +180,15 @@ impl UrlCache {
         let mut entry = None;
         let url = endpoint::current_base_url(endpoint, fallback, &mut entry).await?;
 
-        // Only populate the cache if no explicit `clear()` occurred while we
-        // were probing.
-        if let Some(entry) = entry
-            && self.epoch.load(Ordering::Acquire) == start_epoch
-        {
-            *self.slot.lock().await = Some((destination, entry));
+        // Only populate the cache if no explicit `clear()` or `invalidate_url()`
+        // occurred while we were probing. Check `epoch` INSIDE the slot lock so
+        // a concurrent `invalidate_url` cannot interleave between the check and
+        // the write.
+        if let Some(entry) = entry {
+            let mut guard = self.slot.lock().await;
+            if self.epoch.load(Ordering::Acquire) == start_epoch {
+                *guard = Some((destination, entry));
+            }
         }
         Ok(url)
     }
@@ -353,13 +356,15 @@ impl RemoteSttProvider {
         let host = if host.is_empty() { "localhost" } else { host };
         let base_url = http_url(host, port);
         let client = build_http_client()?;
-        // Prefer the endpoint's own bearer if present, falling back to the
-        // caller-supplied `api_key`. Keep `static_api_key` so clearing the
-        // endpoint via `set_endpoint(None, ...)` restores static-server auth.
-        let effective_api_key = ep
-            .as_ref()
-            .and_then(|e| e.bearer.clone())
-            .or_else(|| api_key.clone());
+        // Match `set_endpoint` and the `static_api_key` invariant: when a
+        // `RemoteEndpoint` is configured, use its own `bearer` exclusively
+        // (never leak a custom server's `static_api_key` to an unrelated
+        // endpoint whose `bearer` is `None`). Fall back to `api_key` only when
+        // `ep` is `None`.
+        let effective_api_key = match ep.as_ref() {
+            Some(e) => e.bearer.clone(),
+            None => api_key.clone(),
+        };
         Ok(Self {
             client,
             #[cfg(test)]
@@ -576,6 +581,7 @@ impl BoundRemote {
         base_url: &str,
         wav_bytes: Vec<u8>,
         language: Option<&str>,
+        decode: client::RemoteDecodeOptions,
         cancel: &CancellationToken,
     ) -> AppResult<client::VerboseJson> {
         client::post_audio(
@@ -586,6 +592,7 @@ impl BoundRemote {
             self.route.engine,
             wav_bytes,
             language,
+            decode,
             cancel,
         )
         .await
@@ -633,6 +640,9 @@ impl BoundRemote {
                 if cancel_prep.is_cancelled() {
                     return None;
                 }
+                if audio_16k_raw.is_empty() {
+                    return Some((Vec::new(), Vec::new()));
+                }
                 // Boost quiet input first so low-level loopback recordings
                 // clear the silence gate and preserve i16 dynamic range.
                 let gain = audio_prep::boost_quiet_audio(&mut audio_16k_raw);
@@ -647,6 +657,9 @@ impl BoundRemote {
                 if cancel_prep.is_cancelled() {
                     return None;
                 }
+                if audio_16k.is_empty() {
+                    return Some((Vec::new(), Vec::new()));
+                }
                 let samples_i16 = audio_prep::f32_to_i16(&audio_16k);
                 let wav_bytes = audio_prep::write_pcm16_wav_bytes(&samples_i16, TARGET_SAMPLE_RATE);
                 Some((wav_bytes, audio_16k))
@@ -660,6 +673,30 @@ impl BoundRemote {
         // the blocking pool finished.
         if cancel.is_cancelled() {
             return Err(AppError::Cancelled);
+        }
+
+        // Short-circuit empty/corrupt-header audio before sending a 44-byte
+        // empty WAV over HTTP or invoking local diarization.
+        if audio_16k.is_empty() {
+            info!("Skipping remote STT upload: preprocessed audio buffer is empty");
+            return Ok(Transcript {
+                text: String::new(),
+                segments: Vec::new(),
+                language: config.language,
+                duration_seconds: Some(duration),
+                provider: "remote".to_owned(),
+                metadata: serde_json::json!({
+                    "server": resolved_server,
+                    "model": self.model,
+                    "stt_engine": Option::<String>::None,
+                    "word_alignment_complete": false,
+                    "diarization": false,
+                    "diarization_engine": Option::<&str>::None,
+                    "diarization_raw": Option::<serde_json::Value>::None,
+                    "diarization_attempted": false,
+                    "diarization_failed": Option::<&str>::None,
+                }),
+            });
         }
 
         // Stage 2 + Stage 3 IN PARALLEL via `tokio::join!`:
@@ -681,12 +718,17 @@ impl BoundRemote {
         let diar_cancel = cancel.child_token();
         let diar_cancel_on_post_err = diar_cancel.clone();
 
+        let decode_opts = client::RemoteDecodeOptions {
+            best_of: config.best_of,
+            no_context: config.no_context,
+        };
         let post_fut = async {
             let res = self
                 .post_audio(
                     &resolved_server,
                     wav_bytes,
                     config.language.as_deref(),
+                    decode_opts,
                     &cancel,
                 )
                 .await;
@@ -2804,5 +2846,134 @@ mod offline_tests {
         assert_eq!(transcript.segments.len(), 2);
         assert_eq!(transcript.segments[0].speaker.as_deref(), Some("Speaker 1"));
         assert_eq!(transcript.segments[1].speaker.as_deref(), Some("Speaker 2"));
+    }
+
+    #[tokio::test]
+    async fn new_with_endpoint_never_leaks_static_api_key_when_ep_bearer_is_none() {
+        let ep_server = MockServer::start().await;
+        // Reject any request carrying Authorization to the bearer-less endpoint.
+        Mock::given(method("POST"))
+            .and(path("/v1/audio/transcriptions"))
+            .and(wiremock::matchers::header_exists("Authorization"))
+            .respond_with(ResponseTemplate::new(401))
+            .expect(0)
+            .mount(&ep_server)
+            .await;
+        Mock::given(method("POST"))
+            .and(path("/v1/audio/transcriptions"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(verbose_body()))
+            .expect(1)
+            .mount(&ep_server)
+            .await;
+
+        let static_server = MockServer::start().await;
+        Mock::given(method("POST"))
+            .and(path("/v1/audio/transcriptions"))
+            .and(wiremock::matchers::header(
+                "Authorization",
+                "Bearer custom-static-secret",
+            ))
+            .respond_with(ResponseTemplate::new(200).set_body_json(verbose_body()))
+            .expect(1)
+            .mount(&static_server)
+            .await;
+
+        let ep_port = ep_server.address().port();
+        let static_port = static_server.address().port();
+        let provider = RemoteSttProvider::new_with_endpoint(
+            "127.0.0.1",
+            static_port,
+            "whisper-1",
+            false,
+            Some("custom-static-secret".to_string()),
+            PathBuf::from("/nonexistent/seg.onnx"),
+            PathBuf::from("/nonexistent/emb.onnx"),
+            Some(RemoteEndpoint {
+                lan: Some("127.0.0.1".to_string()),
+                tailscale: None,
+                port: ep_port,
+                bearer: None,
+            }),
+        )
+        .expect("build provider");
+
+        // Request to bearer-less RemoteEndpoint must NOT send static_api_key.
+        provider
+            .transcribe(
+                dummy_audio(),
+                SttConfig::default(),
+                CancellationToken::new(),
+            )
+            .await
+            .expect("bearer-less endpoint must not receive static_api_key");
+
+        // Clearing endpoint back to None restores static_api_key for base_url.
+        provider
+            .set_endpoint(None, None, false)
+            .await
+            .expect("clear endpoint");
+        provider
+            .transcribe(
+                dummy_audio(),
+                SttConfig::default(),
+                CancellationToken::new(),
+            )
+            .await
+            .expect("cleared endpoint must restore static_api_key");
+    }
+
+    #[tokio::test]
+    async fn remote_provider_forwards_retry_decode_options_and_short_circuits_empty_audio() {
+        let server = MockServer::start().await;
+        Mock::given(method("POST"))
+            .and(path("/v1/audio/transcriptions"))
+            .and(|req: &wiremock::Request| {
+                // Multipart body contains binary WAV bytes, so inspect via lossy UTF-8.
+                let body = String::from_utf8_lossy(&req.body);
+                body.contains("name=\"best_of\"\r\n\r\n5\r\n")
+                    && body.contains("name=\"condition_on_previous_text\"\r\n\r\ntrue\r\n")
+                    && body.contains("name=\"temperature\"\r\n\r\n0.2\r\n")
+            })
+            .respond_with(ResponseTemplate::new(200).set_body_json(verbose_body()))
+            .expect(1)
+            .mount(&server)
+            .await;
+
+        let provider = provider_at(&server.uri(), None);
+
+        // Empty and 0-sample-rate audio must short-circuit with zero HTTP requests.
+        for empty in [
+            AudioData {
+                samples: vec![],
+                sample_rate: 16_000,
+                channels: 1,
+            },
+            AudioData {
+                samples: vec![0.5; 512],
+                sample_rate: 0,
+                channels: 1,
+            },
+        ] {
+            let t = provider
+                .transcribe(empty, SttConfig::default(), CancellationToken::new())
+                .await
+                .expect("empty audio short-circuits cleanly");
+            assert!(t.text.is_empty());
+            assert!(t.segments.is_empty());
+        }
+
+        // Real audio with retry decode options reaches server exactly once.
+        provider
+            .transcribe(
+                dummy_audio(),
+                SttConfig {
+                    best_of: Some(5),
+                    no_context: Some(false),
+                    ..Default::default()
+                },
+                CancellationToken::new(),
+            )
+            .await
+            .expect("retry decode options forwarded");
     }
 }

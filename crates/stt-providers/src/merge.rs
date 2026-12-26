@@ -127,6 +127,10 @@ pub struct WordAlignmentStats {
     pub total_words: usize,
     /// Number of unmatched text gap spans interpolated/attached.
     pub gap_spans: usize,
+    /// Number of alphanumeric characters inside directly anchored spans.
+    pub matched_alnum: usize,
+    /// Total number of alphanumeric characters in the source transcript text.
+    pub total_alnum: usize,
 }
 
 impl WordAlignmentStats {
@@ -142,9 +146,23 @@ impl WordAlignmentStats {
         }
     }
 
-    /// Returns `true` when [`coverage`](Self::coverage) meets or exceeds `min_coverage`.
+    /// Fraction of source transcript alphanumeric characters covered by directly
+    /// anchored words in `[0.0, 1.0]`.
+    ///
+    /// Returns `1.0` when `total_alnum == 0` (empty or punctuation-only text).
+    pub fn text_coverage(&self) -> f64 {
+        if self.total_alnum == 0 {
+            1.0
+        } else {
+            self.matched_alnum as f64 / self.total_alnum as f64
+        }
+    }
+
+    /// Returns `true` when BOTH word [`coverage`](Self::coverage) AND
+    /// alphanumeric [`text_coverage`](Self::text_coverage) meet or exceed
+    /// `min_coverage`.
     pub fn meets_threshold(&self, min_coverage: f64) -> bool {
-        self.coverage() >= min_coverage
+        self.coverage() >= min_coverage && self.text_coverage() >= min_coverage
     }
 }
 
@@ -312,14 +330,9 @@ impl TurnSweeper {
 
         let total_overlap: f64 = self.overlap_scratch.iter().map(|(_, v)| *v).sum();
         if range_len > 0.0 {
-            // For normal segments (> 10ms), require at least MIN_OVERLAP_S total
-            // overlap. For very short words (<= 10ms), require covering at least
-            // half the word so enclosed short words aren't dropped to `None`.
-            let min_required = if range_len <= MIN_OVERLAP_S {
-                range_len * 0.5
-            } else {
-                MIN_OVERLAP_S
-            };
+            // Smooth continuous floor: require at least half the word up to
+            // `MIN_OVERLAP_S` (10 ms), eliminating the discontinuity at 10 ms.
+            let min_required = (range_len * 0.5).min(MIN_OVERLAP_S);
             if total_overlap < min_required {
                 return OverlapOutcome::NoOverlap;
             }
@@ -616,9 +629,13 @@ pub fn word_spans_graceful(text: &str, words: &[WhisperSegment]) -> GracefulAlig
                 matched_words: 0,
                 total_words: words.len(),
                 gap_spans: 0,
+                matched_alnum: 0,
+                total_alnum: 0,
             },
         };
     }
+
+    let total_alnum = count_alnum_chars(text);
 
     if words.is_empty() {
         return GracefulAlignment {
@@ -632,6 +649,8 @@ pub fn word_spans_graceful(text: &str, words: &[WhisperSegment]) -> GracefulAlig
                 matched_words: 0,
                 total_words: 0,
                 gap_spans: 1,
+                matched_alnum: 0,
+                total_alnum,
             },
         };
     }
@@ -701,6 +720,8 @@ pub fn word_spans_graceful(text: &str, words: &[WhisperSegment]) -> GracefulAlig
                 matched_words: 0,
                 total_words: words.len(),
                 gap_spans: 1,
+                matched_alnum: 0,
+                total_alnum,
             },
         };
     }
@@ -803,14 +824,26 @@ pub fn word_spans_graceful(text: &str, words: &[WhisperSegment]) -> GracefulAlig
         }
     }
 
+    let matched_alnum: usize = spans
+        .iter()
+        .filter(|s| s.matched)
+        .map(|s| count_alnum_chars(&text[s.range.clone()]))
+        .sum();
+
     GracefulAlignment {
         spans,
         stats: WordAlignmentStats {
             matched_words,
             total_words: words.len(),
             gap_spans,
+            matched_alnum,
+            total_alnum,
         },
     }
+}
+
+fn count_alnum_chars(s: &str) -> usize {
+    s.chars().filter(|c| c.is_alphanumeric()).count()
 }
 
 fn has_alnum(s: &str) -> bool {
@@ -1011,8 +1044,47 @@ fn try_immediate_match(
     Some((abs_s, abs_e))
 }
 
+/// Finds all non-overlapping occurrences of `needle` inside `haystack` (relaxed
+/// case/smart-quote matching) honoring optional ASCII word boundaries.
+fn find_all_needles_relaxed(
+    haystack: &str,
+    needle: &str,
+    full_text: &str,
+    base_offset: usize,
+    require_ascii_boundaries: bool,
+) -> Vec<(usize, usize)> {
+    let mut matches = Vec::new();
+    if needle.is_empty() {
+        return matches;
+    }
+    let mut cursor = 0usize;
+    while cursor < haystack.len() {
+        let Some((rel_s, rel_e)) = find_needle_relaxed(
+            &haystack[cursor..],
+            needle,
+            full_text,
+            base_offset + cursor,
+            require_ascii_boundaries,
+        ) else {
+            break;
+        };
+        let abs_rel_s = cursor + rel_s;
+        let abs_rel_e = cursor + rel_e;
+        matches.push((abs_rel_s, abs_rel_e));
+        let step = haystack[abs_rel_s..]
+            .chars()
+            .next()
+            .map_or(1, char::len_utf8);
+        cursor = abs_rel_s + step;
+    }
+    matches
+}
+
 /// Searches for the lowest-cost resynchronization anchor `(word_idx, abs_s, abs_e)`
 /// within `MAX_WORD_SKIP` words and `lookahead_chars` of `text[cursor..]`.
+///
+/// Evaluates all occurrences of each candidate word (not just the first) and
+/// includes a stripped-punctuation fallback matching [`try_immediate_match`].
 fn find_resync_anchor(
     text: &str,
     cursor: usize,
@@ -1024,12 +1096,12 @@ fn find_resync_anchor(
     let window = slice_up_to_chars(&text[cursor..], lookahead_chars);
     let max_off = MAX_WORD_SKIP.min(words.len().saturating_sub(start_w + 1));
 
-    // Candidate tuple: (effective_score, w_off, abs_s, abs_e).
+    // Candidate tuple: (effective_score, w_off, rel_s, abs_s, abs_e).
     // Confirmed candidates pay no extra penalty; unconfirmed candidates in the local
     // window pay a +2 penalty so a nearby genuine anchor whose successor happens to be
     // corrupted still beats a distant confirmed jump, while an unconfirmed jump loses
     // to a clean next-word anchor at skipped_tokens == 0.
-    let mut best: Option<(usize, usize, usize, usize)> = None;
+    let mut best: Option<(usize, usize, usize, usize, usize)> = None;
 
     for w_off in 0..=max_off {
         let cand_w = start_w + w_off;
@@ -1037,42 +1109,54 @@ fn find_resync_anchor(
         if needle.is_empty() {
             continue;
         }
-        let Some((rel_s, rel_e)) = find_needle_relaxed(window, needle, text, cursor, true) else {
-            continue;
-        };
-        let skipped_tokens = count_alnum_tokens(&window[..rel_s]);
-        let base_cost = w_off + skipped_tokens;
-        let abs_s = cursor + rel_s;
-        let abs_e = cursor + rel_e;
-
-        // Check if the next non-empty word confirms this anchor immediately after `abs_e`.
-        let confirmed = if skipped_tokens == 0 && !require_confirmation {
-            true
-        } else if let Some(next_idx) =
-            (cand_w + 1..words.len()).find(|&idx| !words[idx].text.trim().is_empty())
-        {
-            let next_needle = words[next_idx].text.trim();
-            let after_next = words.get(next_idx + 1).map(|w| w.text.trim());
-            try_immediate_match(text, abs_e, next_needle, after_next).is_some()
-        } else {
-            // Last word in transcript: confirm if reasonably specific or close.
-            !require_confirmation && (skipped_tokens <= 2 || needle.chars().count() >= 3)
-        };
-
-        if require_confirmation && !confirmed {
+        let mut occurrences = find_all_needles_relaxed(window, needle, text, cursor, true);
+        let stripped = needle.trim_matches(|c: char| !c.is_alphanumeric());
+        if !stripped.is_empty() && stripped.len() != needle.len() {
+            for occ in find_all_needles_relaxed(window, stripped, text, cursor, true) {
+                if !occurrences.contains(&occ) {
+                    occurrences.push(occ);
+                }
+            }
+        }
+        if occurrences.is_empty() {
             continue;
         }
 
-        let effective_score = if confirmed { base_cost } else { base_cost + 2 };
-        let better = best.is_none_or(|(best_score, best_off, _, _)| {
-            (effective_score, w_off) < (best_score, best_off)
-        });
-        if better {
-            best = Some((effective_score, w_off, abs_s, abs_e));
+        let next_idx = (cand_w + 1..words.len()).find(|&idx| !words[idx].text.trim().is_empty());
+
+        for (rel_s, rel_e) in occurrences {
+            let skipped_tokens = count_alnum_tokens(&window[..rel_s]);
+            let base_cost = w_off + skipped_tokens;
+            let abs_s = cursor + rel_s;
+            let abs_e = cursor + rel_e;
+
+            // Check if the next non-empty word confirms this anchor immediately after `abs_e`.
+            let confirmed = if skipped_tokens == 0 && !require_confirmation {
+                true
+            } else if let Some(n_idx) = next_idx {
+                let next_needle = words[n_idx].text.trim();
+                let after_next = words.get(n_idx + 1).map(|w| w.text.trim());
+                try_immediate_match(text, abs_e, next_needle, after_next).is_some()
+            } else {
+                // Last word in transcript: confirm if reasonably specific or close.
+                !require_confirmation && (skipped_tokens <= 2 || needle.chars().count() >= 3)
+            };
+
+            if require_confirmation && !confirmed {
+                continue;
+            }
+
+            let effective_score = if confirmed { base_cost } else { base_cost + 2 };
+            let better = best.is_none_or(|(best_score, best_off, best_rel_s, _, _)| {
+                (effective_score, w_off, rel_s) < (best_score, best_off, best_rel_s)
+            });
+            if better {
+                best = Some((effective_score, w_off, rel_s, abs_s, abs_e));
+            }
         }
     }
 
-    best.map(|(_, w_off, abs_s, abs_e)| (start_w + w_off, abs_s, abs_e))
+    best.map(|(_, w_off, _, abs_s, abs_e)| (start_w + w_off, abs_s, abs_e))
 }
 
 fn bounds_for_word_slice(words: &[WhisperSegment]) -> Option<(f64, f64)> {
@@ -1144,7 +1228,25 @@ fn ends_with_sentence_boundary(span_text: &str) -> bool {
         let lower = token.to_ascii_lowercase();
         if matches!(
             lower.as_str(),
-            "dr." | "mr." | "mrs." | "ms." | "prof." | "sr." | "jr." | "st." | "vs."
+            "dr."
+                | "mr."
+                | "mrs."
+                | "ms."
+                | "prof."
+                | "sr."
+                | "jr."
+                | "st."
+                | "vs."
+                | "p.r.n."
+                | "b.i.d."
+                | "t.i.d."
+                | "q.i.d."
+                | "q.d."
+                | "q.h.s."
+                | "a.m."
+                | "p.m."
+                | "i.e."
+                | "e.g."
         ) {
             return false;
         }
@@ -1348,7 +1450,8 @@ pub fn merge_words_with_speakers(
 /// Never drops verbatim text: even when word alignment coverage is below
 /// `options.min_alignment_coverage`, concatenating `result.segments[..].text`
 /// reproduces `text` byte-for-byte, and `result.alignment_acceptable` indicates
-/// whether alignment coverage met the threshold.
+/// whether alignment coverage (both word and alphanumeric text coverage) met
+/// the threshold.
 pub fn merge_words_with_speakers_v2(
     text: &str,
     words: &[WhisperSegment],
@@ -1356,6 +1459,18 @@ pub fn merge_words_with_speakers_v2(
     options: &MergeOptions<'_>,
 ) -> WordMergeResult {
     let aligned = word_spans_graceful(text, words);
+    merge_aligned_words_v2(text, &aligned, turns, options)
+}
+
+/// Merge a precomputed [`GracefulAlignment`] (from [`word_spans_graceful`])
+/// with speaker turns, avoiding redundant word-alignment passes when callers
+/// inspect `aligned.stats` before merging.
+pub fn merge_aligned_words_v2(
+    text: &str,
+    aligned: &GracefulAlignment,
+    turns: &[SpeakerTurn],
+    options: &MergeOptions<'_>,
+) -> WordMergeResult {
     let alignment_acceptable = aligned
         .stats
         .meets_threshold(options.min_alignment_coverage);
@@ -1371,7 +1486,11 @@ pub fn merge_words_with_speakers_v2(
     // If zero words could be anchored in `text`, do not fabricate speaker boundaries;
     // return the single lossless unlabeled span covering `0..text.len()`.
     if aligned.stats.matched_words == 0 {
-        let (start, end) = bounds_for_word_slice(words).unwrap_or((0.0, 0.0));
+        let (start, end) = aligned
+            .spans
+            .first()
+            .map(|s| (s.start, s.end))
+            .unwrap_or((0.0, 0.0));
         return WordMergeResult {
             segments: vec![TranscriptSegment {
                 text: text.to_owned(),
@@ -2469,5 +2588,102 @@ mod v2_tests {
             .map(|s| &"Hello world"[s.range.clone()])
             .collect();
         assert_eq!(joined, "Hello world");
+    }
+
+    #[test]
+    fn alignment_acceptable_rejects_truncated_word_list_via_alnum_text_coverage() {
+        // 1/1 supplied word matches (100% word coverage), but covers only 4 of
+        // ~60 alphanumeric characters in the transcript -> must NOT be acceptable.
+        let text = "Take metformin five hundred milligrams twice daily with meals for blood sugar control.";
+        let truncated_words = vec![seg("Take", 0.0, 0.3)];
+        let turns = vec![turn(0, 0.0, 5.0)];
+        let opts = MergeOptions::default();
+
+        let res = merge_words_with_speakers_v2(text, &truncated_words, &turns, &opts);
+        assert!((res.alignment.coverage() - 1.0).abs() < 1e-9);
+        assert!(res.alignment.text_coverage() < 0.2);
+        assert!(
+            !res.alignment_acceptable,
+            "truncated 1-word list on long transcript must report alignment_acceptable == false"
+        );
+
+        // `merge_aligned_words_v2` produces identical output without re-running alignment.
+        let aligned = word_spans_graceful(text, &truncated_words);
+        let res2 = merge_aligned_words_v2(text, &aligned, &turns, &opts);
+        assert_eq!(res.segments.len(), res2.segments.len());
+        for (a, b) in res.segments.iter().zip(res2.segments.iter()) {
+            assert_eq!(a.text, b.text);
+            assert_eq!(a.start, b.start);
+            assert_eq!(a.end, b.end);
+            assert_eq!(a.speaker, b.speaker);
+        }
+        assert_eq!(res.alignment, res2.alignment);
+        assert_eq!(res.alignment_acceptable, res2.alignment_acceptable);
+    }
+
+    #[test]
+    fn resync_anchor_checks_subsequent_occurrences_and_stripped_punctuation() {
+        // `"the"` appears twice after an omitted passage: the first `"the"` is
+        // inside the gap (`the quick`), while the second `"the"` is confirmed by
+        // `"patient"` (`the patient reported`). Resync must lock onto the second
+        // confirmed occurrence rather than stopping at the first unconfirmed `"the"`.
+        let text = "Intro the quick gap here the patient reported pain.";
+        let words = vec![
+            seg("Intro", 0.0, 0.4),
+            seg("the", 2.0, 2.2),
+            seg("patient", 2.2, 2.6),
+            seg("reported", 2.6, 3.0),
+            seg("pain.", 3.0, 3.5),
+        ];
+        let aligned = word_spans_graceful(text, &words);
+        assert_eq!(aligned.stats.matched_words, 5);
+        // Verify `"patient"` matched cleanly right after the second `"the"`.
+        let matched_texts: Vec<&str> = aligned
+            .spans
+            .iter()
+            .filter(|s| s.matched)
+            .map(|s| text[s.range.clone()].trim())
+            .collect();
+        assert_eq!(
+            matched_texts,
+            vec!["Intro", "the", "patient", "reported", "pain."]
+        );
+
+        // Stripped-punctuation fallback during resync: ASR word `"patient,"` with
+        // stray comma must still anchor onto `"patient"` after a mismatched word.
+        let text2 = "Hello skipped patient reported pain";
+        let words2 = vec![
+            seg("Hello", 0.0, 0.4),
+            seg("WRONG", 0.4, 0.8),
+            seg("patient,", 0.8, 1.2),
+            seg("reported", 1.2, 1.6),
+            seg("pain", 1.6, 2.0),
+        ];
+        let aligned2 = word_spans_graceful(text2, &words2);
+        assert_eq!(aligned2.stats.matched_words, 4);
+    }
+
+    #[test]
+    fn clinical_abbreviations_are_not_sentence_boundaries_and_overlap_floor_is_smooth() {
+        for abbr in [
+            "p.r.n.", "b.i.d.", "t.i.d.", "q.d.", "a.m.", "p.m.", "i.e.", "e.g.",
+        ] {
+            assert!(
+                !ends_with_sentence_boundary(&format!("Take {abbr}")),
+                "clinical abbreviation `{abbr}` must not trigger sentence-boundary split"
+            );
+        }
+        assert!(ends_with_sentence_boundary("Take daily."));
+
+        // Smooth overlap floor at 15 ms word (8 ms Speaker 0 + 1 ms Speaker 1 = 9 ms >= 7.5 ms).
+        // Previously `min_required` jumped to 10 ms above 10 ms, causing `NoOverlap` -> tie `None`.
+        let turns = vec![turn(0, 0.0, 1.008), turn(1, 1.014, 2.0)];
+        let opts = MergeOptions::default();
+        let assigned = assign_speakers_for_ranges(&[(1.000, 1.015)], &turns, &opts);
+        assert_eq!(
+            assigned,
+            vec![Some(0)],
+            "15 ms word with 8 ms / 1 ms overlap must resolve cleanly to Speaker 0"
+        );
     }
 }

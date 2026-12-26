@@ -17,6 +17,11 @@ const MAX_WAV_DATA_BYTES: u64 = (u32::MAX as u64) - 1024;
 /// Maximum number of 32-bit float samples that fit within [`MAX_WAV_DATA_BYTES`].
 const MAX_WAV_SAMPLES: u64 = MAX_WAV_DATA_BYTES / std::mem::size_of::<f32>() as u64;
 
+#[inline]
+fn sanitize_sample(s: f32) -> f32 {
+    if s.is_finite() { s } else { 0.0 }
+}
+
 /// Overwrite a single-link regular file's bytes with zeros and `sync_all()`
 /// without following symlinks. Used before unlinking partial PHI WAV outputs
 /// when conversion fails mid-stream.
@@ -146,7 +151,7 @@ where
         .map_err(|e| AudioError::Encoding(format!("Cannot create WAV: {e}")))?;
 
     writer
-        .write_sample(first_sample)
+        .write_sample(sanitize_sample(first_sample))
         .map_err(|e| AudioError::Encoding(format!("WAV write error: {e}")))?;
     let mut written: u64 = 1;
 
@@ -157,7 +162,7 @@ where
             ));
         }
         writer
-            .write_sample(sample)
+            .write_sample(sanitize_sample(sample))
             .map_err(|e| AudioError::Encoding(format!("WAV write error: {e}")))?;
         written += 1;
     }
@@ -176,13 +181,16 @@ where
 /// The output is always a 32-bit float WAV at the source sample rate, streamed
 /// in O(1) memory with the 4 GiB RIFF WAV ceiling enforced.
 pub fn convert_to_wav(input: &Path, output: &Path) -> AudioResult<()> {
-    let file = File::open(input)
-        .map_err(|e| AudioError::Encoding(format!("Cannot open {}: {e}", input.display())))?;
+    // Never embed `input.display()` in error messages: imported filenames
+    // may contain patient names, DOBs, or MRNs (HIPAA / PHI constraint).
+    let file = File::open(input).map_err(|e| {
+        AudioError::Encoding(format!("Cannot open input audio file ({:?})", e.kind()))
+    })?;
 
     let reader = BufReader::new(file);
 
     let decoder = Decoder::new(reader)
-        .map_err(|e| AudioError::Encoding(format!("Cannot decode {}: {e}", input.display())))?;
+        .map_err(|e| AudioError::Encoding(format!("Cannot decode input audio file: {e}")))?;
 
     let sample_rate = decoder.sample_rate();
     let channels = decoder.channels();
@@ -366,5 +374,44 @@ mod tests {
             assert!(shred_partial_file_bytes(&link).is_err());
             assert_eq!(std::fs::read(&victim).unwrap(), b"keep-me");
         }
+    }
+
+    #[test]
+    fn write_samples_to_wav_sanitizes_non_finite_samples() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let out = dir.path().join("sanitized.wav");
+        let input = [f32::NAN, 0.5, f32::INFINITY, f32::NEG_INFINITY, -0.25];
+        write_samples_to_wav(input, 16_000, 1, &out, MAX_WAV_SAMPLES).expect("write");
+
+        let mut reader = hound::WavReader::open(&out).expect("open");
+        let decoded: Vec<f32> = reader.samples::<f32>().map(|s| s.unwrap()).collect();
+        assert_eq!(decoded, vec![0.0, 0.5, 0.0, 0.0, -0.25]);
+    }
+
+    #[test]
+    fn convert_to_wav_errors_omit_input_path_for_hipaa() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let out = dir.path().join("out.wav");
+
+        // Nonexistent path with PHI-like patient identifier in filename.
+        let missing = dir.path().join("John_Doe_DOB_1970_MRN99999.mp3");
+        let err = convert_to_wav(&missing, &out)
+            .expect_err("missing input must fail")
+            .to_string();
+        assert!(
+            !err.contains("John_Doe") && !err.contains("MRN99999"),
+            "open error must never leak input path: {err}"
+        );
+
+        // Corrupt non-audio file with PHI-like filename.
+        let corrupt = dir.path().join("Jane_Smith_Consult_2026.mp3");
+        std::fs::write(&corrupt, b"not valid audio bytes").expect("seed corrupt");
+        let err = convert_to_wav(&corrupt, &out)
+            .expect_err("corrupt input must fail")
+            .to_string();
+        assert!(
+            !err.contains("Jane_Smith") && !err.contains("Consult_2026"),
+            "decode error must never leak input path: {err}"
+        );
     }
 }

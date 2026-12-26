@@ -17,7 +17,7 @@
   const translationCapturing = $derived(translation.captureActive);
 
   function handleStart() {
-    if (translationCapturing) return;
+    if (audio.busy || translationCapturing) return;
     if (onStart) {
       onStart();
     } else {
@@ -26,6 +26,7 @@
   }
 
   function handleStop() {
+    if (audio.busy) return;
     if (onStop) {
       onStop();
     } else {
@@ -34,6 +35,7 @@
   }
 
   function handleNew() {
+    if (audio.busy) return;
     if (onNewRecording) {
       onNewRecording();
     } else {
@@ -74,7 +76,7 @@
         <button
           class="btn btn-record"
           onclick={handleStart}
-          disabled={translationCapturing}
+          disabled={audio.busy || translationCapturing}
           title={translationCapturing
             ? 'A translation capture is in progress — stop it in the Translate tab first'
             : 'Record (Space)'}
@@ -82,27 +84,27 @@
           <span class="btn-icon">●</span> Record
         </button>
       {:else if audio.state.state === 'recording'}
-        <button class="btn btn-pause" onclick={() => audio.pause()}>
+        <button class="btn btn-pause" onclick={() => audio.pause()} disabled={audio.busy}>
           <span class="btn-icon">⏸</span> Pause
         </button>
-        <button class="btn btn-stop" onclick={handleStop} title="Stop (Space)">
+        <button class="btn btn-stop" onclick={handleStop} disabled={audio.busy} title="Stop (Space)">
           <span class="btn-icon">■</span> Stop
         </button>
-        <button class="btn btn-cancel" onclick={() => audio.cancel()}>
+        <button class="btn btn-cancel" onclick={() => audio.cancel()} disabled={audio.busy}>
           <span class="btn-icon">✕</span> Cancel
         </button>
       {:else if audio.state.state === 'paused'}
-        <button class="btn btn-resume" onclick={() => audio.resume()}>
+        <button class="btn btn-resume" onclick={() => audio.resume()} disabled={audio.busy}>
           <span class="btn-icon">▶</span> Resume
         </button>
-        <button class="btn btn-stop" onclick={handleStop} title="Stop (Space)">
+        <button class="btn btn-stop" onclick={handleStop} disabled={audio.busy} title="Stop (Space)">
           <span class="btn-icon">■</span> Stop
         </button>
-        <button class="btn btn-cancel" onclick={() => audio.cancel()}>
+        <button class="btn btn-cancel" onclick={() => audio.cancel()} disabled={audio.busy}>
           <span class="btn-icon">✕</span> Cancel
         </button>
       {:else if audio.state.state === 'stopped'}
-        <button class="btn btn-new" onclick={handleNew} title="Record (Space)">
+        <button class="btn btn-new" onclick={handleNew} disabled={audio.busy} title="Record (Space)">
           <span class="btn-icon">+</span> New Recording
         </button>
       {/if}

@@ -177,10 +177,12 @@ fn is_fenced_echo_of(block: &str, outside: &str) -> bool {
         return false;
     }
     let compare_len = block_words.len().min(outside_words.len());
-    let head = outside_words[..compare_len].join(" ");
-    let tail = block_words.join(" ");
-    let (dist, _) = crate::edit_distance::word_edit_distance(&head, &tail);
-    dist <= tol
+    crate::edit_distance::word_edit_distance_bounded(
+        &outside_words[..compare_len],
+        &block_words,
+        tol,
+    )
+    .is_some()
 }
 
 fn is_separator_line(line: &str) -> bool {
@@ -461,11 +463,15 @@ fn collapse_word_normalized_repeat(text: &str) -> String {
         // for a truncated second copy the length difference is the
         // legitimate cut, not noise — only word-level differences count.
         let tail_len = n - h;
-        let head_prefix = words[..tail_len].join(" ");
-        let tail = words[h..].join(" ");
-        let (dist, _) = crate::edit_distance::word_edit_distance(&head_prefix, &tail);
         // ≤5% differing words (at least one word of slack).
-        if dist > (tail_len / 20).max(1) {
+        let max_dist = tolerance(tail_len);
+        if crate::edit_distance::word_edit_distance_bounded(
+            &words[..tail_len],
+            &words[h..],
+            max_dist,
+        )
+        .is_none()
+        {
             continue;
         }
         // The split must land at the end of one of the first copy's lines.

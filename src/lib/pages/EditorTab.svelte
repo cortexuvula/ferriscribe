@@ -54,7 +54,16 @@
     return recordings.selectedRecording
       ? editorFrontier.target(recordings.selectedRecording.id, config.field as ContentField) : null;
   });
-  const readonly = $derived(!$editParticipant.ready || !target || $editLedger.isFrozen());
+  const readonly = $derived(
+    !$editParticipant.ready ||
+      !target ||
+      $editLedger.isFrozen() ||
+      $editLedger.publicationSealed(target),
+  );
+  const hasPendingDebounce = $derived.by(() => {
+    void $editorFrontier;
+    return target !== null && editorFrontier.hasPendingTimer(target);
+  });
   const content = $derived.by(() => {
     $editLedger;
     return target && durableContent !== null ? editorFrontier.value(target, durableContent) : durableContent;
@@ -196,6 +205,8 @@
   let copyBadgeTimer: ReturnType<typeof setTimeout> | null = null;
   let disposed = false;
   let identityError = $state('');
+  let retryingSave = $state(false);
+  let lastRecordingId: string | null = null;
   const saveStatus = $derived.by(() => {
     if (!target) return 'idle';
     const receipt = $editLedger.savedReceipt(target);
@@ -235,10 +246,33 @@
         content !== durableContent ||
         $editLedger.getLatest(target) !== content),
   );
+  // Clear any prior error message once the active target reaches 'saved' so
+  // resolved errors never poison a subsequent edit's 1s debounce window.
   $effect(() => {
-    const id = recordings.selectedRecording?.id;
+    if (saveStatus === 'saved' && saveError !== null) {
+      saveError = null;
+    }
+  });
+  $effect(() => {
+    const id = recordings.selectedRecording?.id ?? null;
     const ready = $editParticipant.ready;
     let cancelled = false;
+    // Reset recording-scoped UI state whenever the selected recording changes
+    // (including clearing to null) so errors/copy-blocked banners from Patient A
+    // never bleed into Patient B.
+    if (id !== lastRecordingId) {
+      lastRecordingId = id;
+      saveError = null;
+      identityError = '';
+      copyStatus = 'idle';
+      blockReason = null;
+      blockRemedy = null;
+      retryingSave = false;
+      if (copyBadgeTimer) {
+        clearTimeout(copyBadgeTimer);
+        copyBadgeTimer = null;
+      }
+    }
     // Stage17 E2 (W1): reload the conflict-draft review list whenever the
     // selected recording changes (untracked: the load result itself is not
     // a dependency of this effect).
@@ -283,10 +317,22 @@
   }
   async function retrySave() {
     const t = target;
-    if (!t || readonly) return;
+    if (!t || readonly || retryingSave) return;
+    retryingSave = true;
     saveError = null;
-    try { await editorFrontier.retry(t); }
-    catch { if (!disposed && target === t) saveError = 'Your recent changes have not been saved yet. Click Refresh document, review your text, then click Retry save.'; }
+    try {
+      await editorFrontier.retry(t);
+    } catch {
+      if (!disposed && target === t) {
+        saveError = 'Your recent changes have not been saved yet. Click Refresh document, review your text, then click Retry save.';
+      }
+    } finally {
+      if (!disposed && target === t) {
+        retryingSave = false;
+      } else if (!disposed) {
+        retryingSave = false;
+      }
+    }
   }
   async function refreshIdentity() {
     const t = target;
@@ -434,10 +480,12 @@
         <span class="save-status saved">Saved</span>
       {:else if saveStatus === 'unsaved'}
         <span class="save-status unsaved">Unsaved changes</span>
-        <button class="btn-copy" disabled={readonly} onclick={() => void retrySave()}>Retry save</button>
+        {#if !hasPendingDebounce}
+          <button class="btn-copy" disabled={readonly || retryingSave} onclick={() => void retrySave()}>Retry save</button>
+        {/if}
       {:else if saveStatus === 'error'}
         <span class="save-status error" title={saveError ?? undefined}>Save failed</span>
-        <button class="btn-copy" disabled={readonly} onclick={() => void retrySave()}>Retry save</button>
+        <button class="btn-copy" disabled={readonly || retryingSave} onclick={() => void retrySave()}>Retry save</button>
       {/if}
       {#if content}
         {#if tabId !== 'transcript'}

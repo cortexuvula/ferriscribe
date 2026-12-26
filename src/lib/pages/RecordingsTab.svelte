@@ -1,6 +1,7 @@
 <script lang="ts">
   import { onMount } from 'svelte';
   import { recordings, selectRecording } from '../stores/recordings.svelte';
+  import { editorFrontier } from '../stores/editorFrontier';
   import { pipeline } from '../stores/pipeline.svelte';
   import { getRecording } from '../api/recordings';
   import type { PatientContext } from '../types';
@@ -20,6 +21,14 @@
   let showMoveAll = $state(false);
   let showMoveByDate = $state(false);
   const retentionDays = $derived(settings.trashRetentionDays);
+  const deleteTargetHasDraft = $derived.by(() => {
+    void $editorFrontier;
+    return deleteTarget !== null && editorFrontier.hasDraft(deleteTarget.id);
+  });
+  const hasAnyUnsavedDraft = $derived.by(() => {
+    void $editorFrontier;
+    return editorFrontier.hasAnyDraft();
+  });
   /// Active | Trash view. The switch is ALWAYS rendered — an empty Active
   /// list must never hide the route to Trash recovery.
   let view = $state<'active' | 'trash'>('active');
@@ -99,6 +108,14 @@
 
   function requestDelete(id: string, name: string) {
     deleteTarget = { id, name };
+  }
+
+  async function handleSelectRecording(id: string) {
+    try {
+      await selectRecording(id);
+    } catch (err) {
+      toasts.error(`Could not open recording: ${sanitizedErr(err)}`);
+    }
   }
 
   async function confirmDelete() {
@@ -407,7 +424,7 @@
                 recording={rec}
                 selected={recordings.selectedRecording?.id === rec.id}
                 retrying={isReprocessing(rec.id)}
-                onClick={() => selectRecording(rec.id)}
+                onClick={() => void handleSelectRecording(rec.id)}
                 onDelete={() => requestDelete(rec.id, rec.patient_name || rec.filename)}
                 onRetry={() => void retryTranscription(rec.id)}
               />
@@ -448,7 +465,7 @@
 <ConfirmDialog
   open={deleteTarget !== null}
   title="Move recording to Trash?"
-  message={`This recording is eligible for permanent deletion after ${retentionDays} days in Trash. You can restore it from Trash during that time. After that, cleanup permanently deletes its audio, transcript, SOAP notes and generated documents.`}
+  message={`This recording is eligible for permanent deletion after ${retentionDays} days in Trash. You can restore it from Trash during that time. After that, cleanup permanently deletes its audio, transcript, SOAP notes and generated documents.${deleteTargetHasDraft ? ' Warning: this recording has unsaved edits that will be discarded if moved to Trash.' : ''}`}
   confirmLabel="Move to Trash"
   danger={false}
   onConfirm={confirmDelete}
@@ -461,7 +478,7 @@
   <ConfirmDialog
     open={true}
     title={`Move all ${moveAllN} ${moveAllNoun} to Trash?`}
-    message={`This moves all active recordings to Trash, including recordings outside the selected date and current search. Recordings are eligible for permanent deletion after ${retentionDays} days in Trash. You can restore them from Trash during that time. After that, cleanup permanently deletes their audio, transcripts, SOAP notes and generated documents.`}
+    message={`This moves all active recordings to Trash, including recordings outside the selected date and current search. Recordings are eligible for permanent deletion after ${retentionDays} days in Trash. You can restore them from Trash during that time. After that, cleanup permanently deletes their audio, transcripts, SOAP notes and generated documents.${hasAnyUnsavedDraft ? ' Warning: one or more recordings have unsaved edits that will be discarded if moved to Trash.' : ''}`}
     confirmLabel={`Move ${moveAllN} ${moveAllNoun} to Trash`}
     danger={false}
     onConfirm={confirmMoveAll}

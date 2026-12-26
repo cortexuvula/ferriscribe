@@ -52,12 +52,27 @@ impl Default for CaptureConfig {
 pub const SOUND_CHUNK_RMS: f32 = 0.002;
 pub const SOUND_CHUNK_PEAK: f32 = 0.02;
 
+/// Maximum payload bytes for a standard 32-bit RIFF WAV file, leaving 1 KiB of
+/// headroom for RIFF/fmt/data headers so `hound`'s 32-bit `data_bytes_written`
+/// counter can never overflow `u32::MAX` (4 GiB). Matches `convert.rs`.
+const MAX_WAV_DATA_BYTES: u64 = (u32::MAX as u64) - 1024;
+
+/// Maximum number of 32-bit float samples that fit within [`MAX_WAV_DATA_BYTES`].
+const MAX_WAV_SAMPLES: u64 = MAX_WAV_DATA_BYTES / std::mem::size_of::<f32>() as u64;
+
+#[inline]
+fn sanitize_sample(s: f32) -> f32 {
+    if s.is_finite() { s } else { 0.0 }
+}
+
 /// Peak and sum-of-squares over a sample slice (the shared stats kernel for
-/// the watchdog and the device probe).
+/// the watchdog and the device probe). Non-finite (`NaN`/`±Inf`) samples are
+/// sanitized to `0.0` so a driver glitch can never poison `peak`/`rms`.
 fn sample_stats(samples: &[f32]) -> (f32, f64) {
     let mut peak = 0.0f32;
     let mut sum_sq = 0.0f64;
-    for &s in samples {
+    for &raw in samples {
+        let s = sanitize_sample(raw);
         let a = s.abs();
         if a > peak {
             peak = a;
@@ -99,6 +114,9 @@ pub struct CaptureHealth {
     stream_error_recorded: AtomicBool,
     /// Signals the drain thread to log the stream error off the RT thread.
     stream_error_unlogged: AtomicBool,
+    /// Total number of samples dropped in the real-time cpal audio callback
+    /// because the lock-free ring buffer was full. Wait-free `Relaxed` add.
+    overrun_samples: AtomicUsize,
 }
 
 #[derive(Default)]
@@ -173,6 +191,9 @@ pub struct CaptureHealthSnapshot {
     /// folder, failed finalize). The capture keeps draining so health
     /// events continue, but the file on disk is empty or truncated.
     pub write_error: Option<String>,
+    /// Total samples dropped in the real-time audio callback because the ring
+    /// buffer was full (0 under healthy scheduling).
+    pub overrun_samples: usize,
 }
 
 impl CaptureHealth {
@@ -186,6 +207,15 @@ impl CaptureHealth {
             stream_error_seen: AtomicBool::new(false),
             stream_error_recorded: AtomicBool::new(false),
             stream_error_unlogged: AtomicBool::new(false),
+            overrun_samples: AtomicUsize::new(0),
+        }
+    }
+
+    /// Record samples dropped by the real-time cpal callback when the ring
+    /// buffer was full. Wait-free so it is safe on the RT audio thread.
+    fn note_overrun(&self, dropped: usize) {
+        if dropped > 0 {
+            self.overrun_samples.fetch_add(dropped, Ordering::Relaxed);
         }
     }
 
@@ -341,6 +371,7 @@ impl CaptureHealth {
                     .then(|| "cpal input stream error".to_string())
             }),
             write_error: inner.write_error.clone(),
+            overrun_samples: self.overrun_samples.load(Ordering::Relaxed),
         }
     }
 }
@@ -573,30 +604,52 @@ fn select_stream_config(
     // Rates to try, in priority order: requested rate first, then common rates.
     let candidate_rates: &[u32] = &[desired.sample_rate, 48_000, 44_100, 16_000, 22_050, 96_000];
 
+    fn pick_best_channel_range<'a>(
+        candidates: &[&'a cpal::SupportedStreamConfigRange],
+        desired_channels: u16,
+    ) -> Option<&'a cpal::SupportedStreamConfigRange> {
+        // Prefer exact match for `desired.channels` (default 1 = mono);
+        // otherwise select the smallest channel count so multi-channel
+        // interfaces (e.g. 8ch USB) don't needlessly inflate WAV size and
+        // dilute mono mic RMS.
+        if let Some(exact) = candidates
+            .iter()
+            .copied()
+            .find(|r| r.channels() == desired_channels)
+        {
+            return Some(exact);
+        }
+        candidates.iter().copied().min_by_key(|r| r.channels())
+    }
+
     for &rate in candidate_rates {
-        for range in &pool {
-            if range.min_sample_rate().0 <= rate && rate <= range.max_sample_rate().0 {
-                return Some((
-                    cpal::StreamConfig {
-                        channels: range.channels(),
-                        sample_rate: cpal::SampleRate(rate),
-                        buffer_size: cpal::BufferSize::Default,
-                    },
-                    range.sample_format(),
-                ));
-            }
+        let rate_matches: Vec<&cpal::SupportedStreamConfigRange> = pool
+            .iter()
+            .copied()
+            .filter(|r| r.min_sample_rate().0 <= rate && rate <= r.max_sample_rate().0)
+            .collect();
+        if let Some(range) = pick_best_channel_range(&rate_matches, desired.channels) {
+            return Some((
+                cpal::StreamConfig {
+                    channels: range.channels(),
+                    sample_rate: cpal::SampleRate(rate),
+                    buffer_size: cpal::BufferSize::Default,
+                },
+                range.sample_format(),
+            ));
         }
     }
 
-    // If none of the candidate rates match, pick the max rate from the first range.
-    let first = pool[0];
+    // If none of the candidate rates match, pick the best channel-matching
+    // range from the pool at its max sample rate.
+    let fallback = pick_best_channel_range(&pool, desired.channels)?;
     Some((
         cpal::StreamConfig {
-            channels: first.channels(),
-            sample_rate: first.max_sample_rate(),
+            channels: fallback.channels(),
+            sample_rate: fallback.max_sample_rate(),
             buffer_size: cpal::BufferSize::Default,
         },
-        first.sample_format(),
+        fallback.sample_format(),
     ))
 }
 
@@ -641,13 +694,15 @@ fn negotiate_stream_config(
 
 /// Push converted samples of any `cpal::Sample` type into an `f32` ring-buffer
 /// producer without heap allocation on the real-time audio callback thread.
-fn push_converted_samples<T, P>(prod: &mut P, data: &[T])
+/// Returns the number of samples dropped due to ring-buffer overrun.
+fn push_converted_samples<T, P>(prod: &mut P, data: &[T]) -> usize
 where
     T: cpal::SizedSample,
     f32: cpal::FromSample<T>,
     P: Producer<Item = f32>,
 {
-    prod.push_iter(data.iter().map(|&s| s.to_sample::<f32>()));
+    let pushed = prod.push_iter(data.iter().map(|&s| s.to_sample::<f32>()));
+    data.len().saturating_sub(pushed)
 }
 
 fn build_capture_stream_f32<P>(
@@ -660,6 +715,7 @@ fn build_capture_stream_f32<P>(
 where
     P: Producer<Item = f32> + Send + 'static,
 {
+    let health_data_cb = Arc::clone(&health_error_cb);
     device
         .build_input_stream(
             stream_config,
@@ -667,9 +723,13 @@ where
                 if is_paused_cb.load(Ordering::Relaxed) {
                     return;
                 }
-                // Push as many samples as fit; silently drop the rest when the
-                // ring buffer is full (back-pressure is acceptable for audio).
-                prod.push_slice(data);
+                // Push as many samples as fit; record dropped count when the
+                // ring buffer is full (wait-free atomic add on RT thread).
+                let pushed = prod.push_slice(data);
+                let dropped = data.len().saturating_sub(pushed);
+                if dropped > 0 {
+                    health_data_cb.note_overrun(dropped);
+                }
             },
             move |err| {
                 // Never block or log inside the real-time audio error callback:
@@ -693,6 +753,7 @@ where
     f32: cpal::FromSample<T>,
     P: Producer<Item = f32> + Send + 'static,
 {
+    let health_data_cb = Arc::clone(&health_error_cb);
     device
         .build_input_stream(
             stream_config,
@@ -700,7 +761,10 @@ where
                 if is_paused_cb.load(Ordering::Relaxed) {
                     return;
                 }
-                push_converted_samples(&mut prod, data);
+                let dropped = push_converted_samples(&mut prod, data);
+                if dropped > 0 {
+                    health_data_cb.note_overrun(dropped);
+                }
             },
             move |err| {
                 health_error_cb.note_stream_error(err.to_string());
@@ -1092,6 +1156,7 @@ where
             }
         };
         let mut write_failed = writer.is_none();
+        let mut samples_written: u64 = 0;
 
         let mut acc: Vec<f32> = Vec::with_capacity(waveform_chunk * 2);
         let mut batch: Vec<f32> = Vec::with_capacity(waveform_chunk * 4);
@@ -1109,21 +1174,14 @@ where
                 health_drain.note_data(Instant::now());
 
                 if !write_failed {
-                    let mut failed: Option<hound::Error> = None;
-                    if let Some(w) = writer.as_mut() {
-                        for &s in &batch {
-                            if let Err(e) = w.write_sample(s) {
-                                failed = Some(e);
-                                break;
-                            }
-                        }
-                    }
-                    if let Some(e) = failed {
-                        tracing::error!("WAV write error: {e}");
-                        health_drain.note_write_error(format!("audio file write failed: {e}"));
-                        write_failed = true;
-                        writer = None; // abandon the file; keep draining for health
-                    }
+                    write_wav_batch_capped(
+                        &mut writer,
+                        &batch,
+                        &mut samples_written,
+                        MAX_WAV_SAMPLES,
+                        &mut write_failed,
+                        &health_drain,
+                    );
                 }
                 // All delivered samples count toward stats/waveform even
                 // after a write failure — the watchdog's duration reflects
@@ -1161,21 +1219,14 @@ where
                         break;
                     }
                     if !write_failed {
-                        let mut failed: Option<hound::Error> = None;
-                        if let Some(w) = writer.as_mut() {
-                            for &s in &batch {
-                                if let Err(e) = w.write_sample(s) {
-                                    failed = Some(e);
-                                    break;
-                                }
-                            }
-                        }
-                        if let Some(e) = failed {
-                            tracing::error!("WAV write error (final drain): {e}");
-                            health_drain.note_write_error(format!("audio file write failed: {e}"));
-                            write_failed = true;
-                            writer = None;
-                        }
+                        write_wav_batch_capped(
+                            &mut writer,
+                            &batch,
+                            &mut samples_written,
+                            MAX_WAV_SAMPLES,
+                            &mut write_failed,
+                            &health_drain,
+                        );
                     }
                     forward_audio_tap(
                         &tap_attached_drain,
@@ -1329,16 +1380,60 @@ pub fn probe_device(device: &cpal::Device, duration: Duration) -> AudioResult<De
 // Waveform helper
 // ──────────────────────────────────────────────────────────────────────────────
 
+/// Write sanitized `f32` samples to `writer` while enforcing the 4 GiB RIFF
+/// WAV sample ceiling (`max_samples`). If the cap is reached, finalizes the
+/// WAV cleanly so the audio captured up to the cap has a valid RIFF header,
+/// records a `write_error`, and stops further writes.
+fn write_wav_batch_capped<W: std::io::Write + std::io::Seek>(
+    writer: &mut Option<hound::WavWriter<W>>,
+    batch: &[f32],
+    samples_written: &mut u64,
+    max_samples: u64,
+    write_failed: &mut bool,
+    health: &CaptureHealth,
+) {
+    let mut hit_cap = false;
+    let mut failed: Option<hound::Error> = None;
+    if let Some(w) = writer.as_mut() {
+        for &raw in batch {
+            if *samples_written >= max_samples {
+                hit_cap = true;
+                break;
+            }
+            if let Err(e) = w.write_sample(sanitize_sample(raw)) {
+                failed = Some(e);
+                break;
+            }
+            *samples_written += 1;
+        }
+    }
+    if hit_cap {
+        tracing::error!("WAV capture reached the 4 GiB RIFF WAV sample limit; finalizing cleanly");
+        if let Some(w) = writer.take()
+            && let Err(e) = w.finalize()
+        {
+            tracing::error!("WAV finalize error at 4 GiB cap: {e}");
+        }
+        health.note_write_error("audio file reached the 4 GiB WAV size limit".to_string());
+        *write_failed = true;
+    } else if let Some(e) = failed {
+        tracing::error!("WAV write error: {e}");
+        health.note_write_error(format!("audio file write failed: {e}"));
+        *write_failed = true;
+        *writer = None;
+    }
+}
+
 /// Downsample `samples` to `target_len` points by taking the peak absolute
-/// value within each chunk.
+/// value within each chunk. Non-finite samples are sanitized to `0.0`.
 ///
-/// If `samples.len() <= target_len` the original slice is returned as-is.
+/// If `samples.len() <= target_len` a sanitized copy is returned.
 pub fn downsample_waveform(samples: &[f32], target_len: usize) -> Vec<f32> {
     if samples.is_empty() || target_len == 0 {
         return Vec::new();
     }
     if samples.len() <= target_len {
-        return samples.to_vec();
+        return samples.iter().map(|&s| sanitize_sample(s)).collect();
     }
     let n = samples.len();
     (0..target_len)
@@ -1348,7 +1443,7 @@ pub fn downsample_waveform(samples: &[f32], target_len: usize) -> Vec<f32> {
             let end = ((i + 1) * n / target_len).min(n);
             samples[start..end]
                 .iter()
-                .map(|s| s.abs())
+                .map(|&s| sanitize_sample(s).abs())
                 .fold(0.0f32, f32::max)
         })
         .collect()
@@ -1862,5 +1957,127 @@ mod tests {
             stream_take_pos < stop_flag_pos && stop_flag_pos < join_pos,
             "do_stop must drop stream before setting stop_flag and joining drain_thread"
         );
+    }
+
+    #[test]
+    fn select_stream_config_prefers_desired_channels_then_smallest() {
+        let mono_desired = CaptureConfig::default(); // 16kHz, 1ch
+        // Multi-channel ranges listed BEFORE mono (typical USB audio interface).
+        let ranges = vec![
+            range(8, 16_000, 48_000, cpal::SampleFormat::F32),
+            range(2, 16_000, 48_000, cpal::SampleFormat::F32),
+            range(1, 16_000, 48_000, cpal::SampleFormat::F32),
+        ];
+        let (cfg, _) = select_stream_config(&ranges, &mono_desired).expect("select mono");
+        assert_eq!(cfg.channels, 1, "must prefer desired.channels == 1");
+        assert_eq!(cfg.sample_rate.0, 16_000);
+
+        // When exact desired channel count is absent, choose smallest available.
+        let no_mono = vec![
+            range(8, 16_000, 48_000, cpal::SampleFormat::F32),
+            range(2, 16_000, 48_000, cpal::SampleFormat::F32),
+        ];
+        let (cfg, _) = select_stream_config(&no_mono, &mono_desired).expect("select smallest");
+        assert_eq!(cfg.channels, 2, "must fall back to smallest channel count");
+
+        // When stereo is desired, pick stereo over mono/8ch.
+        let stereo_desired = CaptureConfig {
+            channels: 2,
+            ..CaptureConfig::default()
+        };
+        let (cfg, _) = select_stream_config(&ranges, &stereo_desired).expect("select stereo");
+        assert_eq!(cfg.channels, 2);
+    }
+
+    #[test]
+    fn write_wav_batch_capped_finalizes_cleanly_at_cap_and_sanitizes_samples() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let wav_path = dir.path().join("capped.wav");
+        let spec = hound::WavSpec {
+            channels: 1,
+            sample_rate: 16_000,
+            bits_per_sample: 32,
+            sample_format: hound::SampleFormat::Float,
+        };
+        let mut writer = Some(create_wav_writer(&wav_path, spec, true).expect("writer"));
+        let mut samples_written = 0u64;
+        let mut write_failed = false;
+        let health = CaptureHealth::new(16_000, 1, Arc::new(AtomicBool::new(false)));
+
+        // Write 3 samples (including NaN and +Inf) under a cap of 4.
+        write_wav_batch_capped(
+            &mut writer,
+            &[0.25, f32::NAN, f32::INFINITY],
+            &mut samples_written,
+            4,
+            &mut write_failed,
+            &health,
+        );
+        assert!(!write_failed);
+        assert_eq!(samples_written, 3);
+        assert!(writer.is_some());
+
+        // Next batch crosses the cap of 4: writes the 4th sample, finalizes cleanly,
+        // sets write_failed, and records write_error.
+        write_wav_batch_capped(
+            &mut writer,
+            &[-0.5, 0.75, 0.9],
+            &mut samples_written,
+            4,
+            &mut write_failed,
+            &health,
+        );
+        assert!(write_failed);
+        assert_eq!(samples_written, 4);
+        assert!(writer.is_none(), "writer must be finalized and consumed");
+        let snap = health.snapshot(Instant::now());
+        assert!(
+            snap.write_error
+                .as_deref()
+                .is_some_and(|m| m.contains("4 GiB")),
+            "expected 4 GiB write_error, got {:?}",
+            snap.write_error
+        );
+
+        // WAV on disk must be cleanly finalized with exactly 4 sanitized samples.
+        let mut reader = hound::WavReader::open(&wav_path).expect("valid finalized WAV");
+        let decoded: Vec<f32> = reader.samples::<f32>().map(|s| s.unwrap()).collect();
+        assert_eq!(decoded, vec![0.25, 0.0, 0.0, -0.5]);
+    }
+
+    #[test]
+    fn sample_stats_health_and_downsample_sanitize_non_finite_samples() {
+        let bad = [f32::NAN, f32::INFINITY, f32::NEG_INFINITY, 0.2, -0.2];
+        let (peak, sum_sq) = sample_stats(&bad);
+        assert!(peak.is_finite() && (peak - 0.2).abs() < 1e-6);
+        assert!(sum_sq.is_finite() && (sum_sq - 0.08).abs() < 1e-6);
+
+        let health = CaptureHealth::new(16_000, 1, Arc::new(AtomicBool::new(false)));
+        health.note_chunk(&[f32::NAN, 0.0, f32::INFINITY, 0.0], Instant::now());
+        let snap = health.snapshot(Instant::now());
+        assert!(snap.rms.is_finite() && snap.rms == 0.0);
+        assert!(snap.peak.is_finite() && snap.peak == 0.0);
+        assert!(!snap.has_signal);
+
+        // Both short and long downsample paths sanitize non-finite values.
+        let short_ds = downsample_waveform(&bad, 128);
+        assert_eq!(short_ds, vec![0.0, 0.0, 0.0, 0.2, -0.2]);
+        let long_ds = downsample_waveform(&bad, 2);
+        assert!(long_ds.iter().all(|v| v.is_finite()));
+        assert!((long_ds[1] - 0.2).abs() < 1e-6);
+    }
+
+    #[test]
+    fn capture_health_tracks_rt_overrun_samples_and_push_converted_reports_drops() {
+        let health = CaptureHealth::new(16_000, 1, Arc::new(AtomicBool::new(false)));
+        assert_eq!(health.snapshot(Instant::now()).overrun_samples, 0);
+
+        let rb = HeapRb::<f32>::new(4);
+        let (mut prod, _cons) = rb.split();
+        let dropped = push_converted_samples(&mut prod, &[100i16; 7]);
+        assert_eq!(dropped, 3, "7 samples into 4-slot ring must drop 3");
+        health.note_overrun(dropped);
+        health.note_overrun(2);
+        assert_eq!(health.snapshot(Instant::now()).overrun_samples, 5);
     }
 }

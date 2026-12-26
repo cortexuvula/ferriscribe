@@ -25,11 +25,12 @@ pub async fn list_recordings(
     limit: Option<u32>,
     offset: Option<u32>,
 ) -> AppResult<Vec<RecordingSummary>> {
+    let limit = query_limit_or_default(limit);
+    let offset = offset.unwrap_or(0);
     let db = state.db.clone();
     tokio::task::spawn_blocking(move || {
         let conn = db.conn()?;
-        RecordingsRepo::list_all(&conn, limit.unwrap_or(50), offset.unwrap_or(0))
-            .map_err(AppError::from)
+        RecordingsRepo::list_all(&conn, limit, offset).map_err(AppError::from)
     })
     .await
     .map_err(join_err)?
@@ -165,6 +166,56 @@ pub async fn query_recordings(
     .map_err(join_err)?
 }
 
+/// Cancel any in-flight pipeline, standalone transcription, or document
+/// generation tokens matching the given soft-deleted recording IDs (#9.11).
+///
+/// Called immediately after soft-delete commits so trashed recordings stop
+/// consuming STT/LLM compute promptly instead of running to completion and
+/// failing with `"not_active"`. Returns the number of tokens newly signalled.
+pub(crate) fn cancel_active_work_for_recordings(
+    pipeline_cancels: &std::sync::Mutex<
+        std::collections::HashMap<String, tokio_util::sync::CancellationToken>,
+    >,
+    generation_locks: &std::sync::Mutex<
+        std::collections::HashMap<String, tokio_util::sync::CancellationToken>,
+    >,
+    ids: &[String],
+) -> usize {
+    if ids.is_empty() {
+        return 0;
+    }
+    let mut cancelled = 0usize;
+    {
+        let guard = pipeline_cancels.lock().unwrap_or_else(|e| e.into_inner());
+        for id in ids {
+            if let Some(token) = guard.get(id)
+                && !token.is_cancelled()
+            {
+                token.cancel();
+                cancelled += 1;
+            }
+        }
+    }
+    {
+        let guard = generation_locks.lock().unwrap_or_else(|e| e.into_inner());
+        for id in ids {
+            if let Some(token) = guard.get(id)
+                && !token.is_cancelled()
+            {
+                token.cancel();
+                cancelled += 1;
+            }
+        }
+    }
+    if cancelled > 0 {
+        tracing::info!(
+            cancelled,
+            "cancelled in-flight pipeline/generation work for trashed recordings"
+        );
+    }
+    cancelled
+}
+
 /// Move a recording to Trash (single delete).
 ///
 /// Soft-deletes: marks `deleted_at` on the row and removes it from FTS in
@@ -208,6 +259,14 @@ pub async fn delete_recording(state: tauri::State<'_, AppState>, id: String) -> 
     )
     .await
     .map_err(join_err)??;
+
+    // #9.11: cancel any active transcription/pipeline/generation for this
+    // trashed recording so it stops burning compute immediately.
+    cancel_active_work_for_recordings(
+        &state.pipeline_cancels,
+        &state.generation_locks,
+        std::slice::from_ref(&id),
+    );
 
     // Best-effort content sync push of the tombstone. Resolve the sync target
     // (owned PairedConnection + bearer + client) and the db clone here, then
@@ -615,6 +674,8 @@ pub async fn delete_all_recordings(
 
     let count = ids.len() as u32;
     let id_strs: Vec<String> = ids.iter().map(|i| i.to_string()).collect();
+    // #9.11: cancel any active pipelines/generations for the trashed recordings.
+    cancel_active_work_for_recordings(&state.pipeline_cancels, &state.generation_locks, &id_strs);
     spawn_recordings_push(parts, state.db.clone(), id_strs.clone());
     tracing::info!(
         count,
@@ -842,6 +903,8 @@ pub async fn delete_recordings_created_between(
 
     let count = ids.len() as u32;
     let id_strs: Vec<String> = ids.iter().map(|i| i.to_string()).collect();
+    // #9.11: cancel any active pipelines/generations for the trashed recordings.
+    cancel_active_work_for_recordings(&state.pipeline_cancels, &state.generation_locks, &id_strs);
     spawn_recordings_push(parts, state.db.clone(), id_strs.clone());
     tracing::info!(
         count,
@@ -1646,5 +1709,40 @@ mod tests {
             captured.contains("io_kind="),
             "shred_partial_import must emit static io_kind, got: {captured}"
         );
+    }
+
+    /// #9.11: soft-deleting recordings cancels matching active tokens in BOTH
+    /// `pipeline_cancels` and `generation_locks` without disturbing unrelated
+    /// recordings.
+    #[test]
+    fn cancel_active_work_for_recordings_cancels_only_matching_tokens() {
+        use std::collections::HashMap;
+        use std::sync::Mutex;
+        use tokio_util::sync::CancellationToken;
+
+        let p1 = CancellationToken::new();
+        let p2 = CancellationToken::new();
+        let g1 = CancellationToken::new();
+        let g2 = CancellationToken::new();
+
+        let pipeline_cancels = Mutex::new(HashMap::from([
+            ("rec-1".to_string(), p1.clone()),
+            ("rec-2".to_string(), p2.clone()),
+        ]));
+        let generation_locks = Mutex::new(HashMap::from([
+            ("rec-1".to_string(), g1.clone()),
+            ("rec-2".to_string(), g2.clone()),
+        ]));
+
+        let count = cancel_active_work_for_recordings(
+            &pipeline_cancels,
+            &generation_locks,
+            &["rec-1".to_string()],
+        );
+        assert_eq!(count, 2);
+        assert!(p1.is_cancelled());
+        assert!(g1.is_cancelled());
+        assert!(!p2.is_cancelled());
+        assert!(!g2.is_cancelled());
     }
 }

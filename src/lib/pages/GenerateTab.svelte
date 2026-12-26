@@ -1,6 +1,9 @@
 <script lang="ts">
-  import { onDestroy, onMount } from 'svelte';
+  import { onDestroy, onMount, untrack } from 'svelte';
   import { recordings, selectRecording } from '../stores/recordings.svelte';
+  import { pipeline } from '../stores/pipeline.svelte';
+  import { editorFrontier } from '../stores/editorFrontier';
+  import { editParticipant } from '../stores/editParticipant';
   import {
     generateSoap,
     generateReferral,
@@ -17,7 +20,8 @@
   import ContextPanel from '../components/ContextPanel.svelte';
   import { rsvp } from '../stores/rsvp.svelte';
   import type { DocKind } from '../stores/rsvp.svelte';
-  import { formatError, isTauriError } from '../types/errors';
+  import { isTauriError } from '../types/errors';
+  import { sanitizedErr } from '../utils/sanitizedErr';
   import { OfflineCancelled } from '../api/invokeWithOfflineHandling';
   import { letterAudiences } from '../stores/letterAudiences.svelte';
   import { toasts } from '../stores/toasts.svelte';
@@ -96,6 +100,28 @@
   // in a store) because the text is transient per-generation context, not
   // persisted recording metadata.
   const ocr = useOcr();
+
+  const pipelineActive = $derived(
+    recordings.selectedRecording ? pipeline.isActive(recordings.selectedRecording.id) : false,
+  );
+
+  // Ensure editorFrontier prepares the selected recording's coherent identity
+  // whenever editParticipant becomes ready (parity with EditorTab) so
+  // GeneratedDraftsBanner's Preview works immediately on GenerateTab too.
+  $effect(() => {
+    const id = recordings.selectedRecording?.id;
+    const ready = $editParticipant.ready;
+    if (!id || !ready) return;
+    let cancelled = false;
+    untrack(() => {
+      void editorFrontier
+        .prepare(id, () => !cancelled && recordings.selectedRecording?.id === id)
+        .catch(() => {});
+    });
+    return () => {
+      cancelled = true;
+    };
+  });
 
   // Load saved context + structured fields from recording metadata only when
   // the recording ID changes. Prevents overwriting user-typed values on the
@@ -339,6 +365,14 @@
   async function handleGenerate(type: 'soap' | 'referral' | 'letter' | 'peer_discussion') {
     if (!recordings.selectedRecording) return;
     const recordingId = recordings.selectedRecording.id;
+    if (pipeline.isActive(recordingId)) {
+      toasts.error('Wait for the active transcription pipeline to finish before generating documents.');
+      return;
+    }
+    if (ocr.ocrLoading) {
+      toasts.error('Document OCR is still in progress — wait for it to finish before generating.');
+      return;
+    }
     const recordingDisplayName =
       recordings.selectedRecording.patient_name || recordings.selectedRecording.filename;
     const runId = generation.startGenerating(type, recordingId);
@@ -378,55 +412,6 @@
         generation.finish(runId);
         return;
       }
-      generation.finish(runId);
-      const stillCurrent = recordings.selectedRecording?.id === recordingId;
-      // Invalidate in-flight freshness responses only when still viewing this
-      // recording — a completed background run must not flicker another
-      // recording's freshness badge.
-      if (stillCurrent) {
-        freshnessReq++;
-        freshnessRevision++;
-      }
-      const label = type === 'soap' ? 'SOAP note' : type === 'referral' ? 'Referral letter' : type === 'letter' ? 'Letter' : 'Peer discussion note';
-      const switchSuffix = stillCurrent ? '' : ` for ${recordingDisplayName}`;
-      if (outcome.outcome === 'applied') {
-        // Only re-select when the user hasn't moved on mid-generation —
-        // an unconditional selectRecording would hijack the view back to a
-        // recording they deliberately switched away from (the pipeline store
-        // guards the same way).
-        await Promise.all([
-          ...(stillCurrent ? [selectRecording(recordingId)] : []),
-          recordings.load(),
-        ]);
-        toasts.success(`${label} generated${switchSuffix}`);
-        if (type === 'soap' && settings.state.soap_notification_sound) {
-          playSoapCompleteChime();
-        }
-      } else if (outcome.outcome === 'draft_retained') {
-        // Clinician edits were kept; the output is an encrypted draft.
-        // Never reload another recording's drafts under this conflict toast.
-        await Promise.all([
-          recordings.load(),
-          ...(stillCurrent ? [generatedDrafts.load()] : []),
-        ]);
-        toasts.error(
-          stillCurrent
-            ? `${label} not applied — your edits were kept. The generated ${label} is saved as a local encrypted draft for review.`
-            : `${label} not applied${switchSuffix} — your edits were kept. Switch back to that recording to review the local encrypted draft.`,
-        );
-      } else {
-        // Preservation failure: the output is held in session retry
-        // memory; the banner offers Retry Save Draft, and the app refuses
-        // to quit until it is resolved.
-        if (stillCurrent) {
-          await generatedDrafts.load();
-        }
-        toasts.error(
-          stillCurrent
-            ? `${label} could not be saved to the encrypted store — use Retry Save Draft in the drafts banner before closing the app.`
-            : `${label} could not be saved to the encrypted store${switchSuffix} — switch back to that recording and use Retry Save Draft before closing the app.`,
-        );
-      }
     } catch (e) {
       if (e instanceof OfflineCancelled) {
         // Dialog already informed the user; restore idle state without an error banner.
@@ -439,7 +424,73 @@
         generation.finish(runId);
         return;
       }
-      generation.setError(formatError(e) || `Failed to generate ${type}`, recordingId, runId);
+      generation.setError(`Failed to generate ${type}: ${sanitizedErr(e)}`, recordingId, runId);
+      return;
+    }
+
+    generation.finish(runId);
+    const stillCurrent = recordings.selectedRecording?.id === recordingId;
+    // Invalidate in-flight freshness responses only when still viewing this
+    // recording — a completed background run must not flicker another
+    // recording's freshness badge.
+    if (stillCurrent) {
+      freshnessReq++;
+      freshnessRevision++;
+    }
+    const label = type === 'soap' ? 'SOAP note' : type === 'referral' ? 'Referral letter' : type === 'letter' ? 'Letter' : 'Peer discussion note';
+    const switchSuffix = stillCurrent ? '' : ` for ${recordingDisplayName}`;
+    if (outcome.outcome === 'applied') {
+      // Only re-select when the user hasn't moved on mid-generation —
+      // an unconditional selectRecording would hijack the view back to a
+      // recording they deliberately switched away from (the pipeline store
+      // guards the same way). Isolate refresh errors so a transient read
+      // failure after a successful generation is surfaced honestly rather
+      // than swallowed by a no-op setError.
+      try {
+        await Promise.all([
+          ...(stillCurrent ? [selectRecording(recordingId)] : []),
+          recordings.load(),
+        ]);
+        toasts.success(`${label} generated${switchSuffix}`);
+        if (type === 'soap' && settings.state.soap_notification_sound) {
+          playSoapCompleteChime();
+        }
+      } catch (refreshErr) {
+        console.error('Failed to refresh recording after generation:', sanitizedErr(refreshErr));
+        toasts.error(`${label} generated${switchSuffix}, but failed to refresh view: ${sanitizedErr(refreshErr)}`);
+      }
+    } else if (outcome.outcome === 'draft_retained') {
+      // Clinician edits were kept; the output is an encrypted draft.
+      // Never reload another recording's drafts under this conflict toast.
+      try {
+        await Promise.all([
+          recordings.load(),
+          ...(stillCurrent ? [generatedDrafts.load()] : []),
+        ]);
+      } catch (refreshErr) {
+        console.error('Failed to refresh drafts after conflict:', sanitizedErr(refreshErr));
+      }
+      toasts.error(
+        stillCurrent
+          ? `${label} not applied — your edits were kept. The generated ${label} is saved as a local encrypted draft for review.`
+          : `${label} not applied${switchSuffix} — your edits were kept. Switch back to that recording to review the local encrypted draft.`,
+      );
+    } else {
+      // Preservation failure: the output is held in session retry
+      // memory; the banner offers Retry Save Draft, and the app refuses
+      // to quit until it is resolved.
+      if (stillCurrent) {
+        try {
+          await generatedDrafts.load();
+        } catch (refreshErr) {
+          console.error('Failed to refresh drafts after preservation failure:', sanitizedErr(refreshErr));
+        }
+      }
+      toasts.error(
+        stillCurrent
+          ? `${label} could not be saved to the encrypted store — use Retry Save Draft in the drafts banner before closing the app.`
+          : `${label} could not be saved to the encrypted store${switchSuffix} — switch back to that recording and use Retry Save Draft before closing the app.`,
+      );
     }
   }
 
@@ -449,7 +500,7 @@
     } catch (e) {
       // Do not call generation.setError() here: that clears `generating` while
       // the backend generation may still be running. Surface the failure via toast.
-      toasts.error(formatError(e) || 'Failed to cancel generation');
+      toasts.error(`Failed to cancel generation: ${sanitizedErr(e)}`);
     }
   }
 </script>
@@ -533,6 +584,8 @@
         generatedReferral={recordings.selectedRecording.referral}
         generatedLetter={recordings.selectedRecording.letter}
         generatedPeerDiscussion={recordings.selectedRecording.peer_discussion}
+        ocrLoading={ocr.ocrLoading}
+        {pipelineActive}
         {freshness}
       />
     </div>

@@ -834,7 +834,7 @@ pub fn ahc_cluster(embeddings: &[Vec<f64>], threshold: f64) -> Result<Vec<usize>
     }
 
     // L2-normalize each embedding (zero-norm vectors stay zero).
-    let mut clusters: Vec<(Vec<usize>, Vec<f64>)> = Vec::with_capacity(n);
+    let mut centroids: Vec<Vec<f64>> = Vec::with_capacity(n);
     for (idx, emb) in embeddings.iter().enumerate() {
         if emb.len() != dim {
             return Err(VbxError::ShapeMismatch(format!(
@@ -853,61 +853,157 @@ pub fn ahc_cluster(embeddings: &[Vec<f64>], threshold: f64) -> Result<Vec<usize>
         } else {
             vec![0.0; dim]
         };
-        clusters.push((vec![idx], normed));
+        centroids.push(normed);
     }
 
-    let thresh_sq = threshold * threshold;
-    while clusters.len() > 1 {
-        let mut best_pair: Option<(usize, usize)> = None;
-        let mut best_dist_sq = f64::INFINITY;
+    // Compact upper-triangular squared Euclidean distance matrix for O(N^2 * D)
+    // initialization + O(k) Lance-Williams centroid updates per merge.
+    let mut row_off = vec![0usize; n];
+    let mut total_pairs = 0usize;
+    for (i, off) in row_off.iter_mut().enumerate() {
+        *off = total_pairs;
+        total_pairs += n - 1 - i;
+    }
+    let mut dist_sq = vec![0.0_f64; total_pairs];
+    let mut nn_idx = vec![0usize; n];
+    let mut nn_dist = vec![f64::INFINITY; n];
 
-        for i in 0..clusters.len() {
-            for j in (i + 1)..clusters.len() {
-                let d_sq: f64 = clusters[i]
-                    .1
-                    .iter()
-                    .zip(clusters[j].1.iter())
-                    .map(|(&a, &b)| {
-                        let diff = a - b;
-                        diff * diff
-                    })
-                    .sum();
-                if d_sq < best_dist_sq {
-                    best_dist_sq = d_sq;
-                    best_pair = Some((i, j));
-                }
+    for i in 0..n {
+        let ci = &centroids[i];
+        let base = row_off[i];
+        for j in (i + 1)..n {
+            let cj = &centroids[j];
+            let mut d = 0.0_f64;
+            for k in 0..dim {
+                let diff = ci[k] - cj[k];
+                d += diff * diff;
+            }
+            dist_sq[base + (j - i - 1)] = d;
+            if d < nn_dist[i] || (d == nn_dist[i] && j < nn_idx[i]) {
+                nn_dist[i] = d;
+                nn_idx[i] = j;
+            }
+            if d < nn_dist[j] || (d == nn_dist[j] && i < nn_idx[j]) {
+                nn_dist[j] = d;
+                nn_idx[j] = i;
+            }
+        }
+    }
+    // `centroids` is no longer needed once pairwise squared distances are cached;
+    // Lance-Williams UPGMC updates squared distances exactly in O(1) per pair.
+    drop(centroids);
+
+    #[inline]
+    fn pair_idx(row_off: &[usize], a: usize, b: usize) -> usize {
+        if a < b {
+            row_off[a] + (b - a - 1)
+        } else {
+            row_off[b] + (a - b - 1)
+        }
+    }
+
+    let mut members: Vec<Vec<usize>> = (0..n).map(|idx| vec![idx]).collect();
+    let mut active_ids: Vec<usize> = (0..n).collect();
+
+    let thresh_sq = threshold * threshold;
+    while active_ids.len() > 1 {
+        // Find global minimum distance pair (i < j), breaking ties lexicographically
+        // by earliest member index (exact match with sequential scan order).
+        let mut best_dist_sq = f64::INFINITY;
+        let mut best_i = 0usize;
+        let mut best_j = 0usize;
+        for &u in &active_ids {
+            let d = nn_dist[u];
+            if d > best_dist_sq {
+                continue;
+            }
+            let v = nn_idx[u];
+            let (a, b) = if u < v { (u, v) } else { (v, u) };
+            if d < best_dist_sq || (d == best_dist_sq && (a, b) < (best_i, best_j)) {
+                best_dist_sq = d;
+                best_i = a;
+                best_j = b;
             }
         }
 
         if best_dist_sq > thresh_sq {
             break;
         }
-        let Some((i, j)) = best_pair else {
-            break;
-        };
 
-        // Merge cluster j into cluster i using weighted centroid mean (exact
-        // UPGMC / scipy `method="centroid"`).
-        let (members_j, centroid_j) = clusters.remove(j);
-        let (members_i, centroid_i) = &mut clusters[i];
-        let wi = members_i.len() as f64;
-        let wj = members_j.len() as f64;
+        let i = best_i;
+        let j = best_j;
+
+        // Merge cluster j into cluster i (i < j keeps slot i equal to its
+        // smallest member index).
+        let wi = members[i].len() as f64;
+        let wj = members[j].len() as f64;
         let w_total = wi + wj;
-        for (ci, cj) in centroid_i.iter_mut().zip(centroid_j.iter()) {
-            *ci = (*ci * wi + *cj * wj) / w_total;
+        let alpha = wi / w_total;
+        let beta = wj / w_total;
+        let gamma_lw = alpha * beta * best_dist_sq;
+
+        let members_j = std::mem::take(&mut members[j]);
+        members[i].extend(members_j);
+
+        // Remove j from active_ids while preserving sorted ascending order.
+        if let Ok(pos) = active_ids.binary_search(&j) {
+            active_ids.remove(pos);
         }
-        members_i.extend(members_j);
+
+        // Update distances d^2(i_new, m) via exact UPGMC Lance-Williams formula:
+        //   d^2(i U j, m) = alpha * d^2(i, m) + beta * d^2(j, m) - alpha * beta * d^2(i, j)
+        // and maintain nearest-neighbor cache in O(k).
+        nn_dist[i] = f64::INFINITY;
+        nn_idx[i] = 0;
+
+        let mut need_recompute: Vec<usize> = Vec::new();
+        for &m in &active_ids {
+            if m == i {
+                continue;
+            }
+            let d_im = dist_sq[pair_idx(&row_off, i, m)];
+            let d_jm = dist_sq[pair_idx(&row_off, j, m)];
+            let d_new = (alpha * d_im + beta * d_jm - gamma_lw).max(0.0);
+            dist_sq[pair_idx(&row_off, i, m)] = d_new;
+
+            if d_new < nn_dist[i] || (d_new == nn_dist[i] && m < nn_idx[i]) {
+                nn_dist[i] = d_new;
+                nn_idx[i] = m;
+            }
+
+            if nn_idx[m] == i || nn_idx[m] == j {
+                // Centroid linkage can increase distance after a merge, so
+                // clusters whose nearest neighbor was i or j must rescan.
+                need_recompute.push(m);
+            } else if d_new < nn_dist[m] || (d_new == nn_dist[m] && i < nn_idx[m]) {
+                nn_dist[m] = d_new;
+                nn_idx[m] = i;
+            }
+        }
+
+        for m in need_recompute {
+            let mut best_d = f64::INFINITY;
+            let mut best_v = 0usize;
+            for &v in &active_ids {
+                if v == m {
+                    continue;
+                }
+                let d = dist_sq[pair_idx(&row_off, m, v)];
+                if d < best_d || (d == best_d && v < best_v) {
+                    best_d = d;
+                    best_v = v;
+                }
+            }
+            nn_dist[m] = best_d;
+            nn_idx[m] = best_v;
+        }
     }
 
-    // Sort clusters deterministically by earliest member index.
-    for (members, _) in &mut clusters {
-        members.sort_unstable();
-    }
-    clusters.sort_by_key(|(members, _)| members[0]);
-
+    // `active_ids` is already sorted ascending by earliest member index because
+    // each merge folds the larger slot `j` into the smaller slot `i`.
     let mut labels = vec![0usize; n];
-    for (cluster_id, (members, _)) in clusters.iter().enumerate() {
-        for &m in members {
+    for (cluster_id, &slot) in active_ids.iter().enumerate() {
+        for &m in &members[slot] {
             labels[m] = cluster_id;
         }
     }
@@ -1075,13 +1171,21 @@ fn forward_backward_hmm(
 
     // Marginal posteriors gamma[t, s] = exp(logA[t, s] + logB[t, s] - log_px)
     let mut gamma = Array2::<f64>::zeros((t_len, s_len));
+    let uniform = 1.0 / s_len as f64;
     for t in 0..t_len {
         for s in 0..s_len {
             buf[s] = log_a[[t, s]] + log_b[[t, s]];
         }
         let row_lse = logsumexp_slice(&buf);
-        for s in 0..s_len {
-            gamma[[t, s]] = (buf[s] - row_lse).exp();
+        if row_lse.is_finite() {
+            for s in 0..s_len {
+                let p = (buf[s] - row_lse).exp();
+                gamma[[t, s]] = if p.is_finite() { p } else { 0.0 };
+            }
+        } else {
+            for s in 0..s_len {
+                gamma[[t, s]] = uniform;
+            }
         }
     }
 
@@ -1168,6 +1272,44 @@ fn deterministic_kmeans(features: &Array2<f64>, k: usize, max_iters: usize) -> V
                 let inv = 1.0 / counts[ci] as f64;
                 for c in 0..d {
                     centroids[ci][c] = sums[ci][c] * inv;
+                }
+            }
+        }
+
+        // Reseed any empty cluster from the highest-error point belonging to a
+        // cluster with >= 2 members so `compact_labels` does not silently drop
+        // below the caller's requested `k` (e.g. `min_speakers`).
+        for ci in 0..k {
+            if counts[ci] != 0 {
+                continue;
+            }
+            let mut best_r: Option<usize> = None;
+            let mut best_err = -1.0_f64;
+            for r in 0..t {
+                let owner = labels[r];
+                if counts[owner] <= 1 {
+                    continue;
+                }
+                let mut d_sq = 0.0_f64;
+                for c in 0..d {
+                    let diff = features[[r, c]] - centroids[owner][c];
+                    d_sq += diff * diff;
+                }
+                if d_sq > best_err {
+                    best_err = d_sq;
+                    best_r = Some(r);
+                }
+            }
+            if let Some(r) = best_r {
+                let old_owner = labels[r];
+                labels[r] = ci;
+                counts[old_owner] -= 1;
+                counts[ci] = 1;
+                for c in 0..d {
+                    let v = features[[r, c]];
+                    centroids[ci][c] = v;
+                    sums[old_owner][c] -= v;
+                    centroids[old_owner][c] = sums[old_owner][c] / counts[old_owner] as f64;
                 }
             }
         }
@@ -1400,14 +1542,22 @@ pub fn vbx_cluster(
             let lpi: Vec<f64> = pi.iter().map(|&p| (p.max(0.0) + eps).ln()).collect();
             let mut row_scores = vec![0.0_f64; s_len];
             let mut total_ll = 0.0_f64;
+            let uniform = 1.0 / s_len as f64;
             for t in 0..t_len {
                 for s in 0..s_len {
                     row_scores[s] = log_p[[t, s]] + lpi[s];
                 }
                 let lse = logsumexp_slice(&row_scores);
-                total_ll += lse;
-                for s in 0..s_len {
-                    gamma[[t, s]] = (row_scores[s] - lse).exp();
+                if lse.is_finite() {
+                    total_ll += lse;
+                    for s in 0..s_len {
+                        let p = (row_scores[s] - lse).exp();
+                        gamma[[t, s]] = if p.is_finite() { p } else { 0.0 };
+                    }
+                } else {
+                    for s in 0..s_len {
+                        gamma[[t, s]] = uniform;
+                    }
                 }
             }
             pi.fill(0.0);
@@ -1428,32 +1578,37 @@ pub fn vbx_cluster(
             gamma = new_gamma;
 
             // Update speaker priors pi (eq. 24).
-            let mut row_buf = vec![0.0_f64; s_len];
-            let mut trans_acc = vec![0.0_f64; s_len];
-            for t in 0..(t_len - 1) {
-                for s in 0..s_len {
-                    row_buf[s] = log_a[[t, s]];
-                }
-                let lse_a = logsumexp_slice(&row_buf);
-                for s in 0..s_len {
-                    let val = (lse_a + log_p[[t + 1, s]] + log_b[[t + 1, s]] - total_ll).exp();
-                    if val.is_finite() {
-                        trans_acc[s] += val;
+            if total_ll.is_finite() {
+                let mut row_buf = vec![0.0_f64; s_len];
+                let mut trans_acc = vec![0.0_f64; s_len];
+                for t in 0..(t_len - 1) {
+                    for s in 0..s_len {
+                        row_buf[s] = log_a[[t, s]];
+                    }
+                    let lse_a = logsumexp_slice(&row_buf);
+                    if !lse_a.is_finite() {
+                        continue;
+                    }
+                    for s in 0..s_len {
+                        let val = (lse_a + log_p[[t + 1, s]] + log_b[[t + 1, s]] - total_ll).exp();
+                        if val.is_finite() {
+                            trans_acc[s] += val;
+                        }
                     }
                 }
-            }
-            let mut pi_new = vec![0.0_f64; s_len];
-            let mut pi_sum = 0.0_f64;
-            for s in 0..s_len {
-                let p = gamma[[0, s]] + (1.0 - loop_p) * pi[s] * trans_acc[s];
-                pi_new[s] = p.max(0.0);
-                pi_sum += pi_new[s];
-            }
-            if pi_sum > 0.0 {
-                for p in &mut pi_new {
-                    *p /= pi_sum;
+                let mut pi_new = vec![0.0_f64; s_len];
+                let mut pi_sum = 0.0_f64;
+                for s in 0..s_len {
+                    let p = gamma[[0, s]] + (1.0 - loop_p) * pi[s] * trans_acc[s];
+                    pi_new[s] = p.max(0.0);
+                    pi_sum += pi_new[s];
                 }
-                pi = pi_new;
+                if pi_sum > 0.0 {
+                    for p in &mut pi_new {
+                        *p /= pi_sum;
+                    }
+                    pi = pi_new;
+                }
             }
             total_ll
         };
@@ -1468,10 +1623,13 @@ pub fn vbx_cluster(
             }
         }
         let elbo = log_px + fb * 0.5 * kl_sum;
+        if !elbo.is_finite() {
+            break;
+        }
         elbo_history.push(elbo);
 
-        if iter > 0 {
-            let delta = elbo - elbo_history[iter - 1];
+        if iter > 0 && elbo_history.len() >= 2 {
+            let delta = elbo - elbo_history[elbo_history.len() - 2];
             if delta < config.epsilon {
                 break;
             }
@@ -1496,6 +1654,7 @@ pub fn vbx_cluster(
 
     // Hard assignments restricted to surviving VBx speakers.
     let mut raw_assignments = Vec::with_capacity(t_len);
+    let mut col_has_hard_win = vec![false; s_len];
     for t in 0..t_len {
         let best_s = active_cols
             .iter()
@@ -1506,8 +1665,33 @@ pub fn vbx_cluster(
                     .then_with(|| b.cmp(&a))
             })
             .unwrap_or(active_cols[0]);
+        col_has_hard_win[best_s] = true;
         raw_assignments.push(best_s);
     }
+
+    // Prune zombie VBx components (`pi[s] > threshold` with 0 hard assignment
+    // wins) so downstream centroid builders cannot emit phantom speakers or
+    // exceed `max_speakers`.
+    let mut pruned_pi_sum = 0.0_f64;
+    for s in 0..s_len {
+        if !col_has_hard_win[s] {
+            pi[s] = 0.0;
+        } else {
+            pruned_pi_sum += pi[s];
+        }
+    }
+    if pruned_pi_sum > 0.0 {
+        for p in &mut pi {
+            *p /= pruned_pi_sum;
+        }
+    } else {
+        let winners = col_has_hard_win.iter().filter(|&&w| w).count().max(1);
+        let share = 1.0 / winners as f64;
+        for (s, &won) in col_has_hard_win.iter().enumerate() {
+            pi[s] = if won { share } else { 0.0 };
+        }
+    }
+
     let mut assignments = compact_labels(&raw_assignments);
     let mut num_speakers = assignments.iter().copied().max().map_or(0, |m| m + 1);
 
@@ -1543,6 +1727,61 @@ pub fn vbx_cluster(
         constrained_override,
         elbo_history,
     })
+}
+
+/// Select the surviving VBx component columns eligible for soft-responsibility
+/// speaker centroids, excluding zombie components (`pi[s] > prune_threshold` that
+/// win zero hard assignments in `gamma`) and enforcing `max_speakers`.
+///
+/// Returns an empty `Vec` if `vbx_res.constrained_override` is true or if the
+/// filtered column count would exceed `max_speakers` (signalling the caller to
+/// use hard-assignment centroids capped at `vbx_res.num_speakers`).
+pub(crate) fn select_vbx_natural_columns(
+    vbx_res: &VbxResult,
+    prune_threshold: f64,
+    max_speakers: Option<usize>,
+) -> Vec<usize> {
+    if vbx_res.constrained_override {
+        return Vec::new();
+    }
+    let candidate_cols: Vec<usize> = vbx_res
+        .pi
+        .iter()
+        .enumerate()
+        .filter_map(|(s, &w)| (w > prune_threshold).then_some(s))
+        .collect();
+    if candidate_cols.is_empty() {
+        return Vec::new();
+    }
+
+    let (t_len, s_len) = vbx_res.gamma.dim();
+    let mut has_win = vec![false; s_len];
+    for t in 0..t_len {
+        if let Some(best_s) = candidate_cols
+            .iter()
+            .copied()
+            .filter(|&c| c < s_len)
+            .max_by(|&a, &b| {
+                vbx_res.gamma[[t, a]]
+                    .total_cmp(&vbx_res.gamma[[t, b]])
+                    .then_with(|| b.cmp(&a))
+            })
+        {
+            has_win[best_s] = true;
+        }
+    }
+
+    let active: Vec<usize> = candidate_cols
+        .into_iter()
+        .filter(|&c| c < s_len && has_win[c])
+        .collect();
+
+    if let Some(max_s) = max_speakers.filter(|&m| m > 0)
+        && active.len() > max_s
+    {
+        return Vec::new();
+    }
+    active
 }
 
 // ---------------------------------------------------------------------------
@@ -2010,5 +2249,210 @@ mod tests {
         ];
         let labels = ahc_cluster(&embs, 0.6).unwrap();
         assert_eq!(labels, vec![0, 0, 1, 1]);
+    }
+
+    /// Naive O(N^3 * D) centroid-linkage reference for verifying exact
+    /// equivalence of the O(N^2 * D) Lance-Williams implementation.
+    fn ahc_cluster_naive_reference(embeddings: &[Vec<f64>], threshold: f64) -> Vec<usize> {
+        let n = embeddings.len();
+        let dim = embeddings[0].len();
+        let mut clusters: Vec<(Vec<usize>, Vec<f64>)> = embeddings
+            .iter()
+            .enumerate()
+            .map(|(idx, emb)| {
+                let norm = emb.iter().map(|&v| v * v).sum::<f64>().sqrt();
+                let normed = if norm > 0.0 {
+                    emb.iter().map(|&v| v / norm).collect()
+                } else {
+                    vec![0.0; dim]
+                };
+                (vec![idx], normed)
+            })
+            .collect();
+        let thresh_sq = threshold * threshold;
+        while clusters.len() > 1 {
+            let mut best_pair = None;
+            let mut best_d = f64::INFINITY;
+            for i in 0..clusters.len() {
+                for j in (i + 1)..clusters.len() {
+                    let d: f64 = clusters[i]
+                        .1
+                        .iter()
+                        .zip(clusters[j].1.iter())
+                        .map(|(&a, &b)| (a - b) * (a - b))
+                        .sum();
+                    if d < best_d {
+                        best_d = d;
+                        best_pair = Some((i, j));
+                    }
+                }
+            }
+            if best_d > thresh_sq {
+                break;
+            }
+            let (i, j) = best_pair.unwrap();
+            let (mj, cj) = clusters.remove(j);
+            let (mi, ci) = &mut clusters[i];
+            let wi = mi.len() as f64;
+            let wj = mj.len() as f64;
+            let wt = wi + wj;
+            for (a, b) in ci.iter_mut().zip(cj.iter()) {
+                *a = (*a * wi + *b * wj) / wt;
+            }
+            mi.extend(mj);
+        }
+        for (m, _) in &mut clusters {
+            m.sort_unstable();
+        }
+        clusters.sort_by_key(|(m, _)| m[0]);
+        let mut labels = vec![0usize; n];
+        for (cid, (m, _)) in clusters.iter().enumerate() {
+            for &idx in m {
+                labels[idx] = cid;
+            }
+        }
+        labels
+    }
+
+    #[test]
+    fn ahc_optimized_matches_naive_reference_and_scales_to_large_n() {
+        // 1. Exact equivalence across 60 embeddings in 32-D with 4 speakers + zero/duplicate edge cases.
+        let dim = 32;
+        let mut embs = Vec::with_capacity(60);
+        for i in 0..56 {
+            let spk = i % 4;
+            let mut v = vec![0.0_f64; dim];
+            v[spk * 4] = 1.0;
+            v[spk * 4 + 1] = 0.5;
+            for (d, slot) in v.iter_mut().enumerate() {
+                *slot += 0.12 * ((i * 17 + d * 31) as f64).sin();
+            }
+            embs.push(v);
+        }
+        // Add duplicate and zero vectors to stress tie-breaking.
+        embs.push(embs[0].clone());
+        embs.push(embs[1].clone());
+        embs.push(vec![0.0; dim]);
+        embs.push(vec![0.0; dim]);
+
+        for &thresh in &[0.3, 0.6, 1.0, 1.4] {
+            let fast = ahc_cluster(&embs, thresh).unwrap();
+            let naive = ahc_cluster_naive_reference(&embs, thresh);
+            assert_eq!(
+                fast, naive,
+                "optimized AHC diverged from naive reference at threshold={thresh}"
+            );
+        }
+
+        // 2. Large-N runtime regression guard (N = 1,024, D = 64 — previously O(N^3 * D) stall).
+        let n_large = 1_024;
+        let d_large = 64;
+        let mut large_embs = Vec::with_capacity(n_large);
+        for i in 0..n_large {
+            let spk = i % 3;
+            let mut v = vec![0.0_f64; d_large];
+            v[spk * 8] = 1.0;
+            for (d, slot) in v.iter_mut().enumerate() {
+                *slot += 0.05 * ((i * 13 + d * 7) as f64).sin();
+            }
+            large_embs.push(v);
+        }
+        let start = std::time::Instant::now();
+        let labels = ahc_cluster(&large_embs, 0.6).unwrap();
+        let elapsed = start.elapsed();
+        assert_eq!(labels.len(), n_large);
+        let num_clusters = labels.iter().copied().max().unwrap_or(0) + 1;
+        assert_eq!(num_clusters, 3, "expected 3 clusters on 3-speaker large_N");
+        assert!(
+            elapsed < std::time::Duration::from_secs(5),
+            "AHC on N={n_large} took {elapsed:?}, expected O(N^2 * D) speed"
+        );
+    }
+
+    #[test]
+    fn select_vbx_natural_columns_filters_zombie_components_and_enforces_max_speakers() {
+        // Synthetic VbxResult where column 2 has pi = 1e-4 (> 1e-7) but wins 0
+        // argmax assignments (zombie speaker).
+        let gamma = Array2::from_shape_vec(
+            (4, 3),
+            vec![
+                0.98, 0.01, 0.01, // wins col 0
+                0.97, 0.02, 0.01, // wins col 0
+                0.01, 0.98, 0.01, // wins col 1
+                0.02, 0.97, 0.01, // wins col 1
+            ],
+        )
+        .unwrap();
+        let res = VbxResult {
+            gamma,
+            pi: vec![0.50, 0.4999, 0.0001],
+            assignments: vec![0, 0, 1, 1],
+            num_speakers: 2,
+            constrained_override: false,
+            elbo_history: vec![-1.0],
+        };
+
+        // Zombie column 2 must be filtered out even when max_speakers is None or Some(2).
+        assert_eq!(select_vbx_natural_columns(&res, 1e-7, None), vec![0, 1]);
+        assert_eq!(select_vbx_natural_columns(&res, 1e-7, Some(2)), vec![0, 1]);
+        // If active winners still exceed max_speakers, return empty to force hard-assignment cap.
+        assert!(select_vbx_natural_columns(&res, 1e-7, Some(1)).is_empty());
+    }
+
+    #[test]
+    fn vbx_guards_neg_inf_logsumexp_underflow_and_reseeds_empty_kmeans_clusters() {
+        // 1. Extreme-magnitude features that underflow log_p / logsumexp to -inf
+        //    must NEVER poison gamma, pi, or elbo with NaN.
+        let extreme = Array2::from_shape_vec(
+            (6, 2),
+            vec![
+                1e200, 0.0, 1e200, 1.0, -1e200, 0.0, -1e200, 1.0, 0.0, 1e200, 1.0, 1e200,
+            ],
+        )
+        .unwrap();
+        let psi = vec![10.0, 10.0];
+        let init_gamma = ahc_labels_to_soft_posteriors(&[0, 0, 1, 1, 2, 2], 7.0);
+        for loop_p in [0.0, 0.85] {
+            let cfg = VbxConfig {
+                loop_p,
+                max_iters: 10,
+                ..VbxConfig::default()
+            };
+            let res = vbx_cluster(&extreme, &psi, &init_gamma, &cfg).unwrap();
+            assert!(
+                res.gamma.iter().all(|v| v.is_finite()),
+                "non-finite gamma on underflow (loop_p={loop_p})"
+            );
+            assert!(
+                res.pi.iter().all(|v| v.is_finite()),
+                "non-finite pi on underflow (loop_p={loop_p})"
+            );
+            assert!(
+                res.elbo_history.iter().all(|v| v.is_finite()),
+                "non-finite elbo on underflow (loop_p={loop_p})"
+            );
+        }
+
+        // 2. deterministic_kmeans with k == distinct points must reseed any
+        //    empty cluster instead of collapsing below min_speakers.
+        let pts = Array2::from_shape_vec(
+            (6, 2),
+            vec![
+                0.0, 0.0, // cluster 0
+                0.01, 0.0, // near 0
+                0.02, 0.0, // near 0
+                10.0, 0.0, // far
+                10.01, 0.0, // near 10
+                5.0, 0.0, // midpoint that can get stolen during updates
+            ],
+        )
+        .unwrap();
+        let labels = deterministic_kmeans(&pts, 4, 30);
+        let distinct: std::collections::HashSet<usize> = labels.iter().copied().collect();
+        assert_eq!(
+            distinct.len(),
+            4,
+            "deterministic_kmeans must preserve requested k=4 clusters when >=4 distinct points exist: {labels:?}"
+        );
     }
 }

@@ -74,14 +74,16 @@ pub async fn process_recording(
         super::generation::validate_patient_context(pc)?;
     }
     // Validate context size up-front (fail fast before transcription runs).
-    if let Some(ref ctx) = context
-        && ctx.len() > super::generation::MAX_CONTEXT_CHARS
-    {
-        return Err(AppError::InvalidInput(format!(
-            "Context too large: {} chars, limit is {}",
-            ctx.len(),
-            super::generation::MAX_CONTEXT_CHARS
-        )));
+    // #9.17: compare Unicode scalar count (`chars().count()`), matching
+    // `recordings_edit.rs` and `generation::helpers`.
+    if let Some(ref ctx) = context {
+        let char_count = ctx.chars().count();
+        if char_count > super::generation::MAX_CONTEXT_CHARS {
+            return Err(AppError::InvalidInput(format!(
+                "Context too large: {char_count} chars, limit is {}",
+                super::generation::MAX_CONTEXT_CHARS
+            )));
+        }
     }
 
     let rid = recording_id.clone();
@@ -307,6 +309,47 @@ pub async fn process_recording(
     }
 }
 
+/// Map an [`AppError`] to a PHI-safe, clinician-facing summary string for
+/// `pipeline-progress` IPC events and the LAN mobile `JobRegistry` (#9.7 /
+/// IPC-7).
+///
+/// Never forwards raw `Display` output (`other.to_string()`), which can embed
+/// filesystem paths, imported filenames (patient names), SQL/SQLite messages,
+/// or provider response echoes.
+pub(crate) fn sanitize_progress_error(err: &AppError) -> String {
+    match err {
+        AppError::SttProvider { .. } => {
+            "Transcription failed. Check your STT provider settings and try again.".into()
+        }
+        AppError::AiProvider { .. } => {
+            "AI generation failed. Check your local AI provider and try again.".into()
+        }
+        AppError::Audio { .. } => {
+            "Audio processing failed. Verify the recording file and try again.".into()
+        }
+        AppError::Database { .. } => "Database operation failed. Please try again.".into(),
+        AppError::Io(_) => {
+            "File operation failed. Check storage permissions and disk space.".into()
+        }
+        AppError::InvalidInput(_) => "Request rejected due to invalid input.".into(),
+        AppError::Processing { .. } => {
+            "Processing failed. Please retry or check application logs.".into()
+        }
+        AppError::Config { .. } | AppError::InvalidEndpoint { .. } => {
+            "Configuration error. Check Settings and try again.".into()
+        }
+        AppError::Security { .. } => {
+            "Security check failed. Check encryption and keychain status.".into()
+        }
+        AppError::HttpClient(_) => {
+            "Local provider network error. Check connection settings and try again.".into()
+        }
+        AppError::Cancelled => "Cancelled.".into(),
+        AppError::EndpointOffline { .. } => "Configured local provider is offline.".into(),
+        _ => format!("Processing failed ({}).", err.kind_str()),
+    }
+}
+
 /// Map a pipeline stage error to the terminal `pipeline-progress` `(stage, error)`
 /// payload to emit, or `None` when the event is intentionally suppressed.
 ///
@@ -314,12 +357,13 @@ pub async fn process_recording(
 ///   red `"failed"` error toast and keeping mobile job status accurate).
 /// - `AppError::EndpointOffline` suppresses the terminal event because the
 ///   offline dialog owns retry/switch-to-local.
-/// - All other errors emit `"failed"` with the error message.
+/// - All other errors emit `"failed"` with a PHI-safe sanitized summary
+///   (never raw `other.to_string()`).
 fn stage_error_progress(err: &AppError) -> Option<(&'static str, Option<String>)> {
     match err {
         AppError::Cancelled => Some((super::generation::STATUS_CANCELLED, None)),
         AppError::EndpointOffline { .. } => None,
-        other => Some((job_stages::FAILED, Some(other.to_string()))),
+        other => Some((job_stages::FAILED, Some(sanitize_progress_error(other)))),
     }
 }
 
@@ -637,10 +681,22 @@ mod tests {
             None,
             "EndpointOffline must remain suppressed for the offline dialog"
         );
-        let (stage, msg) = super::stage_error_progress(&AppError::Other("boom".into()))
-            .expect("ordinary error emits failed");
+        let (stage, msg) = super::stage_error_progress(&AppError::Other(
+            "failed reading /Users/alice/Jane_Doe_123-45-6789.wav: SQLITE_CORRUPT".into(),
+        ))
+        .expect("ordinary error emits failed");
         assert_eq!(stage, crate::job_stages::FAILED);
-        assert!(msg.as_deref().unwrap_or_default().contains("boom"));
+        let msg = msg.expect("sanitized error present");
+        assert!(!msg.contains("Jane_Doe"), "must not leak filename: {msg}");
+        assert!(!msg.contains("/Users/"), "must not leak path: {msg}");
+        assert!(
+            !msg.contains("SQLITE_CORRUPT"),
+            "must not leak SQLite text: {msg}"
+        );
+        assert!(
+            msg.contains("Other"),
+            "expected static kind in sanitized fallback: {msg}"
+        );
     }
 
     #[test]

@@ -81,6 +81,26 @@ pub enum ProducerPublishOutcome {
 }
 
 impl ProducerPublishOutcome {
+    /// True when `conflict_reason` denotes a terminal recording lifecycle
+    /// refusal (`"not_active"` = recording trashed/purged, `"incarnation"` =
+    /// purged and reinserted under a new incarnation). Such outputs can never
+    /// be retried against the original recording identity and MUST NOT be
+    /// enqueued in process retry memory (`retry_drafts`).
+    pub fn is_terminal_lifecycle_reason(conflict_reason: &str) -> bool {
+        matches!(conflict_reason, "not_active" | "incarnation")
+    }
+
+    /// True when this outcome is a retryable `PreservationFailed` (transient
+    /// DB/pool/transaction failure) rather than a terminal lifecycle refusal.
+    #[allow(dead_code)]
+    pub fn is_retryable_preservation_failure(&self) -> bool {
+        matches!(
+            self,
+            Self::PreservationFailed { conflict_reason, .. }
+                if !Self::is_terminal_lifecycle_reason(conflict_reason)
+        )
+    }
+
     /// The sole machine projection: never serialize the IDs/body/error container.
     pub fn diagnostic(&self) -> Option<medical_db::diagnostics::DiagnosticRecord> {
         use medical_db::diagnostics::{DiagnosticCategory, DiagnosticRecord};
