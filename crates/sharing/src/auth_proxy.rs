@@ -1959,6 +1959,104 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn proxy_holds_inference_permit_until_streaming_client_disconnects() {
+        use futures_util::StreamExt as _;
+        use std::time::Duration;
+
+        let next_started = Arc::new(AtomicBool::new(false));
+        let next_started_upstream = Arc::clone(&next_started);
+        let app = Router::new()
+            .route(
+                "/stream",
+                axum::routing::post(|| async {
+                    let chunks = futures_util::stream::once(async {
+                        Ok::<_, std::io::Error>(axum::body::Bytes::from_static(b"first"))
+                    })
+                    .chain(futures_util::stream::pending());
+                    Body::from_stream(chunks)
+                }),
+            )
+            .route(
+                "/next",
+                axum::routing::post(move || {
+                    let started = Arc::clone(&next_started_upstream);
+                    async move {
+                        started.store(true, Ordering::SeqCst);
+                        "ready"
+                    }
+                }),
+            );
+        let upstream = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let upstream_port = upstream.local_addr().unwrap().port();
+        let upstream_handle = tokio::spawn(async move {
+            axum::serve(upstream, app).await.unwrap();
+        });
+        let (store, _dir) = fresh_store();
+        let token = store.issue("stream-cancel-client").unwrap().token;
+        let listener = test_proxy_listener().await;
+        let port = listener.local_addr().unwrap().port();
+        let proxy_handle = spawn_auth_proxy_on_listener(
+            listener,
+            ProxyConfig {
+                listen_port: port,
+                backend_url: format!("http://127.0.0.1:{upstream_port}"),
+                path_prefix: "/".into(),
+                inject_api_key: None,
+                synthetic_models: None,
+                stt_engine: None,
+                stt_router: None,
+                max_concurrent: Some(1),
+                max_queue_depth: Some(1),
+            },
+            store,
+        )
+        .await
+        .unwrap();
+        let client = Client::builder()
+            .timeout(Duration::from_secs(5))
+            .build()
+            .unwrap();
+        let mut stream = client
+            .post(format!("http://127.0.0.1:{port}/stream"))
+            .bearer_auth(&token)
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(stream.chunk().await.unwrap().unwrap().as_ref(), b"first");
+
+        // Headers have already arrived, but the live response body must
+        // still own the one inference permit. The second POST stays queued.
+        let mut next = Box::pin(
+            client
+                .post(format!("http://127.0.0.1:{port}/next"))
+                .bearer_auth(&token)
+                .send(),
+        );
+        assert!(
+            tokio::time::timeout(Duration::from_millis(100), &mut next)
+                .await
+                .is_err()
+        );
+        assert!(!next_started.load(Ordering::SeqCst));
+
+        // Cancelling an actively streaming HTTP client (not just a queued
+        // one) must drop holding(...), release its permit and drain the queue.
+        drop(stream);
+        let response = tokio::time::timeout(Duration::from_secs(2), next)
+            .await
+            .expect("stream cancellation must release the inference permit")
+            .unwrap();
+        assert_eq!(response.status(), StatusCode::OK);
+        assert_eq!(response.text().await.unwrap(), "ready");
+        assert!(next_started.load(Ordering::SeqCst));
+
+        proxy_handle.abort();
+        upstream_handle.abort();
+        let _ = proxy_handle.await;
+        let _ = upstream_handle.await;
+    }
+
+    #[tokio::test]
     async fn proxy_streams_post_incrementally_and_handles_overflow_and_early_upstream_error() {
         use futures_util::StreamExt as _;
         use tokio::sync::{Notify, mpsc};
@@ -2108,17 +2206,26 @@ mod tests {
         let _ = tx_early
             .send(Ok(axum::body::Bytes::from_static(b"hi")))
             .await;
-        drop(tx_early);
-        let resp_early = client
-            .post(format!("http://127.0.0.1:{port}/early-error"))
-            .bearer_auth(&token)
-            .body(reqwest::Body::wrap_stream(early_stream))
-            .send()
-            .await
-            .unwrap();
+        // Keep the sender alive until AFTER the response. Closing it here
+        // would let a fully buffering proxy pass this early-response check.
+        let resp_early = tokio::time::timeout(
+            std::time::Duration::from_secs(2),
+            client
+                .post(format!("http://127.0.0.1:{port}/early-error"))
+                .bearer_auth(&token)
+                .body(reqwest::Body::wrap_stream(early_stream))
+                .send(),
+        )
+        .await
+        .expect("upstream error must arrive while the upload is still open")
+        .unwrap();
         assert_eq!(resp_early.status(), StatusCode::BAD_REQUEST);
+        assert_eq!(resp_early.text().await.unwrap(), "rejected early");
+        drop(tx_early);
 
         proxy_handle.abort();
         up_handle.abort();
+        let _ = proxy_handle.await;
+        let _ = up_handle.await;
     }
 }

@@ -1545,59 +1545,86 @@ data: [DONE]\n\n";
         use tokio::io::{AsyncReadExt, AsyncWriteExt};
         use tokio::net::TcpListener;
 
-        // Custom TCP server: attempt 1 returns 503 immediately; attempt 2 sends
-        // HTTP 200 headers right away, then stalls mid-body past the caller's
-        // absolute feature deadline.
-        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
-        let addr = listener.local_addr().unwrap();
-        let server = tokio::spawn(async move {
-            // Attempt 1: immediate 503
-            let (mut s1, _) = listener.accept().await.unwrap();
-            let mut buf = [0u8; 4096];
-            let _ = s1.read(&mut buf).await;
-            let _ = s1
-                .write_all(b"HTTP/1.1 503 Service Unavailable\r\nContent-Length: 0\r\n\r\n")
-                .await;
-            drop(s1);
+        // A fresh 800ms timeout on attempt 2 would SUCCEED: its valid body
+        // takes only 400ms. The shared deadline must fail because the earlier
+        // 600ms backoff already consumed most of that budget. Unlike an
+        // indefinitely stalled body with a loose elapsed-time assertion,
+        // this discriminates absolute deadlines from per-attempt timeouts.
+        for with_tools in [false, true] {
+            let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let addr = listener.local_addr().unwrap();
+            let (second_attempt_tx, mut second_attempt_rx) = tokio::sync::oneshot::channel();
+            let server = tokio::spawn(async move {
+                // Attempt 1: immediate 503
+                let (mut s1, _) = listener.accept().await.unwrap();
+                let mut buf = [0u8; 4096];
+                let _ = s1.read(&mut buf).await;
+                let _ = s1
+                    .write_all(
+                        concat!(
+                            "HTTP/1.1 503 Service Unavailable\r\n",
+                            "Retry-After: 1\r\nContent-Length: 0\r\n\r\n"
+                        )
+                        .as_bytes(),
+                    )
+                    .await;
+                drop(s1);
 
-            // Attempt 2: 200 headers, then slow body exceeding remaining deadline
-            let (mut s2, _) = listener.accept().await.unwrap();
-            let _ = s2.read(&mut buf).await;
-            let _ = s2
-                .write_all(
-                    b"HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: 200\r\n\r\n{\"choices\":",
-                )
-                .await;
-            tokio::time::sleep(Duration::from_secs(2)).await;
-        });
+                // Attempt 2: 200 headers, then slow body exceeding remaining deadline
+                let (mut s2, _) = listener.accept().await.unwrap();
+                let _ = s2.read(&mut buf).await;
+                let _ = second_attempt_tx.send(());
+                let body =
+                    r#"{"choices":[{"message":{"content":"ready"},"finish_reason":"stop"}]}"#;
+                let headers = format!(
+                    "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\n\r\n",
+                    body.len()
+                );
+                let _ = s2.write_all(headers.as_bytes()).await;
+                tokio::time::sleep(Duration::from_millis(400)).await;
+                let _ = s2.write_all(body.as_bytes()).await;
+            });
 
-        let policy = RetryConfig {
-            max_retries: 3,
-            initial_delay: Duration::from_millis(20),
-            backoff_factor: 2.0,
-            max_delay: Duration::from_millis(100),
-            busy_max_wait: Duration::from_secs(5),
-            busy_initial_delay: Duration::from_millis(60),
-            busy_max_delay: Duration::from_millis(100),
-            busy_retry_after_cap: Duration::from_millis(100),
-        };
-        let client =
-            OpenAiCompatibleClient::new(build_test_client(), format!("http://{addr}/v1"), policy);
-        let mut req = make_retry_request();
-        req.timeout = Some(Duration::from_millis(250));
+            let policy = RetryConfig {
+                max_retries: 3,
+                initial_delay: Duration::from_millis(20),
+                backoff_factor: 2.0,
+                max_delay: Duration::from_millis(100),
+                busy_max_wait: Duration::from_secs(5),
+                busy_initial_delay: Duration::from_millis(60),
+                busy_max_delay: Duration::from_millis(100),
+                busy_retry_after_cap: Duration::from_millis(600),
+            };
+            let client = OpenAiCompatibleClient::new(
+                build_test_client(),
+                format!("http://{addr}/v1"),
+                policy,
+            );
+            let mut req = make_retry_request();
+            req.timeout = Some(Duration::from_millis(800));
 
-        let started = std::time::Instant::now();
-        let err = client
-            .complete(&req)
-            .await
-            .expect_err("delayed body after busy retry must respect absolute deadline");
-        let elapsed = started.elapsed();
-        assert!(err.to_string().contains("timed out"), "{err}");
-        assert!(
-            elapsed < Duration::from_millis(700),
-            "absolute feature deadline exceeded: {elapsed:?}"
-        );
-        server.abort();
+            let started = std::time::Instant::now();
+            let result = if with_tools {
+                client
+                    .complete_with_tools(&req, vec![])
+                    .await
+                    .map(|r| r.content)
+            } else {
+                client.complete(&req).await.map(|r| Some(r.content))
+            };
+            let err = result.expect_err("valid delayed body must exceed the shared deadline");
+            let elapsed = started.elapsed();
+            second_attempt_rx
+                .try_recv()
+                .expect("must reach the second attempt before timing out");
+            assert!(err.to_string().contains("timed out"), "{err}");
+            assert!(
+                elapsed < Duration::from_secs(2),
+                "absolute feature deadline exceeded: {elapsed:?}"
+            );
+            server.abort();
+            let _ = server.await;
+        }
     }
 
     #[tokio::test]
