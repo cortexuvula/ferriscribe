@@ -149,6 +149,7 @@ fn map_ocr_error(err: OcrError) -> AppError {
 /// The OCR model is taken from `config.ocr_model`, falling back to `ai_model`.
 #[tauri::command]
 pub async fn ocr_documents(
+    app: tauri::AppHandle,
     state: tauri::State<'_, AppState>,
     file_paths: Vec<String>,
 ) -> AppResult<Vec<OcrPageResult>> {
@@ -212,12 +213,24 @@ pub async fn ocr_documents(
     let cancel = CancellationToken::new();
     let _batch_guard = ActiveOcrBatchGuard::register(cancel.clone());
 
-    let mut results = ocr::extract_text_cancellable(
-        &canonical_paths,
-        &ocr_model,
-        provider,
-        Some(state.data_dir.clone()),
-        Some(cancel),
+    let provider_name = provider.name().to_string();
+    let app_for_wait = app.clone();
+    let observer = std::sync::Arc::new(move |_ev: medical_ai_providers::http_client::WaitEvent| {
+        crate::commands::generation::stream::emit_ai_server_busy(
+            Some(&app_for_wait),
+            &provider_name,
+            "busy_retry",
+        );
+    });
+    let mut results = medical_ai_providers::http_client::with_wait_observer(
+        observer,
+        ocr::extract_text_cancellable(
+            &canonical_paths,
+            &ocr_model,
+            provider,
+            Some(state.data_dir.clone()),
+            Some(cancel),
+        ),
     )
     .await
     .map_err(map_ocr_error)?;

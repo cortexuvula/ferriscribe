@@ -10,10 +10,12 @@ use tauri::Emitter;
 use tokio_util::sync::CancellationToken;
 use tracing::{debug, error};
 
+use medical_ai_providers::http_client::{WaitEvent, with_wait_observer};
 use medical_core::error::{AppError, AppResult};
 use medical_core::types::{CompletionRequest, StreamChunk, UsageInfo};
 
 use crate::commands::chat_docs;
+use crate::commands::generation::stream::emit_ai_server_busy;
 use crate::state::AppState;
 
 use super::prompt::{compose_system_prompt, resolve_model, resolve_system_prompt, trim_history};
@@ -34,15 +36,21 @@ const CHAT_STREAM_IDLE_TIMEOUT: Duration = Duration::from_secs(120);
 /// Minimum interval between `chat-thinking` heartbeat events emitted during
 /// model reasoning.
 const CHAT_THINKING_THROTTLE: Duration = Duration::from_secs(2);
+/// Delay before emitting the first `chat-waiting` heartbeat while queued or loading.
+const CHAT_SLOW_START_INITIAL: Duration = Duration::from_secs(5);
+/// Interval between subsequent `chat-waiting` heartbeats until first chunk arrives.
+const CHAT_SLOW_START_INTERVAL: Duration = Duration::from_secs(15);
 
 /// Injectable timeout configuration for [`chat_stream_inner`] so unit tests can
-/// exercise first-chunk timeouts, mid-stream stalls, and thinking-event
-/// throttling in milliseconds.
+/// exercise first-chunk timeouts, mid-stream stalls, waiting heartbeats, and
+/// thinking-event throttling in milliseconds.
 #[derive(Debug, Clone, Copy)]
 pub(super) struct ChatStreamTimeouts {
     pub first_chunk: Duration,
     pub idle: Duration,
     pub thinking_throttle: Duration,
+    pub slow_start_initial: Duration,
+    pub slow_start_interval: Duration,
 }
 
 impl Default for ChatStreamTimeouts {
@@ -51,6 +59,8 @@ impl Default for ChatStreamTimeouts {
             first_chunk: CHAT_STREAM_FIRST_CHUNK_TIMEOUT,
             idle: CHAT_STREAM_IDLE_TIMEOUT,
             thinking_throttle: CHAT_THINKING_THROTTLE,
+            slow_start_initial: CHAT_SLOW_START_INITIAL,
+            slow_start_interval: CHAT_SLOW_START_INTERVAL,
         }
     }
 }
@@ -74,6 +84,12 @@ struct ResetPayload<'a> {
 struct ThinkingPayload<'a> {
     stream_id: &'a str,
     chars: usize,
+}
+
+#[derive(Clone, Serialize)]
+struct WaitingPayload<'a> {
+    stream_id: &'a str,
+    message: &'a str,
 }
 
 #[derive(Clone, Serialize)]
@@ -110,6 +126,8 @@ pub(super) trait ChatStreamSink: Send + Sync {
     fn emit_token(&self, stream_id: &str, content: &str);
     fn emit_reset(&self, stream_id: &str);
     fn emit_thinking(&self, stream_id: &str, chars: usize);
+    fn emit_waiting(&self, stream_id: &str, message: &str);
+    fn emit_server_busy(&self, provider: &str, kind: &'static str);
     fn emit_indexing(&self, stream_id: &str, done: usize, total: usize);
     fn emit_retrieval_mode(&self, stream_id: &str, mode: &'static str, bm25_only: bool);
     fn emit_done(&self, stream_id: &str, usage: Option<&UsageInfo>, finish_reason: &str);
@@ -133,6 +151,16 @@ impl ChatStreamSink for TauriChatSink {
         let _ = self
             .0
             .emit("chat-thinking", ThinkingPayload { stream_id, chars });
+    }
+
+    fn emit_waiting(&self, stream_id: &str, message: &str) {
+        let _ = self
+            .0
+            .emit("chat-waiting", WaitingPayload { stream_id, message });
+    }
+
+    fn emit_server_busy(&self, provider: &str, kind: &'static str) {
+        emit_ai_server_busy(Some(&self.0), provider, kind);
     }
 
     fn emit_indexing(&self, stream_id: &str, done: usize, total: usize) {
@@ -401,6 +429,10 @@ pub(super) async fn chat_stream_inner(
     }
 
     let resolved_model = resolve_model(model, settings_model);
+    let provider_id = provider.name().to_string();
+    let stream_started_at = Instant::now();
+    let first_chunk_deadline = stream_started_at + timeouts.first_chunk;
+    let first_chunk_deadline_tokio = tokio::time::Instant::now() + timeouts.first_chunk;
     let request = CompletionRequest {
         model: resolved_model.clone(),
         messages: core_messages,
@@ -408,25 +440,71 @@ pub(super) async fn chat_stream_inner(
         max_tokens: Some(4096),
         system_prompt: Some(resolved_system),
         reasoning_effort: None,
-        timeout: None,
+        timeout: Some(timeouts.first_chunk),
     };
 
-    debug!("chat_stream: calling provider '{}'", provider.name());
+    debug!("chat_stream: calling provider '{}'", provider_id);
 
-    let mut stream = tokio::select! {
-        biased;
-        _ = cancel.cancelled() => {
-            finish_cancelled_chat_stream(&sink, state, &mut slot_guard, slot_id, &stream_id);
-            return Ok(None);
+    let (wait_tx, mut wait_rx) = tokio::sync::mpsc::unbounded_channel::<WaitEvent>();
+    let observer = Arc::new(move |ev: WaitEvent| {
+        let _ = wait_tx.send(ev);
+    });
+    let mut open_fut = Box::pin(with_wait_observer(
+        observer,
+        provider.complete_stream(request),
+    ));
+    let mut slow_timer = Box::pin(tokio::time::sleep(timeouts.slow_start_initial));
+
+    let mut stream = loop {
+        tokio::select! {
+            biased;
+            _ = cancel.cancelled() => {
+                finish_cancelled_chat_stream(&sink, state, &mut slot_guard, slot_id, &stream_id);
+                return Ok(None);
+            }
+            res = &mut open_fut => match res {
+                Ok(s) => break s,
+                Err(e) => {
+                    if e.to_string().contains("timed out") {
+                        sink.emit_server_busy(&provider_id, "header_timeout");
+                    }
+                    return Err(match e {
+                        // Preserve EndpointOffline as-is so the frontend dialog can fire.
+                        AppError::EndpointOffline { .. } => e,
+                        _ => AppError::ai_provider(format!(
+                            "Failed to start streaming: {}",
+                            crate::commands::unwrap_app_error_message(e)
+                        )),
+                    });
+                }
+            },
+            Some(ev) = wait_rx.recv() => {
+                let WaitEvent::BusyRetry { attempt, .. } = ev;
+                sink.emit_server_busy(&provider_id, "busy_retry");
+                let msg = format!("AI server is busy — retrying (attempt {attempt})…");
+                sink.emit_waiting(&stream_id, &msg);
+                slow_timer
+                    .as_mut()
+                    .reset(tokio::time::Instant::now() + timeouts.slow_start_interval);
+            }
+            _ = &mut slow_timer => {
+                sink.emit_server_busy(&provider_id, "slow_start");
+                sink.emit_waiting(
+                    &stream_id,
+                    "Waiting for local AI server (busy or loading model)…",
+                );
+                slow_timer
+                    .as_mut()
+                    .reset(tokio::time::Instant::now() + timeouts.slow_start_interval);
+            }
+            _ = tokio::time::sleep_until(first_chunk_deadline_tokio) => {
+                sink.emit_server_busy(&provider_id, "header_timeout");
+                return Err(AppError::ai_provider(format!(
+                    "Model did not start responding within {}s (still loading or processing prompt)",
+                    timeouts.first_chunk.as_secs()
+                )));
+            }
         }
-        res = provider.complete_stream(request) => res.map_err(|e| match e {
-            // Preserve EndpointOffline as-is so the frontend dialog can fire.
-            AppError::EndpointOffline { .. } => e,
-            _ => AppError::ai_provider(format!(
-                "Failed to start streaming: {}",
-                crate::commands::unwrap_app_error_message(e)
-            )),
-        })?,
     };
 
     // Hand slot ownership to the supervisor task before spawning so pre-spawn
@@ -436,6 +514,7 @@ pub(super) async fn chat_stream_inner(
     let worker_sink = Arc::clone(&sink);
     let worker_stream_id = stream_id.clone();
     let worker_cancel = cancel.clone();
+    let worker_provider_id = provider_id;
     let worker = tokio::spawn(async move {
         let mut usage: Option<UsageInfo> = None;
         let mut finish_reason: Option<String> = None;
@@ -447,42 +526,83 @@ pub(super) async fn chat_stream_inner(
 
         loop {
             let waiting_for_first = !saw_any_chunk;
-            let budget = if waiting_for_first {
-                timeouts.first_chunk
-            } else {
-                timeouts.idle
-            };
-
-            let chunk = tokio::select! {
-                biased;
-                _ = worker_cancel.cancelled() => {
-                    worker_sink.emit_done(&worker_stream_id, None, "cancelled");
-                    return Ok::<(), AppError>(());
+            let chunk = if waiting_for_first {
+                let remaining = first_chunk_deadline.saturating_duration_since(Instant::now());
+                if remaining.is_zero() {
+                    worker_sink.emit_server_busy(&worker_provider_id, "header_timeout");
+                    let msg = format!(
+                        "Model did not start responding within {}s (still loading or processing prompt)",
+                        timeouts.first_chunk.as_secs()
+                    );
+                    error!(
+                        stream_id = %worker_stream_id,
+                        waiting_for_first = true,
+                        timeout_secs = timeouts.first_chunk.as_secs(),
+                        "chat_stream timed out"
+                    );
+                    return Err(AppError::ai_provider(msg));
                 }
-                next = tokio::time::timeout(budget, stream.next()) => match next {
-                    Err(_) => {
-                        let msg = if waiting_for_first {
-                            format!(
-                                "Model did not start responding within {}s (still loading or processing prompt)",
-                                budget.as_secs()
-                            )
-                        } else {
-                            format!(
-                                "Chat stream stalled — no data from the model for {}s",
-                                budget.as_secs()
-                            )
-                        };
+                tokio::select! {
+                    biased;
+                    _ = worker_cancel.cancelled() => {
+                        worker_sink.emit_done(&worker_stream_id, None, "cancelled");
+                        return Ok::<(), AppError>(());
+                    }
+                    next = stream.next() => match next {
+                        Some(result) => result,
+                        None => break,
+                    },
+                    _ = &mut slow_timer => {
+                        worker_sink.emit_server_busy(&worker_provider_id, "slow_start");
+                        worker_sink.emit_waiting(
+                            &worker_stream_id,
+                            "Waiting for local AI server (busy or loading model)…",
+                        );
+                        slow_timer
+                            .as_mut()
+                            .reset(tokio::time::Instant::now() + timeouts.slow_start_interval);
+                        continue;
+                    }
+                    _ = tokio::time::sleep_until(first_chunk_deadline_tokio) => {
+                        worker_sink.emit_server_busy(&worker_provider_id, "header_timeout");
+                        let msg = format!(
+                            "Model did not start responding within {}s (still loading or processing prompt)",
+                            timeouts.first_chunk.as_secs()
+                        );
                         error!(
                             stream_id = %worker_stream_id,
-                            waiting_for_first,
-                            timeout_secs = budget.as_secs(),
+                            waiting_for_first = true,
+                            timeout_secs = timeouts.first_chunk.as_secs(),
                             "chat_stream timed out"
                         );
                         return Err(AppError::ai_provider(msg));
                     }
-                    Ok(Some(result)) => result,
-                    Ok(None) => break,
-                },
+                }
+            } else {
+                tokio::select! {
+                    biased;
+                    _ = worker_cancel.cancelled() => {
+                        worker_sink.emit_done(&worker_stream_id, None, "cancelled");
+                        return Ok::<(), AppError>(());
+                    }
+                    next = tokio::time::timeout(timeouts.idle, stream.next()) => match next {
+                        Err(_) => {
+                            let msg = format!(
+                                "Chat stream stalled — no data from the model for {}s",
+                                timeouts.idle.as_secs()
+                            );
+                            error!(
+                                stream_id = %worker_stream_id,
+                                waiting_for_first = false,
+                                timeout_secs = timeouts.idle.as_secs(),
+                                "chat_stream timed out"
+                            );
+                            return Err(AppError::ai_provider(msg));
+                        }
+                        Ok(Some(result)) => result,
+                        Ok(None) => break,
+                    },
+                }
             };
 
             match chunk {
@@ -706,6 +826,20 @@ mod tests {
             ));
         }
 
+        fn emit_waiting(&self, stream_id: &str, message: &str) {
+            self.0.lock().unwrap().push((
+                "chat-waiting".to_string(),
+                serde_json::json!({ "stream_id": stream_id, "message": message }),
+            ));
+        }
+
+        fn emit_server_busy(&self, provider: &str, kind: &'static str) {
+            self.0.lock().unwrap().push((
+                "ai-server-busy".to_string(),
+                serde_json::json!({ "provider": provider, "kind": kind }),
+            ));
+        }
+
         fn emit_indexing(&self, stream_id: &str, done: usize, total: usize) {
             self.0.lock().unwrap().push((
                 "chat-indexing".to_string(),
@@ -832,6 +966,7 @@ mod tests {
                 first_chunk: Duration::from_secs(5),
                 idle: Duration::from_millis(80),
                 thinking_throttle: Duration::from_secs(60),
+                ..ChatStreamTimeouts::default()
             },
         )
         .await
@@ -879,6 +1014,7 @@ mod tests {
                 first_chunk: Duration::from_millis(60),
                 idle: Duration::from_secs(10),
                 thinking_throttle: Duration::from_secs(60),
+                ..ChatStreamTimeouts::default()
             },
         )
         .await
@@ -1452,5 +1588,231 @@ mod tests {
             }),
             "must emit reasoning exhaustion error, got {captured2:?}"
         );
+    }
+
+    #[tokio::test]
+    async fn chat_stream_enforces_shared_header_plus_first_chunk_budget_and_allows_continued_streaming()
+     {
+        use async_trait::async_trait;
+        use futures_util::Stream;
+        use medical_core::traits::AiProvider;
+        use medical_core::types::{CompletionResponse, ModelInfo, ToolCompletionResponse, ToolDef};
+
+        struct StagedChatProvider {
+            header_delay: Duration,
+            first_chunk_delay: Duration,
+            second_chunk_delay: Duration,
+        }
+
+        #[async_trait]
+        impl AiProvider for StagedChatProvider {
+            fn name(&self) -> &str {
+                "ollama"
+            }
+            async fn available_models(&self) -> AppResult<Vec<ModelInfo>> {
+                Ok(vec![])
+            }
+            async fn complete(&self, _req: CompletionRequest) -> AppResult<CompletionResponse> {
+                unreachable!()
+            }
+            async fn complete_stream(
+                &self,
+                _req: CompletionRequest,
+            ) -> AppResult<Box<dyn Stream<Item = AppResult<StreamChunk>> + Send + Unpin>>
+            {
+                tokio::time::sleep(self.header_delay).await;
+                let d1 = self.first_chunk_delay;
+                let d2 = self.second_chunk_delay;
+                let stream = async_stream::stream! {
+                    tokio::time::sleep(d1).await;
+                    yield Ok(StreamChunk::Delta { text: "hello ".into() });
+                    tokio::time::sleep(d2).await;
+                    yield Ok(StreamChunk::Delta { text: "world".into() });
+                    yield Ok(StreamChunk::Done);
+                };
+                Ok(Box::new(Box::pin(stream)))
+            }
+            async fn complete_with_tools(
+                &self,
+                _req: CompletionRequest,
+                _tools: Vec<ToolDef>,
+            ) -> AppResult<ToolCompletionResponse> {
+                unreachable!()
+            }
+        }
+
+        let timeouts = ChatStreamTimeouts {
+            first_chunk: Duration::from_millis(200),
+            idle: Duration::from_millis(400),
+            thinking_throttle: Duration::from_secs(2),
+            ..ChatStreamTimeouts::default()
+        };
+
+        // 1. Header (120ms) + first chunk (120ms) = 240ms > 200ms shared budget -> chat-error.
+        let p_exceed = Arc::new(StagedChatProvider {
+            header_delay: Duration::from_millis(120),
+            first_chunk_delay: Duration::from_millis(120),
+            second_chunk_delay: Duration::from_millis(10),
+        });
+        let state1 = build_state_with_custom_provider(p_exceed).await;
+        let (sink1, events1) = event_collector();
+        let sup1 = chat_stream_inner(
+            &state1,
+            sink1,
+            vec![user_msg("Hello")],
+            None,
+            None,
+            None,
+            Some("s-shared-fail".into()),
+            timeouts,
+        )
+        .await
+        .expect("stream starts within header phase")
+        .expect("supervisor spawned");
+        sup1.await.expect("supervisor finishes");
+        {
+            let captured1 = events1.lock().unwrap();
+            assert!(
+                captured1.iter().any(|(e, p)| {
+                    e == "chat-error"
+                        && p["message"]
+                            .as_str()
+                            .unwrap_or("")
+                            .contains("did not start responding")
+                }),
+                "combined header + first-chunk delay must fail: {captured1:?}"
+            );
+        }
+
+        // 2. Header (60ms) + first chunk (60ms) = 120ms < 200ms, followed by 160ms
+        // active delta (total 280ms > 200ms first-chunk budget) -> succeeds cleanly.
+        let p_ok = Arc::new(StagedChatProvider {
+            header_delay: Duration::from_millis(60),
+            first_chunk_delay: Duration::from_millis(60),
+            second_chunk_delay: Duration::from_millis(160),
+        });
+        let state2 = build_state_with_custom_provider(p_ok).await;
+        let (sink2, events2) = event_collector();
+        let sup2 = chat_stream_inner(
+            &state2,
+            sink2,
+            vec![user_msg("Hello")],
+            None,
+            None,
+            None,
+            Some("s-shared-ok".into()),
+            timeouts,
+        )
+        .await
+        .expect("stream starts")
+        .expect("supervisor spawned");
+        sup2.await.expect("supervisor finishes");
+        let captured2 = events2.lock().unwrap();
+        assert!(
+            captured2.iter().any(|(e, _)| e == "chat-done"),
+            "active streaming past first-chunk budget must complete: {captured2:?}"
+        );
+        let tokens: String = captured2
+            .iter()
+            .filter(|(e, _)| e == "chat-token")
+            .filter_map(|(_, p)| p["content"].as_str())
+            .collect();
+        assert_eq!(tokens, "hello world");
+    }
+
+    #[tokio::test]
+    async fn chat_stream_emits_waiting_and_busy_events_during_503_and_slow_start() {
+        use medical_ai_providers::http_client::RetryConfig;
+        use medical_ai_providers::ollama::OllamaProvider;
+        use wiremock::matchers::{method, path};
+        use wiremock::{Mock, MockServer, ResponseTemplate};
+
+        let server = MockServer::start().await;
+        Mock::given(method("POST"))
+            .and(path("/v1/chat/completions"))
+            .respond_with(ResponseTemplate::new(503).insert_header("retry-after", "0"))
+            .up_to_n_times(1)
+            .mount(&server)
+            .await;
+        let sse = "data: {\"choices\":[{\"delta\":{\"content\":\"ready\"}}]}\n\ndata: [DONE]\n\n";
+        Mock::given(method("POST"))
+            .and(path("/v1/chat/completions"))
+            .respond_with(
+                ResponseTemplate::new(200)
+                    .set_delay(Duration::from_millis(80))
+                    .insert_header("content-type", "text/event-stream")
+                    .set_body_string(sse),
+            )
+            .mount(&server)
+            .await;
+
+        let policy = RetryConfig {
+            max_retries: 2,
+            initial_delay: Duration::from_millis(15),
+            backoff_factor: 2.0,
+            max_delay: Duration::from_millis(40),
+            busy_max_wait: Duration::from_secs(2),
+            busy_initial_delay: Duration::from_millis(15),
+            busy_max_delay: Duration::from_millis(40),
+            busy_retry_after_cap: Duration::from_millis(40),
+        };
+        let provider = Arc::new(
+            OllamaProvider::new(Some(&server.uri()), false, None, policy).expect("ollama"),
+        );
+        let state = build_state_with_custom_provider(provider).await;
+        let (sink, events) = event_collector();
+        let timeouts = ChatStreamTimeouts {
+            first_chunk: Duration::from_secs(3),
+            idle: Duration::from_secs(3),
+            thinking_throttle: Duration::from_secs(2),
+            slow_start_initial: Duration::from_millis(30),
+            slow_start_interval: Duration::from_millis(30),
+        };
+
+        let sup = chat_stream_inner(
+            &state,
+            sink,
+            vec![user_msg(
+                "Patient prompt should never appear in busy payload",
+            )],
+            None,
+            None,
+            None,
+            Some("s-busy".into()),
+            timeouts,
+        )
+        .await
+        .expect("stream starts")
+        .expect("supervisor spawned");
+        sup.await.expect("supervisor finishes");
+
+        let captured = events.lock().unwrap();
+        assert!(
+            captured.iter().any(|(e, p)| {
+                e == "chat-waiting"
+                    && p["stream_id"] == "s-busy"
+                    && p["message"].as_str().unwrap_or("").contains("retrying")
+            }),
+            "must emit chat-waiting on 503 retry: {captured:?}"
+        );
+        assert!(
+            captured.iter().any(|(e, p)| {
+                e == "ai-server-busy" && p["provider"] == "ollama" && p["kind"] == "busy_retry"
+            }),
+            "must emit ai-server-busy busy_retry: {captured:?}"
+        );
+        assert!(
+            captured.iter().any(|(e, p)| {
+                e == "ai-server-busy" && p["provider"] == "ollama" && p["kind"] == "slow_start"
+            }),
+            "must emit ai-server-busy slow_start: {captured:?}"
+        );
+        // PHI check: no busy/waiting event may carry prompt text.
+        for (ev, payload) in captured.iter() {
+            if ev == "chat-waiting" || ev == "ai-server-busy" {
+                let s = payload.to_string();
+                assert!(!s.contains("Patient prompt"), "PHI leaked into {ev}: {s}");
+            }
+        }
     }
 }

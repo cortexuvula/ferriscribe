@@ -29,11 +29,17 @@ use super::wire::{
 const STREAM_TOTAL_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(3600);
 
 /// Maximum time to wait for HTTP response headers (TTFB) when opening a
-/// streamed completion. Bounded separately from [`STREAM_TOTAL_TIMEOUT`] so a
-/// wedged local server that accepts TCP but never sends SSE headers fails
-/// promptly instead of hanging for an hour before the consumer's idle timeout
-/// even begins.
-const STREAM_HEADER_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(120);
+/// streamed completion. Matches `STREAM_FIRST_CHUNK_TIMEOUT` (600 s) so
+/// servers that defer HTTP 200 SSE headers while requests queue or models load
+/// (e.g. Ollama) share the same 10-minute startup budget as servers that flush
+/// headers immediately. Dead TCP endpoints still fail within the 10 s
+/// `connect_timeout`.
+pub(crate) const STREAM_HEADER_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(600);
+
+/// Resolve the effective header wait timeout for a streamed completion request.
+pub(crate) fn effective_stream_header_timeout(request: &CompletionRequest) -> std::time::Duration {
+    request.timeout.unwrap_or(STREAM_HEADER_TIMEOUT)
+}
 
 /// Explicit timeout for `GET /models` discovery so an unresponsive local
 /// server cannot stall Settings or pairing flows for the 15-minute completion
@@ -89,6 +95,49 @@ async fn format_http_error(status: reqwest::StatusCode, response: reqwest::Respo
     format!("HTTP {status}")
 }
 
+/// Read the full response text, bounded by an optional absolute feature deadline
+/// so slow body delivery after retries can never push a bounded feature (such as
+/// 60 s Translation) past its wall-clock cap.
+async fn read_body_with_deadline(
+    client: &OpenAiCompatibleClient,
+    response: reqwest::Response,
+    feature_deadline: Option<tokio::time::Instant>,
+    context_label: &str,
+) -> AppResult<String> {
+    let text_fut = response.text();
+    let res = match feature_deadline {
+        Some(deadline) => {
+            let remaining = deadline.saturating_duration_since(tokio::time::Instant::now());
+            if remaining.is_zero() {
+                return Err(AppError::ai_provider(
+                    "AI request timed out — the model was probably still generating. \
+                     Reasoning (\"thinking\") models can spend several minutes before \
+                     producing output. Retry, disable reasoning for this model in the \
+                     provider app, lower its context length, or pick a faster model."
+                        .to_string(),
+                ));
+            }
+            match tokio::time::timeout(remaining, text_fut).await {
+                Ok(inner) => inner,
+                Err(_) => {
+                    return Err(AppError::ai_provider(
+                        "AI request timed out — the model was probably still generating. \
+                         Reasoning (\"thinking\") models can spend several minutes before \
+                         producing output. Retry, disable reasoning for this model in the \
+                         provider app, lower its context length, or pick a faster model."
+                            .to_string(),
+                    ));
+                }
+            }
+        }
+        None => text_fut.await,
+    };
+    res.map_err(|e| {
+        warn!(error = %e, "failed to read {context_label} response body");
+        client.classify_send_error(e)
+    })
+}
+
 impl OpenAiCompatibleClient {
     /// Fetch the list of model IDs from the `/models` endpoint.
     ///
@@ -114,11 +163,13 @@ impl OpenAiCompatibleClient {
         timeout: std::time::Duration,
     ) -> AppResult<Vec<String>> {
         let url = format!("{}/models", self.base_url);
-        let response = crate::http_client::send_with_retry(&self.policy, || {
-            self.get_with_timeout(&url, timeout)
-        })
-        .await
-        .map_err(|e| self.classify_send_error(e))?;
+        let deadline = tokio::time::Instant::now() + timeout;
+        let response =
+            crate::http_client::send_with_retry_budget(&self.policy, Some(deadline), |rem| {
+                self.get_with_timeout(&url, rem.unwrap_or(timeout))
+            })
+            .await
+            .map_err(|e| self.classify_send_error(e))?;
 
         if !response.status().is_success() {
             let status = response.status();
@@ -126,13 +177,22 @@ impl OpenAiCompatibleClient {
             return Err(AppError::ai_provider(msg));
         }
 
-        let resp: ModelsListResponse = response.json().await.map_err(|e| {
-            if e.is_timeout() {
-                self.classify_send_error(e)
-            } else {
-                AppError::ai_provider_with_source(e.to_string(), e)
-            }
-        })?;
+        let remaining = deadline.saturating_duration_since(tokio::time::Instant::now());
+        if remaining.is_zero() {
+            return Err(AppError::ai_provider(
+                "AI request timed out while listing models.".to_string(),
+            ));
+        }
+        let resp: ModelsListResponse = tokio::time::timeout(remaining, response.json())
+            .await
+            .map_err(|_| AppError::ai_provider("AI request timed out while listing models."))?
+            .map_err(|e| {
+                if e.is_timeout() {
+                    self.classify_send_error(e)
+                } else {
+                    AppError::ai_provider_with_source(e.to_string(), e)
+                }
+            })?;
 
         let mut ids: Vec<String> = resp
             .data
@@ -165,12 +225,14 @@ impl OpenAiCompatibleClient {
     pub async fn complete(&self, request: &CompletionRequest) -> AppResult<CompletionResponse> {
         let url = format!("{}/chat/completions", self.base_url);
         let body = self.build_request(request);
+        let feature_deadline = request.timeout.map(|dur| tokio::time::Instant::now() + dur);
 
-        let response = crate::http_client::send_with_retry(&self.policy, || {
-            self.post_json_opt_timeout(&url, &body, request.timeout)
-        })
-        .await
-        .map_err(|e| self.classify_send_error(e))?;
+        let response =
+            crate::http_client::send_with_retry_budget(&self.policy, feature_deadline, |rem| {
+                self.post_json_opt_timeout(&url, &body, rem)
+            })
+            .await
+            .map_err(|e| self.classify_send_error(e))?;
 
         let status = response.status();
         if !status.is_success() {
@@ -178,14 +240,11 @@ impl OpenAiCompatibleClient {
             return Err(AppError::ai_provider(msg));
         }
 
-        // Read the full body on 2xx. Propagate body-read errors (e.g., total
-        // timeout expiring while a reasoning model streams a slow response, or
-        // a mid-body TCP reset) through `classify_send_error` instead of
-        // swallowing them into an empty string that surfaces as a JSON EOF error.
-        let raw_body = response.text().await.map_err(|e| {
-            warn!(error = %e, "failed to read response body");
-            self.classify_send_error(e)
-        })?;
+        // Read the full body on 2xx within the remaining absolute feature
+        // deadline so slow body reads after busy retries cannot exceed
+        // caller caps like Translation's 60 s budget.
+        let raw_body =
+            read_body_with_deadline(self, response, feature_deadline, "completion").await?;
 
         let resp: ChatResponse = serde_json::from_str(&raw_body).map_err(|e| {
             warn!(
@@ -285,13 +344,18 @@ impl OpenAiCompatibleClient {
             include_usage: true,
         });
 
-        // Bound the header/TTFB wait separately from the 1h total stream
-        // ceiling so a deadlocked local server fails promptly before the
-        // consumer's idle-chunk timer has even started.
-        let header_timeout = request.timeout.unwrap_or(STREAM_HEADER_TIMEOUT);
+        // Bound the header/TTFB wait (including backoff retries) separately
+        // from the 1h total stream ceiling. Crucially, we NEVER pass the header
+        // deadline to `reqwest`'s `.timeout(...)` because reqwest applies that
+        // timeout through full SSE body completion; instead, the request
+        // builder keeps `STREAM_TOTAL_TIMEOUT` (3600s) while `tokio::time::timeout`
+        // + `send_with_retry_budget` enforce `header_timeout` strictly until
+        // response headers arrive.
+        let header_timeout = effective_stream_header_timeout(request);
+        let header_deadline = tokio::time::Instant::now() + header_timeout;
         let response = tokio::time::timeout(
             header_timeout,
-            crate::http_client::send_with_retry(&self.policy, || {
+            crate::http_client::send_with_retry_budget(&self.policy, Some(header_deadline), |_| {
                 self.post_json_with_timeout(&url, &body, STREAM_TOTAL_TIMEOUT)
             }),
         )
@@ -391,11 +455,13 @@ impl OpenAiCompatibleClient {
                 .collect(),
         );
 
-        let response = crate::http_client::send_with_retry(&self.policy, || {
-            self.post_json_opt_timeout(&url, &body, request.timeout)
-        })
-        .await
-        .map_err(|e| self.classify_send_error(e))?;
+        let feature_deadline = request.timeout.map(|dur| tokio::time::Instant::now() + dur);
+        let response =
+            crate::http_client::send_with_retry_budget(&self.policy, feature_deadline, |rem| {
+                self.post_json_opt_timeout(&url, &body, rem)
+            })
+            .await
+            .map_err(|e| self.classify_send_error(e))?;
 
         if !response.status().is_success() {
             let status = response.status();
@@ -403,13 +469,9 @@ impl OpenAiCompatibleClient {
             return Err(AppError::ai_provider(msg));
         }
 
-        // Read the full body on 2xx and classify transport/timeout failures the
-        // same way `complete()` does so mid-body timeouts and disconnects keep
-        // actionable timeout / `EndpointOffline` errors.
-        let raw_body = response.text().await.map_err(|e| {
-            warn!(error = %e, "failed to read tool-completion response body");
-            self.classify_send_error(e)
-        })?;
+        // Read the full body on 2xx within the remaining absolute feature deadline.
+        let raw_body =
+            read_body_with_deadline(self, response, feature_deadline, "tool-completion").await?;
 
         let resp: ChatResponse = serde_json::from_str(&raw_body).map_err(|e| {
             warn!(
@@ -620,6 +682,14 @@ mod tests {
             initial_delay: Duration::from_millis(20),
             backoff_factor: 2.0,
             max_delay: Duration::from_millis(200),
+            busy_max_wait: if max_retries == 0 {
+                Duration::ZERO
+            } else {
+                Duration::from_millis(500)
+            },
+            busy_initial_delay: Duration::from_millis(20),
+            busy_max_delay: Duration::from_millis(80),
+            busy_retry_after_cap: Duration::from_millis(200),
         }
     }
 
@@ -1411,5 +1481,258 @@ data: [DONE]\n\n";
             started.elapsed()
         );
         server.abort();
+    }
+
+    #[tokio::test]
+    async fn busy_503_outlasts_short_transient_limit_and_notifies_observer() {
+        use crate::http_client::{WaitEvent, with_wait_observer};
+        use std::sync::{Arc, Mutex};
+        use wiremock::matchers::{method, path};
+        use wiremock::{Mock, MockServer, ResponseTemplate};
+
+        let server = MockServer::start().await;
+        // 4 consecutive 503 responses (exceeds max_retries=1 for 500s), then 200.
+        Mock::given(method("POST"))
+            .and(path("/v1/chat/completions"))
+            .respond_with(ResponseTemplate::new(503).insert_header("retry-after", "0"))
+            .up_to_n_times(4)
+            .mount(&server)
+            .await;
+        Mock::given(method("POST"))
+            .and(path("/v1/chat/completions"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+                "model": "test-model",
+                "choices": [{
+                    "message": {"content": "recovered after busy"},
+                    "finish_reason": "stop"
+                }]
+            })))
+            .mount(&server)
+            .await;
+
+        let policy = RetryConfig {
+            max_retries: 1, // short transient limit is only 1
+            initial_delay: Duration::from_millis(10),
+            backoff_factor: 2.0,
+            max_delay: Duration::from_millis(40),
+            busy_max_wait: Duration::from_secs(2),
+            busy_initial_delay: Duration::from_millis(10),
+            busy_max_delay: Duration::from_millis(30),
+            busy_retry_after_cap: Duration::from_millis(50),
+        };
+        let client = OpenAiCompatibleClient::new(
+            build_test_client(),
+            format!("{}/v1", server.uri()),
+            policy,
+        );
+
+        let seen: Arc<Mutex<Vec<WaitEvent>>> = Arc::new(Mutex::new(Vec::new()));
+        let seen_c = Arc::clone(&seen);
+        let resp = with_wait_observer(
+            Arc::new(move |ev| seen_c.lock().unwrap().push(ev)),
+            client.complete(&make_retry_request()),
+        )
+        .await
+        .expect("busy 503 retries must outlast max_retries=1");
+
+        assert_eq!(resp.content, "recovered after busy");
+        assert_eq!(server.received_requests().await.unwrap().len(), 5);
+        assert_eq!(seen.lock().unwrap().len(), 4);
+    }
+
+    #[tokio::test]
+    async fn complete_enforces_absolute_feature_deadline_across_busy_retry_and_delayed_body() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        use tokio::net::TcpListener;
+
+        // Custom TCP server: attempt 1 returns 503 immediately; attempt 2 sends
+        // HTTP 200 headers right away, then stalls mid-body past the caller's
+        // absolute feature deadline.
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let server = tokio::spawn(async move {
+            // Attempt 1: immediate 503
+            let (mut s1, _) = listener.accept().await.unwrap();
+            let mut buf = [0u8; 4096];
+            let _ = s1.read(&mut buf).await;
+            let _ = s1
+                .write_all(b"HTTP/1.1 503 Service Unavailable\r\nContent-Length: 0\r\n\r\n")
+                .await;
+            drop(s1);
+
+            // Attempt 2: 200 headers, then slow body exceeding remaining deadline
+            let (mut s2, _) = listener.accept().await.unwrap();
+            let _ = s2.read(&mut buf).await;
+            let _ = s2
+                .write_all(
+                    b"HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: 200\r\n\r\n{\"choices\":",
+                )
+                .await;
+            tokio::time::sleep(Duration::from_secs(2)).await;
+        });
+
+        let policy = RetryConfig {
+            max_retries: 3,
+            initial_delay: Duration::from_millis(20),
+            backoff_factor: 2.0,
+            max_delay: Duration::from_millis(100),
+            busy_max_wait: Duration::from_secs(5),
+            busy_initial_delay: Duration::from_millis(60),
+            busy_max_delay: Duration::from_millis(100),
+            busy_retry_after_cap: Duration::from_millis(100),
+        };
+        let client =
+            OpenAiCompatibleClient::new(build_test_client(), format!("http://{addr}/v1"), policy);
+        let mut req = make_retry_request();
+        req.timeout = Some(Duration::from_millis(250));
+
+        let started = std::time::Instant::now();
+        let err = client
+            .complete(&req)
+            .await
+            .expect_err("delayed body after busy retry must respect absolute deadline");
+        let elapsed = started.elapsed();
+        assert!(err.to_string().contains("timed out"), "{err}");
+        assert!(
+            elapsed < Duration::from_millis(700),
+            "absolute feature deadline exceeded: {elapsed:?}"
+        );
+        server.abort();
+    }
+
+    #[tokio::test]
+    async fn busy_retry_stops_immediately_on_cancellation_and_disabled_policy_sends_once() {
+        use wiremock::matchers::{method, path};
+        use wiremock::{Mock, MockServer, ResponseTemplate};
+
+        let server = MockServer::start().await;
+        Mock::given(method("POST"))
+            .and(path("/v1/chat/completions"))
+            .respond_with(ResponseTemplate::new(429).insert_header("retry-after", "10"))
+            .mount(&server)
+            .await;
+
+        // 1. Disabled policy sends exactly once.
+        let disabled = OpenAiCompatibleClient::new(
+            build_test_client(),
+            format!("{}/v1", server.uri()),
+            RetryConfig::disabled(),
+        );
+        let err = disabled
+            .complete(&make_retry_request())
+            .await
+            .expect_err("429 must fail when retries disabled");
+        assert!(err.to_string().contains("429"), "{err}");
+        assert_eq!(server.received_requests().await.unwrap().len(), 1);
+
+        // 2. Enabled policy with long Retry-After aborts promptly when dropped/cancelled.
+        let enabled = OpenAiCompatibleClient::new(
+            build_test_client(),
+            format!("{}/v1", server.uri()),
+            RetryConfig::default(),
+        );
+        let req = make_retry_request();
+        let started = std::time::Instant::now();
+        let cancelled = tokio::select! {
+            _ = tokio::time::sleep(Duration::from_millis(80)) => true,
+            _ = enabled.complete(&req) => false,
+        };
+        assert!(cancelled, "select must cancel mid-backoff immediately");
+        assert!(started.elapsed() < Duration::from_millis(500));
+    }
+
+    #[tokio::test]
+    async fn complete_stream_defaults_header_timeout_to_600s_and_fails_fast_on_closed_port() {
+        let default_req = make_retry_request();
+        assert_eq!(
+            effective_stream_header_timeout(&default_req),
+            Duration::from_secs(600),
+            "default streaming header timeout must match the 600s first-chunk budget"
+        );
+
+        // Bind then drop an ephemeral port so connect fails immediately with ECONNREFUSED.
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+        drop(listener);
+
+        let client = OpenAiCompatibleClient::new(
+            reqwest::Client::builder()
+                .connect_timeout(Duration::from_secs(2))
+                .timeout(Duration::from_secs(10))
+                .build()
+                .unwrap(),
+            format!("http://{addr}/v1"),
+            RetryConfig::disabled(),
+        );
+        let started = std::time::Instant::now();
+        let err = match client.complete_stream(&default_req).await {
+            Ok(_) => panic!("closed port must fail"),
+            Err(e) => e,
+        };
+        assert!(
+            matches!(err, AppError::EndpointOffline { .. }),
+            "expected EndpointOffline, got {err:?}"
+        );
+        assert!(
+            started.elapsed() < Duration::from_secs(2),
+            "closed port must fail fast, took {:?}",
+            started.elapsed()
+        );
+    }
+
+    #[tokio::test]
+    async fn complete_stream_continues_active_sse_past_header_deadline() {
+        use futures_util::StreamExt;
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        use tokio::net::TcpListener;
+
+        // Server sends HTTP 200 SSE headers + chunk 1 immediately (within 150ms
+        // header budget), then sends chunk 2 + [DONE] after 260ms total (> 150ms).
+        // Proves reqwest retains STREAM_TOTAL_TIMEOUT instead of killing the body
+        // at the header deadline.
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let server = tokio::spawn(async move {
+            let (mut socket, _) = listener.accept().await.unwrap();
+            let mut req_buf = [0u8; 4096];
+            let _ = socket.read(&mut req_buf).await;
+            let head = "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nTransfer-Encoding: chunked\r\n\r\n";
+            socket.write_all(head.as_bytes()).await.unwrap();
+            let c1 = "data: {\"choices\":[{\"delta\":{\"content\":\"part1 \"}}]}\n\n";
+            let f1 = format!("{:x}\r\n{c1}\r\n", c1.len());
+            socket.write_all(f1.as_bytes()).await.unwrap();
+            socket.flush().await.unwrap();
+
+            tokio::time::sleep(Duration::from_millis(260)).await;
+
+            let c2 =
+                "data: {\"choices\":[{\"delta\":{\"content\":\"part2\"}}]}\n\ndata: [DONE]\n\n";
+            let f2 = format!("{:x}\r\n{c2}\r\n0\r\n\r\n", c2.len());
+            socket.write_all(f2.as_bytes()).await.unwrap();
+            socket.flush().await.unwrap();
+        });
+
+        let client = OpenAiCompatibleClient::new(
+            build_test_client(),
+            format!("http://{addr}/v1"),
+            RetryConfig::disabled(),
+        );
+        let mut req = make_retry_request();
+        req.timeout = Some(Duration::from_millis(150));
+
+        let mut stream = client
+            .complete_stream(&req)
+            .await
+            .expect("headers arrive well within 150ms budget");
+        let mut assembled = String::new();
+        while let Some(item) = stream.next().await {
+            if let StreamChunk::Delta { text } =
+                item.expect("active SSE must not time out at header deadline")
+            {
+                assembled.push_str(&text);
+            }
+        }
+        assert_eq!(assembled, "part1 part2");
+        server.await.unwrap();
     }
 }

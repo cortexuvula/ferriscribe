@@ -99,12 +99,16 @@ const mockPipelineInit = vi.fn(async () => {});
 const mockPipelineDestroy = vi.fn();
 const mockPipelineIsActive = vi.fn((_id: string) => false);
 const mockPipelineSetProgressStats = vi.fn();
+const mockPipelineSetStatusText = vi.fn();
+const mockPipelineState = vi.hoisted(() => ({ active: {} as Record<string, { stage: string }> }));
 vi.mock('./lib/stores/pipeline.svelte', () => ({
   pipeline: {
     init: () => mockPipelineInit(),
     destroy: () => mockPipelineDestroy(),
     isActive: (id: string) => mockPipelineIsActive(id),
     setProgressStats: (...args: unknown[]) => mockPipelineSetProgressStats(...args),
+    setStatusText: (...args: unknown[]) => mockPipelineSetStatusText(...args),
+    state: mockPipelineState,
   },
 }));
 
@@ -225,6 +229,7 @@ vi.mock('./lib/components/OnboardingWizard.svelte', () => ({
 import App from './App.svelte';
 import { settings } from './lib/stores/settings.svelte';
 import { generation } from './lib/stores/generation.svelte';
+import { providerBusy } from './lib/stores/providerBusy.svelte';
 import { rsvp } from './lib/stores/rsvp.svelte';
 import { letterWriter } from './lib/stores/letterWriter.svelte';
 
@@ -233,6 +238,8 @@ const baseConfig = JSON.parse(JSON.stringify(settings.state));
 beforeEach(() => {
   vi.clearAllMocks();
   mockPipelineIsActive.mockReturnValue(false);
+  mockPipelineState.active = {};
+  providerBusy.reset();
   mockSpellState.ready = false;
   mockRecordingsState.selectedRecording = null;
   generation.finish();
@@ -254,6 +261,82 @@ beforeEach(() => {
 afterEach(cleanup);
 
 describe('App.svelte first-boot gating & privacy timing', () => {
+  it('records global busy events per provider and unregisters the listener on unmount', async () => {
+    const listeners = new Map<string, (event: { payload: unknown }) => void>();
+    const unlistenBusy = vi.fn(() => { listeners.delete('ai-server-busy'); });
+    mockListen.mockImplementation(async (name: string, callback: (event: { payload: unknown }) => void) => {
+      listeners.set(name, callback);
+      return name === 'ai-server-busy' ? unlistenBusy : () => { listeners.delete(name); };
+    });
+    mockGetSettings.mockResolvedValue({ ...baseConfig, tos_accepted_at: '2026-12-13', onboarding_completed: true });
+    const { unmount } = render(App);
+    await waitFor(() => expect(listeners.has('ai-server-busy')).toBe(true));
+    const busy = listeners.get('ai-server-busy')!;
+    busy({ payload: { provider: ' Ollama ', kind: 'busy_retry' } });
+    busy({ payload: { provider: 'OLLAMA', kind: 'slow_start' } });
+    expect(providerBusy.hasHint('ollama')).toBe(true);
+    expect(providerBusy.hasHint('omlx')).toBe(false);
+    expect(providerBusy.entries[0]).toMatchObject({ count: 2, kind: 'slow_start' });
+    providerBusy.dismiss('ollama');
+    busy({ payload: { provider: 'ollama', kind: 'header_timeout' } });
+    expect(providerBusy.hasHint('ollama')).toBe(false);
+
+    unmount();
+    expect(unlistenBusy).toHaveBeenCalledOnce();
+    expect(listeners.has('ai-server-busy')).toBe(false);
+    busy({ payload: { provider: 'omlx', kind: 'busy_retry' } });
+    expect(providerBusy.hasHint('omlx')).toBe(false);
+  });
+
+  it('routes waiting generation events to SOAP pipelines and standalone generation, then clears wait text', async () => {
+    const listeners = new Map<string, (event: { payload: unknown }) => void>();
+    mockListen.mockImplementation(async (name: string, callback: (event: { payload: unknown }) => void) => {
+      listeners.set(name, callback);
+      return () => { listeners.delete(name); };
+    });
+    mockGetSettings.mockResolvedValue({ ...baseConfig, tos_accepted_at: '2026-12-13', onboarding_completed: true });
+    mockPipelineIsActive.mockImplementation((id: string) => id === 'rec-pipeline');
+    mockPipelineState.active['rec-pipeline'] = { stage: 'generating_soap' };
+    render(App);
+    await waitFor(() => expect(listeners.has('generation-progress')).toBe(true));
+    const progress = listeners.get('generation-progress')!;
+
+    progress({ payload: { type: 'soap', recording_id: 'rec-pipeline', status: 'waiting — AI server busy (retry 1)' } });
+    expect(mockPipelineSetStatusText).toHaveBeenLastCalledWith('rec-pipeline', 'Waiting — AI server busy (retry 1)');
+    expect(mockPipelineSetProgressStats).toHaveBeenLastCalledWith('rec-pipeline', null);
+    expect(generation.state.progressStatus).toBeNull();
+
+    // Accept the brief's doc_type shape as well as Rust's serialized type.
+    generation.startGenerating('soap', 'rec-pipeline');
+    progress({ payload: { doc_type: 'soap', recording_id: 'rec-pipeline', status: 'waiting for AI server…' } });
+    expect(mockPipelineSetStatusText).toHaveBeenLastCalledWith('rec-pipeline', 'Waiting for AI server…');
+    expect(generation.state.progressStatus).toBe('Waiting for AI server…');
+    expect(generation.state.progress).toBeNull();
+
+    for (const status of ['thinking (12 tokens)', 'generating', 'completed', 'error']) {
+      progress({ payload: { type: 'soap', recording_id: 'rec-pipeline', status } });
+      expect(mockPipelineSetStatusText).toHaveBeenLastCalledWith('rec-pipeline', null);
+    }
+
+    progress({ payload: { recording_id: 'rec-pipeline', status: 'waiting for AI server…' } });
+    expect(mockPipelineSetStatusText).toHaveBeenLastCalledWith('rec-pipeline', 'Waiting for AI server…');
+    mockPipelineSetStatusText.mockClear();
+    mockPipelineSetProgressStats.mockClear();
+
+    generation.startGenerating('letter', 'rec-standalone');
+    progress({ payload: { doc_type: 'letter', recording_id: 'rec-standalone', status: 'waiting for AI server…' } });
+    expect(generation.state.progressStatus).toBe('Waiting for AI server…');
+    expect(mockPipelineSetStatusText).not.toHaveBeenCalled();
+    progress({ payload: { type: 'referral', recording_id: 'rec-pipeline', status: 'waiting — AI server busy (retry 2)' } });
+    expect(mockPipelineSetStatusText).not.toHaveBeenCalled();
+    expect(mockPipelineSetProgressStats).not.toHaveBeenCalled();
+    expect(generation.state.progressStatus).toBe('Waiting for AI server…');
+
+    progress({ payload: { doc_type: 'letter', recording_id: 'rec-standalone', status: 'streaming', tokens_generated: 20, elapsed_ms: 1000 } });
+    expect(generation.state.progressStatus).toBe('Letter: streaming');
+    expect(generation.state.progress).toEqual({ tokens: 20, elapsed_ms: 1000, tokens_per_second: 20 });
+  });
+
   it('blocks updater, background sync, editor participant, and OCR shortcut before ToS + Onboarding complete', async () => {
     mockGetSettings.mockResolvedValue({
       ...baseConfig,

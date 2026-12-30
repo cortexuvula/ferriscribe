@@ -62,6 +62,8 @@ async fn spawn_proxy_with_engine(
         stt_engine: Some(engine.into()),
         synthetic_models,
         stt_router: None,
+        max_concurrent: None,
+        max_queue_depth: None,
     };
     spawn_auth_proxy_on_listener(proxy_listener, cfg, store)
         .await
@@ -163,6 +165,8 @@ async fn spawn_auth_proxy_busy_port_is_a_typed_error_not_a_panic() {
         synthetic_models: None,
         stt_engine: None,
         stt_router: None,
+        max_concurrent: None,
+        max_queue_depth: None,
     };
     let err = spawn_auth_proxy(cfg, store)
         .await
@@ -265,6 +269,8 @@ async fn synthetic_models_do_not_mask_a_dead_upstream() {
         stt_engine: Some("whisper".into()),
         synthetic_models: Some(vec!["large-v3-turbo".to_string()]),
         stt_router: None,
+        max_concurrent: None,
+        max_queue_depth: None,
     };
     spawn_auth_proxy_on_listener(proxy_listener, cfg, store.clone())
         .await
@@ -449,6 +455,8 @@ async fn dual_host_failing(
         stt_engine: Some("whisper".into()),
         synthetic_models: Some(vec!["large-v3-turbo".to_string()]),
         stt_router: Some(router.clone()),
+        max_concurrent: None,
+        max_queue_depth: None,
     };
     spawn_auth_proxy_on_listener(proxy_listener, cfg, store)
         .await
@@ -774,6 +782,8 @@ async fn in_flight_slot_is_held_while_streaming_and_released_when_done() {
             stt_engine: Some("whisper".into()),
             synthetic_models: None,
             stt_router: Some(router),
+            max_concurrent: None,
+            max_queue_depth: None,
         },
         store,
     )
@@ -849,6 +859,8 @@ async fn engine_routing_header_is_not_forwarded_to_the_engine() {
             stt_engine: Some("whisper".into()),
             synthetic_models: Some(vec!["large-v3-turbo".to_string()]),
             stt_router: Some(router),
+            max_concurrent: None,
+            max_queue_depth: None,
         },
         store,
     )

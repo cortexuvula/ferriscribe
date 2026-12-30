@@ -15,9 +15,52 @@
 //! [`AppConfig`]: medical_core::types::settings::AppConfig
 
 use rand::Rng;
+use std::sync::Arc;
 use std::time::Duration;
 
 use medical_core::types::settings::AppConfig;
+
+/// Default total wall-clock budget for retrying busy (`429` / `503`) responses.
+pub const DEFAULT_BUSY_MAX_WAIT: Duration = Duration::from_secs(90);
+/// Default initial backoff before retrying a busy (`429` / `503`) response.
+pub const DEFAULT_BUSY_INITIAL_DELAY: Duration = Duration::from_secs(2);
+/// Default per-attempt delay cap for busy (`429` / `503`) retries (without `Retry-After`).
+pub const DEFAULT_BUSY_MAX_DELAY: Duration = Duration::from_secs(10);
+/// Default cap applied to server-supplied `Retry-After` headers on busy retries.
+pub const DEFAULT_BUSY_RETRY_AFTER_CAP: Duration = Duration::from_secs(30);
+
+/// PHI-safe wait/retry notification emitted while an HTTP request is waiting on
+/// a busy local AI server (`429` / `503`). Contains only attempt counters,
+/// wait durations, and HTTP status codes — never prompts or responses.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum WaitEvent {
+    /// Server returned `429` or `503`; client is backing off before retrying.
+    BusyRetry {
+        attempt: u32,
+        delay_secs: u64,
+        status_code: u16,
+    },
+}
+
+/// Callback receiving PHI-safe [`WaitEvent`] notifications for the current task.
+pub type WaitObserver = Arc<dyn Fn(WaitEvent) + Send + Sync>;
+
+tokio::task_local! {
+    static WAIT_OBSERVER: WaitObserver;
+}
+
+/// Run `fut` with a task-local [`WaitObserver`] that receives [`WaitEvent`]s
+/// whenever [`send_with_retry_budget`] backs off on a busy (`429` / `503`) response.
+pub async fn with_wait_observer<F, T>(observer: WaitObserver, fut: F) -> T
+where
+    F: std::future::Future<Output = T>,
+{
+    WAIT_OBSERVER.scope(observer, fut).await
+}
+
+fn notify_wait(event: WaitEvent) {
+    let _ = WAIT_OBSERVER.try_with(|obs| obs(event));
+}
 
 /// Configuration for exponential-backoff retry logic.
 #[derive(Debug, Clone)]
@@ -26,6 +69,15 @@ pub struct RetryConfig {
     pub initial_delay: Duration,
     pub backoff_factor: f64,
     pub max_delay: Duration,
+    /// Total wall-clock budget for busy (`429` / `503`) retries. `Duration::ZERO`
+    /// disables busy retries.
+    pub busy_max_wait: Duration,
+    /// Initial delay before retrying a busy (`429` / `503`) response.
+    pub busy_initial_delay: Duration,
+    /// Per-attempt delay cap for busy (`429` / `503`) retries without `Retry-After`.
+    pub busy_max_delay: Duration,
+    /// Cap applied to server-supplied `Retry-After` on busy (`429` / `503`) retries.
+    pub busy_retry_after_cap: Duration,
 }
 
 impl Default for RetryConfig {
@@ -35,12 +87,25 @@ impl Default for RetryConfig {
             initial_delay: Duration::from_secs(1),
             backoff_factor: 2.0,
             max_delay: Duration::from_secs(30),
+            busy_max_wait: DEFAULT_BUSY_MAX_WAIT,
+            busy_initial_delay: DEFAULT_BUSY_INITIAL_DELAY,
+            busy_max_delay: DEFAULT_BUSY_MAX_DELAY,
+            busy_retry_after_cap: DEFAULT_BUSY_RETRY_AFTER_CAP,
         }
     }
 }
 
 impl RetryConfig {
-    /// Return the delay to wait before `attempt` (0-indexed).
+    /// Policy with all retries (both transient and busy) disabled.
+    pub fn disabled() -> Self {
+        Self {
+            max_retries: 0,
+            busy_max_wait: Duration::ZERO,
+            ..Self::default()
+        }
+    }
+
+    /// Return the delay to wait before transient `attempt` (0-indexed).
     pub fn delay_for_attempt(&self, attempt: u32) -> Duration {
         let millis =
             self.initial_delay.as_millis() as f64 * self.backoff_factor.powi(attempt as i32);
@@ -48,18 +113,25 @@ impl RetryConfig {
         Duration::from_millis(capped)
     }
 
+    /// Return the delay to wait before busy (`429`/`503`) `attempt` (0-indexed):
+    /// 2 s → 4 s → 8 s → 10 s cap by default.
+    pub fn busy_delay_for_attempt(&self, attempt: u32) -> Duration {
+        let millis =
+            self.busy_initial_delay.as_millis() as f64 * self.backoff_factor.powi(attempt as i32);
+        let capped = millis.min(self.busy_max_delay.as_millis() as f64) as u64;
+        Duration::from_millis(capped)
+    }
+
     /// Construct policy from user-facing AppConfig settings.
-    /// `auto_retry_failed=false` produces `max_retries=0` (no retries).
-    /// Tuning constants (initial_delay, backoff_factor, max_delay) stay at defaults.
+    /// `auto_retry_failed=false` (or `max_retry_attempts=0`) disables all HTTP
+    /// retries, including busy (`429`/`503`) retries.
     pub fn from_app_config(cfg: &AppConfig) -> Self {
-        let default = Self::default();
+        if !cfg.auto_retry_failed || cfg.max_retry_attempts == 0 {
+            return Self::disabled();
+        }
         Self {
-            max_retries: if cfg.auto_retry_failed {
-                cfg.max_retry_attempts
-            } else {
-                0
-            },
-            ..default
+            max_retries: cfg.max_retry_attempts,
+            ..Self::default()
         }
     }
 
@@ -87,10 +159,14 @@ pub enum RetryDecision {
     Success,
     /// Non-retryable error — return immediately.
     Permanent,
-    /// Retryable — use the configured backoff schedule.
+    /// Short-schedule transient failure (`408`/`500`/`502`/`504` or transport).
     Transient,
-    /// Retryable with a server-specified delay (from `Retry-After`).
+    /// Short-schedule transient failure with a server-specified delay (`Retry-After`).
     TransientWithDelay(Duration),
+    /// Server busy / overloaded (`429`/`503`) — uses the longer busy-wait schedule.
+    Busy,
+    /// Server busy (`429`/`503`) with a server-specified `Retry-After` delay.
+    BusyWithDelay(Duration),
 }
 
 /// Parse a `Retry-After` HTTP header.
@@ -104,6 +180,10 @@ pub fn parse_retry_after(headers: &reqwest::header::HeaderMap) -> Option<Duratio
 }
 
 /// Classify an HTTP status (with response headers) for retry purposes.
+///
+/// `429` and `503` classify as [`RetryDecision::Busy`] / [`RetryDecision::BusyWithDelay`]
+/// so busy local inference servers get the longer 90 s busy-wait retry budget,
+/// while `408`, `500`, `502`, `504` stay on the short `max_retries` schedule.
 pub fn classify_status(
     status: reqwest::StatusCode,
     headers: &reqwest::header::HeaderMap,
@@ -111,7 +191,13 @@ pub fn classify_status(
     if status.is_success() {
         return RetryDecision::Success;
     }
-    let transient = matches!(status.as_u16(), 408 | 429 | 500 | 502 | 503 | 504);
+    if matches!(status.as_u16(), 429 | 503) {
+        return match parse_retry_after(headers) {
+            Some(d) => RetryDecision::BusyWithDelay(d),
+            None => RetryDecision::Busy,
+        };
+    }
+    let transient = matches!(status.as_u16(), 408 | 500 | 502 | 504);
     if !transient {
         return RetryDecision::Permanent;
     }
@@ -160,11 +246,8 @@ pub fn classify(result: &Result<reqwest::Response, reqwest::Error>) -> RetryDeci
 /// Send a request with retry/backoff per the configured policy.
 ///
 /// `factory` is invoked fresh on each attempt because `reqwest::RequestBuilder`
-/// is consumed by `.send()`. The closure typically captures `&Client` and a
-/// `&str` URL plus a serializable body.
-///
-/// Returns the final `Result<Response, Error>` once the request succeeds, hits
-/// a permanent classification, or runs out of retry budget.
+/// is consumed by `.send()`. Delegates to [`send_with_retry_budget`] with no
+/// external feature deadline.
 pub async fn send_with_retry<F>(
     policy: &RetryConfig,
     factory: F,
@@ -172,51 +255,133 @@ pub async fn send_with_retry<F>(
 where
     F: Fn() -> reqwest::RequestBuilder + Send,
 {
+    send_with_retry_budget(policy, None, move |_| factory()).await
+}
+
+/// Send a request with retry/backoff bounded by an optional absolute `deadline`
+/// (distinct from `policy.busy_max_wait`).
+///
+/// - `factory` receives `remaining: Option<Duration>` (time left until
+///   `deadline`, if any) so non-streaming callers can pass `.timeout(remaining)`
+///   to bound every attempt, while streaming callers can keep
+///   `STREAM_TOTAL_TIMEOUT` on the request builder and rely on an outer
+///   `tokio::time::timeout` around this call.
+/// - `429` / `503` responses retry within `min(started + policy.busy_max_wait, deadline)`
+///   using the longer busy backoff schedule (default 2 s → 4 s → 8 s → 10 s cap,
+///   `Retry-After` capped at 30 s) and emit [`WaitEvent::BusyRetry`] through any
+///   active [`with_wait_observer`].
+/// - `408` / `500` / `502` / `504` responses retry up to `policy.max_retries`
+///   using the shorter transient backoff schedule.
+/// - No retry sleep is started if sleeping would leave zero time before the
+///   effective ceiling. Dropping the future cancels any in-progress sleep
+///   immediately.
+pub async fn send_with_retry_budget<F>(
+    policy: &RetryConfig,
+    deadline: Option<tokio::time::Instant>,
+    factory: F,
+) -> Result<reqwest::Response, reqwest::Error>
+where
+    F: Fn(Option<Duration>) -> reqwest::RequestBuilder + Send,
+{
     use rand::rng;
 
-    let mut attempt: u32 = 0;
+    let started = tokio::time::Instant::now();
+    let busy_deadline = started + policy.busy_max_wait;
+    let mut transient_attempt: u32 = 0;
+    let mut busy_attempt: u32 = 0;
+
     loop {
-        let result = factory().send().await;
+        let remaining = deadline.map(|d| {
+            d.saturating_duration_since(tokio::time::Instant::now())
+                .max(Duration::from_millis(1))
+        });
+        let result = factory(remaining).send().await;
         let decision = classify(&result);
-        let delay = match decision {
+        let now = tokio::time::Instant::now();
+
+        match decision {
             RetryDecision::Success => {
-                if attempt > 0 {
+                let total_retries = transient_attempt + busy_attempt;
+                if total_retries > 0 {
                     tracing::info!(
-                        attempts = attempt + 1,
+                        attempts = total_retries + 1,
                         "AI provider recovered after retries",
                     );
                 }
                 return result;
             }
             RetryDecision::Permanent => return result,
-            RetryDecision::Transient => {
-                if attempt >= policy.max_retries {
+            RetryDecision::Transient | RetryDecision::TransientWithDelay(_) => {
+                if transient_attempt >= policy.max_retries {
                     return result;
                 }
-                policy.jittered(policy.delay_for_attempt(attempt), &mut rng())
-            }
-            RetryDecision::TransientWithDelay(server_delay) => {
-                if attempt >= policy.max_retries {
+                let delay = match decision {
+                    RetryDecision::TransientWithDelay(server_delay) => {
+                        std::cmp::min(server_delay, policy.max_delay)
+                    }
+                    _ => policy.jittered(policy.delay_for_attempt(transient_attempt), &mut rng()),
+                };
+                if let Some(d) = deadline
+                    && now + delay >= d
+                {
                     return result;
                 }
-                std::cmp::min(server_delay, policy.max_delay)
+                let status = result
+                    .as_ref()
+                    .ok()
+                    .map(|r| r.status().as_u16())
+                    .unwrap_or(0);
+                tracing::info!(
+                    attempt = transient_attempt + 1,
+                    max = policy.max_retries + 1,
+                    delay_ms = delay.as_millis() as u64,
+                    status,
+                    "AI provider transient failure, retrying",
+                );
+                tokio::time::sleep(delay).await;
+                transient_attempt += 1;
             }
-        };
-
-        let status = result
-            .as_ref()
-            .ok()
-            .map(|r| r.status().as_u16())
-            .unwrap_or(0);
-        tracing::info!(
-            attempt = attempt + 1,
-            max = policy.max_retries + 1,
-            delay_ms = delay.as_millis() as u64,
-            status,
-            "AI provider transient failure, retrying",
-        );
-        tokio::time::sleep(delay).await;
-        attempt += 1;
+            RetryDecision::Busy | RetryDecision::BusyWithDelay(_) => {
+                if policy.max_retries == 0 || policy.busy_max_wait.is_zero() {
+                    return result;
+                }
+                let effective_cap = match deadline {
+                    Some(d) => std::cmp::min(busy_deadline, d),
+                    None => busy_deadline,
+                };
+                if now >= effective_cap {
+                    return result;
+                }
+                let delay = match decision {
+                    RetryDecision::BusyWithDelay(server_delay) => {
+                        std::cmp::min(server_delay, policy.busy_retry_after_cap)
+                    }
+                    _ => policy.jittered(policy.busy_delay_for_attempt(busy_attempt), &mut rng()),
+                };
+                let budget_left = effective_cap.saturating_duration_since(now);
+                if delay >= budget_left {
+                    return result;
+                }
+                let status = result
+                    .as_ref()
+                    .ok()
+                    .map(|r| r.status().as_u16())
+                    .unwrap_or(503);
+                busy_attempt += 1;
+                notify_wait(WaitEvent::BusyRetry {
+                    attempt: busy_attempt,
+                    delay_secs: delay.as_secs().max(1),
+                    status_code: status,
+                });
+                tracing::info!(
+                    attempt = busy_attempt,
+                    delay_ms = delay.as_millis() as u64,
+                    status,
+                    "AI provider busy, waiting before retry",
+                );
+                tokio::time::sleep(delay).await;
+            }
+        }
     }
 }
 
@@ -247,6 +412,7 @@ mod tests {
         cfg.max_retry_attempts = 5;
         let policy = RetryConfig::from_app_config(&cfg);
         assert_eq!(policy.max_retries, 0);
+        assert_eq!(policy.busy_max_wait, Duration::ZERO);
     }
 
     #[test]
@@ -260,6 +426,7 @@ mod tests {
         assert_eq!(policy.initial_delay, Duration::from_secs(1));
         assert!((policy.backoff_factor - 2.0).abs() < f64::EPSILON);
         assert_eq!(policy.max_delay, Duration::from_secs(30));
+        assert_eq!(policy.busy_max_wait, DEFAULT_BUSY_MAX_WAIT);
     }
 
     #[test]
@@ -269,6 +436,11 @@ mod tests {
         let policy = RetryConfig::from_app_config(&cfg);
         // AppConfig defaults: auto_retry_failed=true, max_retry_attempts=3.
         assert_eq!(policy.max_retries, 3);
+        assert_eq!(policy.busy_max_wait, Duration::from_secs(90));
+        assert_eq!(policy.busy_delay_for_attempt(0), Duration::from_secs(2));
+        assert_eq!(policy.busy_delay_for_attempt(1), Duration::from_secs(4));
+        assert_eq!(policy.busy_delay_for_attempt(2), Duration::from_secs(8));
+        assert_eq!(policy.busy_delay_for_attempt(3), Duration::from_secs(10));
     }
 
     #[test]
@@ -384,11 +556,11 @@ mod tests {
     }
 
     #[test]
-    fn classify_status_503_transient() {
+    fn classify_status_503_busy() {
         let h = make_headers(None);
         assert_eq!(
             classify_status(reqwest::StatusCode::SERVICE_UNAVAILABLE, &h),
-            RetryDecision::Transient
+            RetryDecision::Busy
         );
     }
 
@@ -397,7 +569,7 @@ mod tests {
         let h = make_headers(Some("5"));
         assert_eq!(
             classify_status(reqwest::StatusCode::SERVICE_UNAVAILABLE, &h),
-            RetryDecision::TransientWithDelay(Duration::from_secs(5))
+            RetryDecision::BusyWithDelay(Duration::from_secs(5))
         );
     }
 
@@ -406,7 +578,7 @@ mod tests {
         let h = make_headers(Some("2"));
         assert_eq!(
             classify_status(reqwest::StatusCode::TOO_MANY_REQUESTS, &h),
-            RetryDecision::TransientWithDelay(Duration::from_secs(2))
+            RetryDecision::BusyWithDelay(Duration::from_secs(2))
         );
     }
 
@@ -465,6 +637,14 @@ mod tests {
             initial_delay: Duration::from_millis(20),
             backoff_factor: 2.0,
             max_delay: Duration::from_millis(200),
+            busy_max_wait: if max_retries == 0 {
+                Duration::ZERO
+            } else {
+                Duration::from_millis(350)
+            },
+            busy_initial_delay: Duration::from_millis(20),
+            busy_max_delay: Duration::from_millis(80),
+            busy_retry_after_cap: Duration::from_millis(200),
         }
     }
 
@@ -557,7 +737,7 @@ mod tests {
         use wiremock::{Mock, MockServer, ResponseTemplate};
         let server = MockServer::start().await;
         Mock::given(method("POST"))
-            .respond_with(ResponseTemplate::new(503))
+            .respond_with(ResponseTemplate::new(500))
             .mount(&server)
             .await;
 
@@ -567,8 +747,8 @@ mod tests {
 
         let resp = send_with_retry(&policy, || client.post(&url).body("hi"))
             .await
-            .expect("ok (final response is the 503)");
-        assert_eq!(resp.status(), 503);
+            .expect("ok (final response is the 500)");
+        assert_eq!(resp.status(), 500);
         // Initial + 3 retries = 4 requests.
         assert_eq!(server.received_requests().await.unwrap().len(), 4);
     }
@@ -632,12 +812,16 @@ mod tests {
 
         let client = build_test_client();
         let url = format!("{}/v1/chat", server.uri());
-        // Use a policy whose max_delay exceeds 1 s so the Retry-After is not capped.
+        // Use a policy whose busy_retry_after_cap and busy_max_wait exceed 1 s.
         let policy = RetryConfig {
             max_retries: 3,
             initial_delay: Duration::from_millis(20),
             backoff_factor: 2.0,
             max_delay: Duration::from_secs(5),
+            busy_max_wait: Duration::from_secs(5),
+            busy_initial_delay: Duration::from_millis(20),
+            busy_max_delay: Duration::from_secs(5),
+            busy_retry_after_cap: Duration::from_secs(5),
         };
 
         let start = std::time::Instant::now();

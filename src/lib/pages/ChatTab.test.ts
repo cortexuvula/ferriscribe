@@ -45,6 +45,27 @@ beforeEach(() => {
 afterEach(cleanup);
 
 describe('ChatTab', () => {
+  it('renders active chat-waiting copy and fallback, then clears it on the first token', async () => {
+    const { listen } = await import('@tauri-apps/api/event');
+    vi.mocked(chatStream).mockResolvedValue(undefined);
+    await chat.sendMessage('Synthetic queued request');
+    const streamId = vi.mocked(chatStream).mock.calls[0]?.[1]?.streamId;
+    const waiting = vi.mocked(listen).mock.calls.find(([name]) => name === 'chat-waiting')![1];
+    const token = vi.mocked(listen).mock.calls.find(([name]) => name === 'chat-token')![1];
+    render(ChatTab);
+
+    waiting({ event: 'chat-waiting', id: 1, payload: { stream_id: streamId, message: 'AI server busy (retry 1)' } });
+    await waitFor(() => expect(screen.getByRole('status').textContent).toContain('AI server busy (retry 1)'));
+    expect(screen.getByRole('button', { name: 'Stop' })).toBeTruthy();
+    chat.waitingMessage = null;
+    await screen.findByText('Waiting for local AI server…');
+
+    token({ event: 'chat-token', id: 2, payload: { stream_id: streamId, content: 'Synthetic response' } });
+    await waitFor(() => expect(screen.queryByText('Waiting for local AI server…')).toBeNull());
+    expect(chat.waitingMessage).toBeNull();
+    chat.cancel({ silent: true });
+  });
+
   it('shows no clear control on an empty chat', () => {
     render(ChatTab);
     expect(screen.queryByRole('button', { name: 'New chat' })).toBeNull();

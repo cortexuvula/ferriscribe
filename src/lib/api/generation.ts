@@ -4,7 +4,8 @@ import type { PatientContext } from '../types';
 
 /** Progress payload emitted on the `letter-writer-progress` Tauri event. */
 export interface LetterWriterProgressPayload {
-  phase: 'streaming' | 'thinking' | 'completed' | 'cancelled' | 'error';
+  phase: 'streaming' | 'thinking' | 'waiting' | 'completed' | 'cancelled' | 'error';
+  statusMessage?: string;
   tokensGenerated?: number;
   thinkingTokens?: number;
   elapsedMs?: number;

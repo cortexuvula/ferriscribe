@@ -20,7 +20,7 @@ use tracing::debug;
 use crate::state::AppState;
 
 use super::helpers::{build_completion_request, ensure_prompt_within_cap, load_config};
-use super::stream::stream_to_completion_cancellable;
+use super::stream::{emit_ai_server_busy, stream_to_completion_cancellable_with_busy};
 use super::{MAX_DOCUMENT_CHARS, MAX_LETTER_TYPE_CHARS};
 
 /// Cap on the freeform writer's instructions — the one Letter Writer input
@@ -43,6 +43,8 @@ pub(crate) const LETTER_WRITER_PROGRESS_EVENT: &str = "letter-writer-progress";
 #[serde(rename_all = "camelCase")]
 pub(crate) struct LetterWriterProgress {
     pub phase: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub status_message: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub tokens_generated: Option<u64>,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -157,10 +159,13 @@ pub async fn generate_letter_from_document(
     re_line: Option<String>,
     user_instructions: Option<String>,
 ) -> AppResult<String> {
-    generate_letter_from_document_inner(
+    generate_letter_from_document_with_busy(
         &state,
         |payload| {
             let _ = app.emit(LETTER_WRITER_PROGRESS_EVENT, payload);
+        },
+        |provider, kind| {
+            emit_ai_server_busy(Some(&app), provider, kind);
         },
         document_text,
         recipient,
@@ -172,10 +177,37 @@ pub async fn generate_letter_from_document(
     .await
 }
 
+#[cfg(test)]
 #[allow(clippy::too_many_arguments)]
 async fn generate_letter_from_document_inner(
     state: &AppState,
+    emit_progress: impl FnMut(LetterWriterProgress),
+    document_text: String,
+    recipient: Option<String>,
+    letter_type: Option<String>,
+    tone: Option<String>,
+    re_line: Option<String>,
+    user_instructions: Option<String>,
+) -> AppResult<String> {
+    generate_letter_from_document_with_busy(
+        state,
+        emit_progress,
+        |_, _| {},
+        document_text,
+        recipient,
+        letter_type,
+        tone,
+        re_line,
+        user_instructions,
+    )
+    .await
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn generate_letter_from_document_with_busy(
+    state: &AppState,
     mut emit_progress: impl FnMut(LetterWriterProgress),
+    mut on_busy: impl FnMut(&str, &'static str),
     document_text: String,
     recipient: Option<String>,
     letter_type: Option<String>,
@@ -218,6 +250,7 @@ async fn generate_letter_from_document_inner(
         state,
         &cancel_token,
         &mut emit_progress,
+        &mut on_busy,
         &document_text,
         document_chars,
         recipient.as_deref(),
@@ -232,6 +265,7 @@ async fn generate_letter_from_document_inner(
         Ok((letter, final_stats)) => {
             emit_progress(LetterWriterProgress {
                 phase: "completed".to_string(),
+                status_message: None,
                 tokens_generated: Some(final_stats.tokens_generated),
                 thinking_tokens: (final_stats.thinking_tokens > 0)
                     .then_some(final_stats.thinking_tokens),
@@ -242,6 +276,7 @@ async fn generate_letter_from_document_inner(
         Err(AppError::Cancelled) => {
             emit_progress(LetterWriterProgress {
                 phase: "cancelled".to_string(),
+                status_message: None,
                 tokens_generated: None,
                 thinking_tokens: None,
                 elapsed_ms: Some(started_at.elapsed().as_millis() as u64),
@@ -251,6 +286,7 @@ async fn generate_letter_from_document_inner(
         Err(err) => {
             emit_progress(LetterWriterProgress {
                 phase: "error".to_string(),
+                status_message: None,
                 tokens_generated: None,
                 thinking_tokens: None,
                 elapsed_ms: Some(started_at.elapsed().as_millis() as u64),
@@ -265,6 +301,7 @@ async fn run_letter_writer_stream(
     state: &AppState,
     cancel_token: &CancellationToken,
     emit_progress: &mut impl FnMut(LetterWriterProgress),
+    on_busy: &mut impl FnMut(&str, &'static str),
     document_text: &str,
     document_chars: usize,
     recipient: Option<&str>,
@@ -332,16 +369,29 @@ async fn run_letter_writer_stream(
         None,
     );
 
-    let (response, final_stats) = stream_to_completion_cancellable(
+    let provider_name = provider.name().to_string();
+    let (response, final_stats) = stream_to_completion_cancellable_with_busy(
         &provider,
         cancel_token,
         |update| {
+            let status_message = if update.phase == "waiting" {
+                Some(match update.wait_attempt {
+                    Some(attempt) => format!("Waiting — AI server busy (retry {attempt})"),
+                    None => "Waiting for AI server…".to_string(),
+                })
+            } else {
+                None
+            };
             emit_progress(LetterWriterProgress {
                 phase: update.phase.to_string(),
+                status_message,
                 tokens_generated: Some(update.tokens_generated),
                 thinking_tokens: (update.thinking_tokens > 0).then_some(update.thinking_tokens),
                 elapsed_ms: Some(update.elapsed_ms),
             });
+        },
+        |kind| {
+            on_busy(&provider_name, kind);
         },
         request,
     )

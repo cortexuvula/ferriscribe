@@ -48,6 +48,8 @@ export interface PipelineEntry {
   /** Live streaming generation throughput while in `generating_soap`, else null.
    *  Counts and durations only — never content. */
   progress: GenerationProgressStats | null;
+  /** PHI-free waiting message while SOAP generation is queued. */
+  statusText?: string | null;
   /** Wall-clock ms at pipeline launch — for the elapsed-time counter. */
   startedAt: number;
   /** Wall-clock ms when the stage reached `completed` or `failed`. Null while in-flight. */
@@ -109,11 +111,23 @@ class PipelineStore {
     const prior = this.state.active[recordingId];
     if (!prior || prior.stage !== 'generating_soap') return;
     if (prior.progress === null && progress === null) return;
-    const updated: PipelineEntry = { ...prior, progress };
+    const updated: PipelineEntry = { ...prior, progress, statusText: progress ? null : prior.statusText };
     const isCurrent = this.state.current?.recordingId === recordingId;
     this.state = {
       ...this.state,
       current: isCurrent ? updated : this.state.current,
+      active: { ...this.state.active, [recordingId]: updated },
+    };
+  }
+
+  /** Waiting text belongs only to an active SOAP generation. */
+  setStatusText(recordingId: string, statusText: string | null) {
+    const prior = this.state.active[recordingId];
+    if (!prior || prior.stage !== 'generating_soap' || prior.statusText === statusText) return;
+    const updated: PipelineEntry = { ...prior, statusText };
+    this.state = {
+      ...this.state,
+      current: this.state.current?.recordingId === recordingId ? updated : this.state.current,
       active: { ...this.state.active, [recordingId]: updated },
     };
   }
@@ -178,6 +192,7 @@ class PipelineStore {
           // Keep live streaming stats only while in `generating_soap`; clear on
           // any transition out of `generating_soap` or into a terminal stage.
           progress: nextStage === 'generating_soap' ? (prior?.progress ?? null) : null,
+          statusText: nextStage === 'generating_soap' ? (prior?.statusText ?? null) : null,
           // Preserve the launch timestamp across stage transitions. If we
           // missed the launch (e.g. HMR reloaded the store mid-pipeline),
           // fall back to now — ETA will be slightly off but usable.

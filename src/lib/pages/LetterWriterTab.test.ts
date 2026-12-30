@@ -68,6 +68,27 @@ afterEach(() => {
 });
 
 describe('LetterWriterTab component', () => {
+  it('renders waiting messages and fallback until streaming starts, with Cancel still available', async () => {
+    let resolveGen!: (text: string) => void;
+    mockGenerateLetterFromDocument.mockReturnValue(new Promise<string>((resolve) => { resolveGen = resolve; }));
+    letterWriter.pastedText = 'Synthetic source';
+    render(LetterWriterTab);
+    await fireEvent.click(screen.getByRole('button', { name: /Generate letter/i }));
+    await waitFor(() => expect(progressHandler).not.toBeNull());
+
+    progressHandler!({ payload: { phase: 'waiting', statusMessage: 'AI server busy (retry 1)' } });
+    await waitFor(() => expect(screen.getByRole('status').textContent).toContain('AI server busy (retry 1)'));
+    expect(screen.getByRole('button', { name: 'Cancel' })).toBeTruthy();
+    progressHandler!({ payload: { phase: 'waiting' } });
+    await screen.findByText('Waiting for local AI server…');
+    progressHandler!({ payload: { phase: 'streaming', tokensGenerated: 10, elapsedMs: 1000 } });
+    await waitFor(() => expect(screen.getByRole('status').textContent).toContain('Writing… 10 tokens'));
+    expect(screen.queryByText('Waiting for local AI server…')).toBeNull();
+
+    resolveGen('Synthetic letter');
+    await waitFor(() => expect(letterWriter.generating).toBe(false));
+  });
+
   it('provides accessible labels on paste and output textareas and disables generate until source text exists', async () => {
     render(LetterWriterTab);
     const paste = screen.getByLabelText('Paste source text') as HTMLTextAreaElement;

@@ -1626,6 +1626,15 @@ impl SharingService {
             }
             _ => None,
         };
+        // Per-proxy bounded concurrency: oMLX supports native continuous
+        // batching (4), Ollama/LM Studio tolerate modest parallelism (2), and
+        // the shared Whisper/Cohere STT proxy serializes audio inference (1)
+        // so concurrent transcriptions do not thrash host CPU/GPU/RAM.
+        let max_concurrent = match kind {
+            UpstreamKind::Omlx => Some(4),
+            UpstreamKind::Ollama | UpstreamKind::LmStudio => Some(2),
+            UpstreamKind::Whisper => Some(1),
+        };
         Some(ProxyConfig {
             listen_port: proxy_port,
             backend_url: backend_url.to_string(),
@@ -1635,6 +1644,8 @@ impl SharingService {
             stt_engine: (kind == UpstreamKind::Whisper).then(|| self.stt_engine().to_string()),
             stt_router: (kind == UpstreamKind::Whisper)
                 .then(|| self.stt_engines.clone() as Arc<dyn SttRouter>),
+            max_concurrent,
+            max_queue_depth: Some(crate::auth_proxy::DEFAULT_MAX_QUEUE_DEPTH),
         })
     }
 

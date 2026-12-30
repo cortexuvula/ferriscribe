@@ -650,12 +650,19 @@ pub(super) async fn stream_with_events(
     cancel: &CancellationToken,
 ) -> AppResult<(medical_core::types::CompletionResponse, std::time::Duration)> {
     let generation_start = std::time::Instant::now();
-    let (response, _final_progress) = super::stream::stream_to_completion_cancellable(
+    let provider_name = provider.name().to_string();
+    let (response, _final_progress) = super::stream::stream_to_completion_cancellable_with_busy(
         provider,
         cancel,
         |update| {
             if let Some(app) = app {
-                let (status, progress) = if update.phase == "thinking" {
+                let (status, progress) = if update.phase == "waiting" {
+                    let label = match update.wait_attempt {
+                        Some(attempt) => format!("waiting — AI server busy (retry {attempt})"),
+                        None => "waiting for AI server…".to_string(),
+                    };
+                    (label, None)
+                } else if update.phase == "thinking" {
                     let label = if update.thinking_tokens > 0 {
                         format!("thinking ({} tokens)", update.thinking_tokens)
                     } else {
@@ -686,6 +693,9 @@ pub(super) async fn stream_with_events(
                     },
                 );
             }
+        },
+        |kind| {
+            super::stream::emit_ai_server_busy(app, &provider_name, kind);
         },
         request,
     )

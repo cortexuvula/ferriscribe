@@ -390,9 +390,15 @@ pub async fn transcribe_recording_inner(
     // Pass clones so the originals stay in scope for the beam-search retry
     // at the empty-text guard below: re-loading the WAV would re-read and
     // re-decrypt the audio from disk.
-    let transcript = match stt
-        .transcribe(audio.clone(), config.clone(), token.clone())
-        .await
+    let transcript = match transcribe_with_wait_stage(
+        &app,
+        &recording_id,
+        &stt,
+        audio.clone(),
+        config.clone(),
+        token.clone(),
+    )
+    .await
     {
         Ok(t) => t,
         Err(e) => {
@@ -471,14 +477,22 @@ pub async fn transcribe_recording_inner(
     // The retry decision lives in that helper (unit-testable with a fake
     // provider); this match owns all the DB/event side-effect routing its
     // outcomes need.
-    match retry_empty_first_pass_with_beam_search(
-        &stt,
-        &audio,
-        &retry_config_base,
-        &token,
-        &transcript,
-        &display_text,
-        rms,
+    let app_for_beam_wait = app.clone();
+    let rec_id_for_beam_wait = recording_id.clone();
+    let beam_wait_observer = Arc::new(move |_ev: medical_stt_providers::client::SttWaitEvent| {
+        emit_transcription_stage_only(&app_for_beam_wait, &rec_id_for_beam_wait, "waiting");
+    });
+    match medical_stt_providers::client::with_stt_wait_observer(
+        beam_wait_observer,
+        retry_empty_first_pass_with_beam_search(
+            &stt,
+            &audio,
+            &retry_config_base,
+            &token,
+            &transcript,
+            &display_text,
+            rms,
+        ),
     )
     .await
     {
@@ -1612,6 +1626,39 @@ async fn apply_opt_in_diarization_refinement(
     }
 
     (current, changed)
+}
+
+/// Run `stt.transcribe(...)` under a PHI-safe wait observer that emits
+/// `transcription-stage` `"waiting"` whenever a remote STT server responds
+/// with `429`/`503` and enters busy backoff, restoring `"transcribing"` if
+/// transcription proceeds after waiting.
+async fn transcribe_with_wait_stage<R: tauri::Runtime>(
+    app: &tauri::AppHandle<R>,
+    recording_id: &str,
+    stt: &Arc<dyn medical_core::traits::SttProvider + Send + Sync>,
+    audio: AudioData,
+    config: SttConfig,
+    token: CancellationToken,
+) -> AppResult<Transcript> {
+    let emitted_waiting = Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let emitted_flag = Arc::clone(&emitted_waiting);
+    let app_for_wait = app.clone();
+    let rec_id_for_wait = recording_id.to_string();
+    let observer = Arc::new(move |_ev: medical_stt_providers::client::SttWaitEvent| {
+        emitted_flag.store(true, std::sync::atomic::Ordering::Relaxed);
+        emit_transcription_stage_only(&app_for_wait, &rec_id_for_wait, "waiting");
+    });
+
+    let res = medical_stt_providers::client::with_stt_wait_observer(
+        observer,
+        stt.transcribe(audio, config, token),
+    )
+    .await;
+
+    if res.is_ok() && emitted_waiting.load(std::sync::atomic::Ordering::Relaxed) {
+        emit_transcription_stage_only(app, recording_id, "transcribing");
+    }
+    res
 }
 
 async fn retry_empty_first_pass_with_beam_search(
@@ -5053,5 +5100,157 @@ mod cohere_persistence_tests {
             "incarnation refusal must never be enqueued in retry_drafts"
         );
         assert_eq!(state.edit_coordinator.persist_all_retry_drafts().await, 0);
+    }
+
+    #[tokio::test]
+    async fn remote_stt_busy_503_emits_waiting_stage_and_supports_cancel_mid_backoff() {
+        use medical_core::types::stt::{AudioData, SttConfig};
+        use medical_stt_providers::remote_provider::RemoteSttProvider;
+        use std::path::PathBuf;
+        use std::sync::Mutex;
+        use tauri::Listener as _;
+        use wiremock::matchers::{method, path};
+        use wiremock::{Mock, MockServer, ResponseTemplate};
+
+        let server = MockServer::start().await;
+        // First request returns 503 with short Retry-After; second succeeds with PHI-bearing text
+        // so we can also assert zero PHI leaks into emitted stage events.
+        Mock::given(method("POST"))
+            .and(path("/v1/audio/transcriptions"))
+            .respond_with(ResponseTemplate::new(503).insert_header("Retry-After", "0"))
+            .up_to_n_times(1)
+            .mount(&server)
+            .await;
+        Mock::given(method("POST"))
+            .and(path("/v1/audio/transcriptions"))
+            .respond_with(
+                ResponseTemplate::new(200)
+                    .set_body_json(serde_json::json!({ "text": "PATIENT_PHI_SECRET_42" })),
+            )
+            .up_to_n_times(1)
+            .mount(&server)
+            .await;
+
+        let port = server.address().port();
+        let provider: Arc<dyn medical_core::traits::SttProvider + Send + Sync> = Arc::new(
+            RemoteSttProvider::new(
+                "127.0.0.1",
+                port,
+                "whisper-1",
+                false,
+                None,
+                PathBuf::new(),
+                PathBuf::new(),
+            )
+            .expect("build remote STT provider"),
+        );
+        let app = tauri::test::mock_app();
+        let stages: Arc<Mutex<Vec<serde_json::Value>>> = Arc::new(Mutex::new(Vec::new()));
+        let stages_clone = Arc::clone(&stages);
+        app.listen("transcription-stage", move |event| {
+            let val: serde_json::Value =
+                serde_json::from_str(event.payload()).expect("json payload");
+            stages_clone.lock().unwrap().push(val);
+        });
+
+        let audio = AudioData {
+            samples: vec![0.1; 1600],
+            sample_rate: 16000,
+            channels: 1,
+        };
+        let transcript = transcribe_with_wait_stage(
+            app.handle(),
+            "rec-busy-1",
+            &provider,
+            audio.clone(),
+            SttConfig::default(),
+            CancellationToken::new(),
+        )
+        .await
+        .expect("remote STT should succeed after 503 retry");
+        assert!(transcript.text.contains("PATIENT_PHI_SECRET_42"));
+
+        {
+            let emitted = stages.lock().unwrap();
+            assert!(
+                emitted
+                    .iter()
+                    .any(|v| v["recordingId"] == "rec-busy-1" && v["stage"] == "waiting"),
+                "expected waiting stage event, got: {:?}",
+                *emitted
+            );
+            assert!(
+                emitted
+                    .iter()
+                    .any(|v| v["recordingId"] == "rec-busy-1" && v["stage"] == "transcribing"),
+                "expected transcribing stage restored after wait, got: {:?}",
+                *emitted
+            );
+            for v in emitted.iter() {
+                assert!(
+                    !v.to_string().contains("PATIENT_PHI_SECRET_42"),
+                    "stage event must never leak PHI: {v}"
+                );
+            }
+        }
+
+        // Second scenario: persistent 503 with long Retry-After cancelled mid-backoff.
+        let server2 = MockServer::start().await;
+        Mock::given(method("POST"))
+            .and(path("/v1/audio/transcriptions"))
+            .respond_with(ResponseTemplate::new(503).insert_header("Retry-After", "30"))
+            .mount(&server2)
+            .await;
+        let port2 = server2.address().port();
+        let provider2: Arc<dyn medical_core::traits::SttProvider + Send + Sync> = Arc::new(
+            RemoteSttProvider::new(
+                "127.0.0.1",
+                port2,
+                "whisper-1",
+                false,
+                None,
+                PathBuf::new(),
+                PathBuf::new(),
+            )
+            .expect("build remote STT provider 2"),
+        );
+        let cancel = CancellationToken::new();
+        let cancel_trigger = cancel.clone();
+        let app2 = tauri::test::mock_app();
+        let waiting_seen = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let waiting_seen_cb = Arc::clone(&waiting_seen);
+        app2.listen("transcription-stage", move |event| {
+            let val: serde_json::Value =
+                serde_json::from_str(event.payload()).expect("json payload");
+            if val["stage"] == "waiting" {
+                waiting_seen_cb.store(true, std::sync::atomic::Ordering::Relaxed);
+                cancel_trigger.cancel();
+            }
+        });
+
+        let started = std::time::Instant::now();
+        let err = transcribe_with_wait_stage(
+            app2.handle(),
+            "rec-busy-cancel",
+            &provider2,
+            audio,
+            SttConfig::default(),
+            cancel,
+        )
+        .await
+        .expect_err("cancelled mid-backoff must return Err(Cancelled)");
+        assert!(
+            matches!(err, AppError::Cancelled),
+            "expected AppError::Cancelled, got: {err:?}"
+        );
+        assert!(
+            waiting_seen.load(std::sync::atomic::Ordering::Relaxed),
+            "waiting stage should fire before cancel"
+        );
+        assert!(
+            started.elapsed() < std::time::Duration::from_secs(5),
+            "cancel mid-backoff must abort promptly, took {:?}",
+            started.elapsed()
+        );
     }
 }

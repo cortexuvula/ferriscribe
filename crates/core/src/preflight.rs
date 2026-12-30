@@ -13,12 +13,34 @@ use tracing::{debug, warn};
 use crate::error::{AppError, OfflineReason, ServiceKind};
 use crate::types::settings::AppConfig;
 
-/// Cap on a single probe's wall time.
+/// Cap on a single probe's total wall time (TCP connect + HTTP response).
 ///
-/// Chosen to be long enough for a healthy LAN round-trip plus TLS
-/// handshake (~200ms typical) but short enough that an offline server
-/// doesn't visibly stall the UI.
-pub const PROBE_TIMEOUT: Duration = Duration::from_secs(3);
+/// Raised from 3 s to 5 s so a busy local/LAN server experiencing a brief
+/// load spike has extra headroom to answer `/api/tags` or `/v1/models`
+/// before triggering a timeout.
+pub const PROBE_TIMEOUT: Duration = Duration::from_secs(5);
+
+/// Cap on the TCP connect phase of a preflight probe.
+///
+/// Kept strictly shorter than [`PROBE_TIMEOUT`] so an unreachable/blackholed
+/// host (e.g. an offline LAN IP) fails during connect (`err.is_connect()`)
+/// rather than looking like a post-connect response timeout.
+pub const PROBE_CONNECT_TIMEOUT: Duration = Duration::from_secs(3);
+
+/// Controls how a post-connect HTTP response timeout is treated by preflight.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ProbeTimeoutPolicy {
+    /// Strict health check (`probe_endpoint`, `probe_endpoint_reachable`):
+    /// any timeout returns `Err(AppError::EndpointOffline { reason: Timeout, .. })`.
+    Strict,
+    /// Command preflight (`preflight_with_bearer`, `preflight_ai_dispatch`):
+    /// `ConnectionRefused`, `DnsFailure`, `TlsFailure`, and connect-phase
+    /// timeouts (`err.is_connect()`) still return `EndpointOffline`, whereas a
+    /// post-connect response timeout (`err.is_timeout() && !err.is_connect()`)
+    /// logs a warning and returns `Ok(())` so a busy server is not falsely
+    /// reported as offline.
+    ProceedOnResponseTimeout,
+}
 
 /// Pinned, boxed, Send future returned by each preflight probe. Factored into
 /// a type alias so the `Vec` holding the pending probes stays readable.
@@ -94,6 +116,52 @@ pub async fn probe_endpoint_with_policy(
     bearer: Option<&str>,
     allow_public: bool,
 ) -> Result<(), AppError> {
+    probe_endpoint_with_timeout_policy(
+        service,
+        provider_name,
+        base_url,
+        probe_path,
+        bearer,
+        allow_public,
+        ProbeTimeoutPolicy::Strict,
+    )
+    .await
+}
+
+/// Command-preflight variant of [`probe_endpoint_with_policy`]: keeps strict
+/// `EndpointOffline` reporting for refused/DNS/TLS/connect-timeout failures,
+/// but proceeds (`Ok(())`) with a PHI-safe warning on a post-connect response
+/// timeout so a temporarily overloaded local/LAN server is not misclassified
+/// as offline.
+pub async fn probe_endpoint_for_command(
+    service: ServiceKind,
+    provider_name: &str,
+    base_url: &str,
+    probe_path: &str,
+    bearer: Option<&str>,
+    allow_public: bool,
+) -> Result<(), AppError> {
+    probe_endpoint_with_timeout_policy(
+        service,
+        provider_name,
+        base_url,
+        probe_path,
+        bearer,
+        allow_public,
+        ProbeTimeoutPolicy::ProceedOnResponseTimeout,
+    )
+    .await
+}
+
+pub async fn probe_endpoint_with_timeout_policy(
+    service: ServiceKind,
+    provider_name: &str,
+    base_url: &str,
+    probe_path: &str,
+    bearer: Option<&str>,
+    allow_public: bool,
+    timeout_policy: ProbeTimeoutPolicy,
+) -> Result<(), AppError> {
     let destination = reqwest::Url::parse(base_url)
         .map_err(|_| AppError::Config("Invalid preflight destination".into()))?;
     if !matches!(destination.scheme(), "http" | "https")
@@ -109,6 +177,7 @@ pub async fn probe_endpoint_with_policy(
     .map_err(|_| AppError::Config("Preflight destination blocked by endpoint policy".into()))?;
     let client = Client::builder()
         .redirect(reqwest::redirect::Policy::none())
+        .connect_timeout(PROBE_CONNECT_TIMEOUT)
         .timeout(PROBE_TIMEOUT)
         .build()
         .map_err(|e| AppError::Config(format!("preflight client build failed: {e}")))?;
@@ -150,6 +219,18 @@ pub async fn probe_endpoint_with_policy(
         }
         Err(e) => {
             let elapsed_ms = start.elapsed().as_millis();
+            if timeout_policy == ProbeTimeoutPolicy::ProceedOnResponseTimeout
+                && e.is_timeout()
+                && !e.is_connect()
+            {
+                warn!(
+                    provider = provider_name,
+                    url = %url,
+                    elapsed_ms,
+                    "preflight probe timed out waiting for HTTP response after connect; proceeding"
+                );
+                return Ok(());
+            }
             match classify_reqwest_error(&e) {
                 Some(reason) => {
                     warn!(
@@ -322,7 +403,7 @@ fn build_ai_probe(
     let bearer = bearer.map(str::to_owned);
     let allow_public = settings.allow_public_endpoint;
     Some(async move {
-        probe_endpoint_with_policy(
+        probe_endpoint_for_command(
             ServiceKind::AiProvider,
             provider_name,
             &base_url,
@@ -352,7 +433,7 @@ fn build_stt_probe(
     let bearer = bearer.map(str::to_owned);
     let allow_public = settings.allow_public_endpoint;
     Some(async move {
-        probe_endpoint_with_policy(
+        probe_endpoint_for_command(
             ServiceKind::RemoteStt,
             "Remote STT",
             &base_url,
@@ -778,5 +859,70 @@ mod tests {
         .unwrap_err();
         assert!(matches!(err, AppError::Config(_)));
         assert!(!err.to_string().contains("synthetic"));
+    }
+
+    #[tokio::test]
+    async fn command_preflight_proceeds_on_post_connect_response_timeout_while_direct_probe_stays_strict()
+     {
+        let server = MockServer::start().await;
+        Mock::given(method("GET"))
+            .and(path("/api/tags"))
+            .respond_with(ResponseTemplate::new(200).set_delay(Duration::from_secs(7)))
+            .mount(&server)
+            .await;
+
+        let port = server.address().port();
+        // `localhost.` is a valid local host that does not hit the loopback skip.
+        let cfg = settings_pointing_at("ollama", "localhost.", port);
+
+        // Command preflight treats a post-connect response timeout as a busy
+        // server and lets the real request proceed.
+        let preflight_res = preflight_for_command(CommandKind::GenerateSoap, &cfg).await;
+        assert!(
+            preflight_res.is_ok(),
+            "command preflight must proceed on post-connect response timeout; got {preflight_res:?}"
+        );
+
+        // Direct health probe stays strict and reports EndpointOffline { Timeout }.
+        let direct_res = probe_endpoint(
+            ServiceKind::AiProvider,
+            "Ollama",
+            &server.uri(),
+            "/api/tags",
+            None,
+        )
+        .await;
+        assert!(
+            matches!(
+                direct_res,
+                Err(AppError::EndpointOffline {
+                    reason: OfflineReason::Timeout,
+                    ..
+                })
+            ),
+            "direct probe_endpoint must stay strict; got {direct_res:?}"
+        );
+    }
+
+    #[tokio::test]
+    async fn command_preflight_still_returns_connection_refused_on_closed_port() {
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = listener.local_addr().unwrap().port();
+        drop(listener);
+
+        let cfg = settings_pointing_at("ollama", "localhost.", port);
+        let err = preflight_for_command(CommandKind::GenerateSoap, &cfg)
+            .await
+            .expect_err("closed port must still fail command preflight");
+        assert!(
+            matches!(
+                err,
+                AppError::EndpointOffline {
+                    reason: OfflineReason::ConnectionRefused,
+                    ..
+                }
+            ),
+            "expected EndpointOffline::ConnectionRefused, got {err:?}"
+        );
     }
 }

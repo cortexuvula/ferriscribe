@@ -140,6 +140,70 @@ describe('ChatStore', () => {
 
   // ── sendMessage: streaming engine & event contracts ────────────────────
 
+  it('scopes chat-waiting, resets the watchdog beyond five minutes, and clears waiting on first token', async () => {
+    vi.useFakeTimers();
+    const { chatStream, chatCancelStream } = await import('../api/chat');
+    vi.mocked(chatStream).mockResolvedValue(undefined);
+    await chat.sendMessage('Synthetic queued request');
+    const streamId = vi.mocked(chatStream).mock.calls[0]?.[1]?.streamId;
+
+    vi.advanceTimersByTime(4 * 60 * 1000);
+    emit('chat-waiting', { stream_id: 'stale', message: 'Ignore this wait' });
+    expect(chat.streamStatus).toBe('thinking');
+    expect(chat.waitingMessage).toBeNull();
+
+    emit('chat-waiting', { stream_id: streamId, message: 'Waiting for local AI server…' });
+    expect(chat.streamStatus).toBe('waiting');
+    expect(chat.waitingMessage).toBe('Waiting for local AI server…');
+    vi.advanceTimersByTime(4 * 60 * 1000);
+    emit('chat-waiting', { stream_id: streamId, message: 'AI server busy (retry 2)' });
+    vi.advanceTimersByTime(4 * 60 * 1000);
+    expect(chat.isStreaming).toBe(true);
+    expect(chatCancelStream).not.toHaveBeenCalled();
+    expect(chat.waitingMessage).toBe('AI server busy (retry 2)');
+
+    emit('chat-token', { stream_id: streamId, content: 'Synthetic response' });
+    expect(chat.waitingMessage).toBeNull();
+    expect(chat.streamStatus).toBe('streaming');
+    emit('chat-done', { stream_id: streamId });
+    expect(listeners.get('chat-waiting')).toHaveLength(0);
+  });
+
+  it.each(['chat-thinking', 'chat-reset', 'chat-done', 'chat-error', 'cancel', 'clear'])(
+    'clears waiting state on %s',
+    async (event) => {
+      const { chatStream } = await import('../api/chat');
+      vi.mocked(chatStream).mockResolvedValue(undefined);
+      await chat.sendMessage('Synthetic request');
+      const streamId = vi.mocked(chatStream).mock.calls[0]?.[1]?.streamId;
+      emit('chat-waiting', { stream_id: streamId, message: 'Waiting for local AI server…' });
+      expect(chat.waitingMessage).not.toBeNull();
+
+      if (event === 'cancel') chat.cancel();
+      else if (event === 'clear') chat.clear();
+      else emit(event, { stream_id: streamId, chars: 1, message: 'Synthetic failure' });
+
+      expect(chat.waitingMessage).toBeNull();
+      expect(chat.streamStatus).not.toBe('waiting');
+      chat.cancel({ silent: true });
+      expect(listeners.get('chat-waiting')).toHaveLength(0);
+    },
+  );
+
+  it('ignores stale wait heartbeats without extending the active watchdog', async () => {
+    vi.useFakeTimers();
+    const { chatStream, chatCancelStream } = await import('../api/chat');
+    vi.mocked(chatStream).mockResolvedValue(undefined);
+    await chat.sendMessage('Synthetic request');
+    const streamId = vi.mocked(chatStream).mock.calls[0]?.[1]?.streamId;
+    vi.advanceTimersByTime(4 * 60 * 1000);
+    emit('chat-waiting', { stream_id: 'stale', message: 'Ignore this wait' });
+    vi.advanceTimersByTime(60 * 1000);
+    expect(chat.isStreaming).toBe(false);
+    expect(chatCancelStream).toHaveBeenCalledWith(streamId);
+    expect(chat.waitingMessage).toBeNull();
+  });
+
   it('sendMessage streams tokens as text and NEVER calls chatCancelStream on normal chat-done (H4)', async () => {
     let releaseStream: (() => void) | undefined;
     const { chatStream, chatCancelStream } = await import('../api/chat');

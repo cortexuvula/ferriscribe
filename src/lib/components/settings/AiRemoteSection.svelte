@@ -1,6 +1,7 @@
 <script lang="ts">
   import { onDestroy, onMount, untrack } from 'svelte';
   import { settings } from '../../stores/settings.svelte';
+  import { providerBusy } from '../../stores/providerBusy.svelte';
   import { listModels, setActiveProvider, type ModelInfo } from '../../api/chat';
   import {
     testLmStudioConnection,
@@ -17,7 +18,12 @@
     type RemoteAiProviderStatus,
   } from '../../api/sharing';
   import { buildRemoteAiSnapshot, remoteAi } from '../../stores/remoteAi.svelte';
-  import { officeServedHint, providerLabel, providerStartHint } from '../../utils/providerHints';
+  import {
+    officeServedHint,
+    providerConcurrencyHint,
+    providerLabel,
+    providerStartHint,
+  } from '../../utils/providerHints';
   import { formatError } from '../../types/errors';
   import { useTestConnection } from '../../composables/useTestConnection.svelte';
   import {
@@ -1090,6 +1096,21 @@
   </div>
 {/if}
 
+{#if providerBusy.hasHint(settings.state.ai_provider)}
+  <Callout kind="info" role="status">
+    <div class="concurrency-hint">
+      <span>{providerConcurrencyHint(settings.state.ai_provider, usesPairedServer)}</span>
+      <button
+        class="btn-test-connection"
+        type="button"
+        onclick={() => providerBusy.dismiss(settings.state.ai_provider)}
+      >
+        Dismiss
+      </button>
+    </div>
+  </Callout>
+{/if}
+
 {@render modelOptionsDisclosure()}
 
 {#if answered}
@@ -1115,6 +1136,18 @@
 {/if}
 
 <style>
+  .concurrency-hint {
+    display: flex;
+    flex-wrap: wrap;
+    align-items: center;
+    gap: 10px;
+    overflow-wrap: anywhere;
+  }
+
+  .concurrency-hint > span {
+    flex: 1 1 240px;
+  }
+
   .paired-card {
     display: flex;
     flex-direction: column;

@@ -4044,6 +4044,7 @@ dependencies = [
  "medical-security",
  "ndarray 0.17.2",
  "ort",
+ "rand 0.9.5",
  "reqwest",
  "rubato",
  "serde",

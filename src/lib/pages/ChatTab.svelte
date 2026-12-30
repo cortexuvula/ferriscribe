@@ -177,6 +177,8 @@
             <span class="stream-status-text">Indexing chart…</span>
           {:else if chat.streamStatus === 'thinking'}
             <span class="stream-status-text">Thinking…</span>
+          {:else if chat.streamStatus === 'waiting'}
+            <span class="stream-status-text">{chat.waitingMessage ?? 'Waiting for local AI server…'}</span>
           {:else}
             <span class="sr-only">Generating response…</span>
           {/if}

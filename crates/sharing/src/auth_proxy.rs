@@ -31,6 +31,7 @@
 //! problem a client can retry its way out of.
 
 use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 
 use async_trait::async_trait;
 use axum::{
@@ -45,9 +46,17 @@ use medical_core::types::settings::LocalSttEngine;
 use medical_security::rate_limiter::AuthAdmissionGuard;
 use reqwest::Client;
 use serde::{Deserialize, Serialize};
+use tokio::sync::{OwnedSemaphorePermit, Semaphore};
 use tracing::{debug, info, warn};
 
 use crate::token_store::TokenStore;
+
+/// Default maximum number of waiting inference requests queued behind an active
+/// proxy concurrency semaphore before overflowing with `503` + `Retry-After: 5`.
+pub const DEFAULT_MAX_QUEUE_DEPTH: usize = 16;
+
+/// Default maximum forwarded request body size (256 MiB).
+const DEFAULT_MAX_BODY_BYTES: usize = 256 * 1024 * 1024;
 
 /// Failed bearer validations per minute before the proxy starts answering
 /// 429 instead of 401.
@@ -242,6 +251,15 @@ pub struct ProxyConfig {
     /// header (headerless = primary), and enriches `/v1/models`. `None`
     /// leaves the proxy single-engine and byte-for-byte as before.
     pub stt_router: Option<Arc<dyn SttRouter>>,
+    /// Optional per-proxy concurrency limit applied to `POST` inference
+    /// requests (`GET`/`HEAD`/`OPTIONS` probes bypass it). `None` leaves
+    /// concurrency unbounded (backward-compatible default for test fixtures).
+    pub max_concurrent: Option<usize>,
+    /// Maximum number of `POST` requests waiting in the FIFO queue behind
+    /// `max_concurrent` before immediately returning `503` with `Retry-After: 5`
+    /// and `x-proxy-reason: queue-full`. Defaults to [`DEFAULT_MAX_QUEUE_DEPTH`]
+    /// when `max_concurrent` is `Some`.
+    pub max_queue_depth: Option<usize>,
 }
 
 #[derive(Clone)]
@@ -252,7 +270,49 @@ struct AppState {
     /// Pre-validation admission guard over failed bearer validations.
     fail_limiter: Arc<AuthAdmissionGuard>,
     /// Bounds concurrent blocking SQLCipher token validations off Tokio workers.
-    validators: Arc<tokio::sync::Semaphore>,
+    validators: Arc<Semaphore>,
+    /// Optional fair (FIFO) semaphore bounding concurrent `POST` inference
+    /// requests on this proxy.
+    inference_slots: Option<Arc<Semaphore>>,
+    /// Number of `POST` requests currently waiting for a permit in the FIFO queue.
+    waiting_count: Arc<AtomicUsize>,
+    /// Upper bound on `waiting_count` before rejecting with `503 queue-full`.
+    max_queue_depth: usize,
+    /// Maximum request body size in bytes (256 MiB in production; overridable in tests).
+    max_body_bytes: usize,
+}
+
+struct QueueWaitGuard(Arc<AtomicUsize>);
+
+impl Drop for QueueWaitGuard {
+    fn drop(&mut self) {
+        self.0.fetch_sub(1, Ordering::AcqRel);
+    }
+}
+
+fn try_reserve_queue_slot(waiting: &Arc<AtomicUsize>, max_queue: usize) -> Option<QueueWaitGuard> {
+    let mut cur = waiting.load(Ordering::Acquire);
+    loop {
+        if cur >= max_queue {
+            return None;
+        }
+        match waiting.compare_exchange_weak(cur, cur + 1, Ordering::AcqRel, Ordering::Acquire) {
+            Ok(_) => return Some(QueueWaitGuard(Arc::clone(waiting))),
+            Err(actual) => cur = actual,
+        }
+    }
+}
+
+/// 503 response when the proxy's inference FIFO queue is at capacity.
+fn queue_full_response() -> Response {
+    let mut resp = (StatusCode::SERVICE_UNAVAILABLE, "").into_response();
+    resp.headers_mut().insert(
+        axum::http::header::RETRY_AFTER,
+        HeaderValue::from_static("5"),
+    );
+    resp.headers_mut()
+        .insert("x-proxy-reason", HeaderValue::from_static("queue-full"));
+    resp
 }
 
 fn new_fail_limiter() -> Arc<AuthAdmissionGuard> {
@@ -340,13 +400,32 @@ pub async fn spawn_auth_proxy_on_listener_with_tls(
     store: Arc<TokenStore>,
     tls: Option<tokio_rustls::TlsAcceptor>,
 ) -> crate::Result<tokio::task::JoinHandle<()>> {
+    spawn_auth_proxy_with_limits(listener, config, store, tls, DEFAULT_MAX_BODY_BYTES).await
+}
+
+async fn spawn_auth_proxy_with_limits(
+    listener: tokio::net::TcpListener,
+    config: ProxyConfig,
+    store: Arc<TokenStore>,
+    tls: Option<tokio_rustls::TlsAcceptor>,
+    max_body_bytes: usize,
+) -> crate::Result<tokio::task::JoinHandle<()>> {
     let client = build_proxy_http_client()?;
+    let inference_slots = config
+        .max_concurrent
+        .filter(|&n| n > 0)
+        .map(|n| Arc::new(Semaphore::new(n)));
+    let max_queue_depth = config.max_queue_depth.unwrap_or(DEFAULT_MAX_QUEUE_DEPTH);
     let state = AppState {
         config: config.clone(),
         client,
         store,
         fail_limiter: new_fail_limiter(),
-        validators: Arc::new(tokio::sync::Semaphore::new(8)),
+        validators: Arc::new(Semaphore::new(8)),
+        inference_slots,
+        waiting_count: Arc::new(AtomicUsize::new(0)),
+        max_queue_depth,
+        max_body_bytes,
     };
     let app = Router::new().fallback(handler).with_state(state);
     match tls {
@@ -507,10 +586,54 @@ async fn handle_inner(state: AppState, req: Request) -> Result<Response, Respons
         return Ok(json_response(&router.capabilities()));
     }
 
-    const MAX_BODY_BYTES: usize = 256 * 1024 * 1024;
-    let body_bytes = axum::body::to_bytes(body, MAX_BODY_BYTES)
-        .await
-        .map_err(|_| (StatusCode::PAYLOAD_TOO_LARGE, "").into_response())?;
+    // Fast-path size check on declared `Content-Length` BEFORE acquiring an
+    // inference queue slot or buffering/streaming anything.
+    if let Some(cl) = parts
+        .headers
+        .get(reqwest::header::CONTENT_LENGTH)
+        .and_then(|v| v.to_str().ok())
+        .and_then(|s| s.trim().parse::<usize>().ok())
+        && cl > state.max_body_bytes
+    {
+        return Err((StatusCode::PAYLOAD_TOO_LARGE, "").into_response());
+    }
+
+    let method_is_idempotent = matches!(
+        parts.method.as_str(),
+        "GET" | "HEAD" | "PUT" | "DELETE" | "OPTIONS"
+    );
+
+    // Bounded FIFO concurrency queue for `POST` inference requests. Lightweight
+    // `GET`/`HEAD`/`OPTIONS` probes (`/v1/models`, `/api/tags`, `/health`)
+    // bypass the semaphore so health checks never stall behind inference.
+    let inference_permit: Option<OwnedSemaphorePermit> = if parts.method == Method::POST
+        && let Some(sem) = &state.inference_slots
+    {
+        match Arc::clone(sem).try_acquire_owned() {
+            Ok(permit) => Some(permit),
+            Err(_) => {
+                let Some(_wait_guard) =
+                    try_reserve_queue_slot(&state.waiting_count, state.max_queue_depth)
+                else {
+                    warn!(
+                        max_queue = state.max_queue_depth,
+                        "proxy: 503 queue-full (inference queue at capacity)"
+                    );
+                    return Err(queue_full_response());
+                };
+                // Tokio's Semaphore is fair (FIFO). If the client disconnects
+                // while queued, Axum drops this future and `_wait_guard`
+                // releases the queue counter immediately.
+                let permit = Arc::clone(sem)
+                    .acquire_owned()
+                    .await
+                    .map_err(|_| (StatusCode::SERVICE_UNAVAILABLE, "").into_response())?;
+                Some(permit)
+            }
+        }
+    } else {
+        None
+    };
 
     let path_query = parts
         .uri
@@ -562,19 +685,15 @@ async fn handle_inner(state: AppState, req: Request) -> Result<Response, Respons
         })
         .unwrap_or_default();
 
-    let build_upstream = |body_bytes: BodyBytes| {
-        let mut req_builder = state
-            .client
-            .request(parts.method.clone(), &upstream_url)
-            .body(body_bytes);
+    let attach_headers = |mut req_builder: reqwest::RequestBuilder| {
         for (k, v) in parts.headers.iter() {
             if k == reqwest::header::HOST || k == reqwest::header::AUTHORIZATION {
                 continue;
             }
             // Hop-by-hop and framing headers must be dropped: the body is
-            // buffered, so reqwest computes its own content-length/transfer
-            // encoding — forwarding the originals produces conflicting
-            // framing headers (the request-smuggling surface).
+            // re-buffered (idempotent) or re-streamed (non-idempotent), so
+            // reqwest computes its own clean framing (eliminating the
+            // request-smuggling surface).
             if is_hop_by_hop(k.as_str())
                 || k.as_str() == STT_ENGINE_HEADER
                 || connection_named.contains(&k.as_str().to_ascii_lowercase())
@@ -589,38 +708,84 @@ async fn handle_inner(state: AppState, req: Request) -> Result<Response, Respons
         req_builder
     };
 
-    // First attempt. Retrying is limited to idempotent methods: a POST
-    // whose response was lost mid-flight may have already been applied by
-    // the backend (a transcription submitted twice, a vocab write
-    // duplicated) — a connect-error tells us the connection died, not
-    // that the request never landed.
-    let method_is_idempotent = matches!(
-        parts.method.as_str(),
-        "GET" | "HEAD" | "PUT" | "DELETE" | "OPTIONS"
-    );
-    let upstream = match build_upstream(body_bytes.clone()).send().await {
-        Ok(r) => r,
-        Err(e) if !method_is_idempotent => {
-            warn!(error = %e, "proxy upstream error on non-idempotent method; not retrying");
-            return Err((StatusCode::BAD_GATEWAY, "").into_response());
+    // Idempotent methods buffer the body (small) so a transient connection
+    // failure can retry once after the supervisor restarts the backend.
+    // Non-idempotent methods (POST/PATCH) are never retried and stream
+    // incrementally straight to upstream through a cumulative byte limiter
+    // (avoiding 256 MiB RAM spikes on concurrent audio uploads).
+    let upstream = if method_is_idempotent {
+        let body_bytes: BodyBytes = axum::body::to_bytes(body, state.max_body_bytes)
+            .await
+            .map_err(|_| (StatusCode::PAYLOAD_TOO_LARGE, "").into_response())?;
+        let build_upstream = |bytes: BodyBytes| {
+            attach_headers(
+                state
+                    .client
+                    .request(parts.method.clone(), &upstream_url)
+                    .body(bytes),
+            )
+        };
+        match build_upstream(body_bytes.clone()).send().await {
+            Ok(r) => r,
+            Err(e) => {
+                warn!(error = %e, "proxy upstream error on first attempt; will retry once");
+                // The backend (whisper-server / ollama / lmstudio) is likely down.
+                // Give the supervisor a moment to restart it (its first backoff is
+                // 1s) and try once more before surfacing the failure.
+                tokio::time::sleep(std::time::Duration::from_secs(3)).await;
+                match build_upstream(body_bytes.clone()).send().await {
+                    Ok(r) => {
+                        info!("proxy upstream recovered on retry");
+                        r
+                    }
+                    Err(e2) => {
+                        warn!(error = %e2, "proxy upstream still down after retry; returning 502");
+                        return Err(gateway_down_response());
+                    }
+                }
+            }
         }
-        Err(e) => {
-            warn!(error = %e, "proxy upstream error on first attempt; will retry once");
-            // The backend (whisper-server / ollama / lmstudio) is likely down.
-            // Give the supervisor a moment to restart it (its first backoff is
-            // 1s) and try once more before surfacing the failure. This closes
-            // the "bound proxy keeps 502-ing forever after a transient crash"
-            // gap left by the gate-then-self-heal design.
-            tokio::time::sleep(std::time::Duration::from_secs(3)).await;
-            match build_upstream(body_bytes.clone()).send().await {
-                Ok(r) => {
-                    info!("proxy upstream recovered on retry");
-                    r
+    } else {
+        use futures_util::StreamExt as _;
+        let body_limit = state.max_body_bytes;
+        let overflowed = Arc::new(AtomicBool::new(false));
+        let overflowed_stream = Arc::clone(&overflowed);
+        let mut seen_bytes: usize = 0;
+        let limited_stream = body.into_data_stream().map(move |chunk| match chunk {
+            Ok(bytes) => {
+                seen_bytes = seen_bytes.saturating_add(bytes.len());
+                if seen_bytes > body_limit {
+                    overflowed_stream.store(true, Ordering::Release);
+                    Err(std::io::Error::new(
+                        std::io::ErrorKind::InvalidData,
+                        "request body exceeded limit",
+                    ))
+                } else {
+                    Ok(bytes)
                 }
-                Err(e2) => {
-                    warn!(error = %e2, "proxy upstream still down after retry; returning 502");
-                    return Err(gateway_down_response());
-                }
+            }
+            Err(e) => Err(std::io::Error::other(e.to_string())),
+        });
+        let req_builder = attach_headers(
+            state
+                .client
+                .request(parts.method.clone(), &upstream_url)
+                .body(reqwest::Body::wrap_stream(limited_stream)),
+        );
+        match req_builder.send().await {
+            // If upstream already responded (e.g. 400/413/500) before
+            // consuming the entire upload, forward that response cleanly.
+            Ok(r) => r,
+            Err(_) if overflowed.load(Ordering::Acquire) => {
+                warn!(
+                    limit_bytes = body_limit,
+                    "proxy: 413 payload-too-large while streaming request body"
+                );
+                return Err((StatusCode::PAYLOAD_TOO_LARGE, "").into_response());
+            }
+            Err(e) => {
+                warn!(error = %e, "proxy upstream error on non-idempotent method; not retrying");
+                return Err((StatusCode::BAD_GATEWAY, "").into_response());
             }
         }
     };
@@ -679,7 +844,7 @@ async fn handle_inner(state: AppState, req: Request) -> Result<Response, Respons
 
     use futures_util::TryStreamExt;
     let stream = upstream.bytes_stream().map_err(std::io::Error::other);
-    let body = Body::from_stream(holding(stream, in_flight));
+    let body = Body::from_stream(holding(stream, in_flight, inference_permit));
     let mut resp = Response::new(body);
     *resp.status_mut() = status;
     *resp.headers_mut() = resp_headers;
@@ -691,17 +856,22 @@ async fn handle_inner(state: AppState, req: Request) -> Result<Response, Respons
     Ok(resp)
 }
 
-/// Keep `in_flight` alive exactly as long as the body stream — until the
-/// response has been written through or aborted — by making the stream own
-/// it. (Response extensions are dropped as soon as the head is written, so
-/// they cannot carry it.)
-fn holding<S>(stream: S, in_flight: Option<InFlight>) -> impl Stream<Item = S::Item>
+/// Keep `in_flight` and `inference_permit` alive exactly as long as the body
+/// stream — until the response has been written through or aborted — by making
+/// the stream own them. (Response extensions are dropped as soon as the head
+/// is written, so they cannot carry them.)
+fn holding<S>(
+    stream: S,
+    in_flight: Option<InFlight>,
+    inference_permit: Option<OwnedSemaphorePermit>,
+) -> impl Stream<Item = S::Item>
 where
     S: Stream + Send + 'static,
 {
     use futures_util::StreamExt as _;
     stream.map(move |chunk| {
         let _in_flight = &in_flight;
+        let _permit = &inference_permit;
         chunk
     })
 }
@@ -897,6 +1067,8 @@ mod tests {
             synthetic_models: None,
             stt_engine: None,
             stt_router: None,
+            max_concurrent: None,
+            max_queue_depth: None,
         };
         let handle = spawn_auth_proxy_on_listener(listener, cfg, store)
             .await
@@ -959,6 +1131,8 @@ mod tests {
                         synthetic_models: None,
                         stt_engine: engine.map(str::to_string),
                         stt_router: None,
+                        max_concurrent: None,
+                        max_queue_depth: None,
                     },
                     store,
                 )
@@ -1520,6 +1694,8 @@ mod tests {
             synthetic_models: None,
             stt_engine: None,
             stt_router: None,
+            max_concurrent: None,
+            max_queue_depth: None,
         };
         let handle = spawn_auth_proxy_on_listener_with_tls(listener, cfg, store, Some(acceptor))
             .await
@@ -1561,5 +1737,388 @@ mod tests {
 
         handle.abort();
         let _ = handle.await;
+    }
+
+    #[tokio::test]
+    async fn proxy_enforces_fifo_concurrency_overflow_get_bypass_and_cancel_release() {
+        use std::sync::Mutex;
+        use tokio::sync::Notify;
+
+        // Custom Axum upstream tracking max concurrent POSTs, execution order,
+        // and gating completion via a Notify so we can deterministically fill
+        // slots + queue + test GET bypass + cancel release.
+        #[derive(Clone)]
+        struct TestUpstream {
+            in_flight: Arc<AtomicUsize>,
+            max_seen: Arc<AtomicUsize>,
+            order: Arc<Mutex<Vec<String>>>,
+            entered: Arc<Notify>,
+            release: Arc<Notify>,
+        }
+
+        let up = TestUpstream {
+            in_flight: Arc::new(AtomicUsize::new(0)),
+            max_seen: Arc::new(AtomicUsize::new(0)),
+            order: Arc::new(Mutex::new(Vec::new())),
+            entered: Arc::new(Notify::new()),
+            release: Arc::new(Notify::new()),
+        };
+
+        let up_post = up.clone();
+        let app = Router::new()
+            .route(
+                "/v1/models",
+                axum::routing::get(|| async { (StatusCode::OK, "{\"data\":[]}") }),
+            )
+            .route(
+                "/api/tags",
+                axum::routing::get(|| async { (StatusCode::OK, "{\"models\":[]}") }),
+            )
+            .route(
+                "/v1/chat/completions",
+                axum::routing::post(move |body: String| {
+                    let up = up_post.clone();
+                    async move {
+                        let cur = up.in_flight.fetch_add(1, Ordering::SeqCst) + 1;
+                        up.max_seen.fetch_max(cur, Ordering::SeqCst);
+                        up.order.lock().unwrap().push(body.clone());
+                        up.entered.notify_one();
+                        up.release.notified().await;
+                        up.in_flight.fetch_sub(1, Ordering::SeqCst);
+                        (StatusCode::OK, body)
+                    }
+                }),
+            );
+
+        let up_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let up_port = up_listener.local_addr().unwrap().port();
+        let up_handle = tokio::spawn(async move {
+            axum::serve(up_listener, app).await.unwrap();
+        });
+
+        let (store, _dir) = fresh_store();
+        let token = store.issue("queue-client").unwrap().token;
+        let listener = test_proxy_listener().await;
+        let port = listener.local_addr().unwrap().port();
+        let cfg = ProxyConfig {
+            listen_port: port,
+            backend_url: format!("http://127.0.0.1:{up_port}"),
+            path_prefix: "/".into(),
+            inject_api_key: None,
+            synthetic_models: None,
+            stt_engine: None,
+            stt_router: None,
+            max_concurrent: Some(1),
+            max_queue_depth: Some(2),
+        };
+        let proxy_handle = spawn_auth_proxy_on_listener(listener, cfg, store)
+            .await
+            .unwrap();
+        tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+
+        let client = Client::builder()
+            .timeout(std::time::Duration::from_secs(3))
+            .build()
+            .unwrap();
+        let post_url = format!("http://127.0.0.1:{port}/v1/chat/completions");
+
+        // 1. Occupy the single active slot with req-1.
+        let c1 = client.clone();
+        let u1 = post_url.clone();
+        let t1 = token.clone();
+        let r1 = tokio::spawn(async move {
+            c1.post(&u1)
+                .bearer_auth(&t1)
+                .body("req-1")
+                .send()
+                .await
+                .unwrap()
+        });
+        up.entered.notified().await;
+
+        // 2. GET /v1/models and GET /api/tags MUST bypass the inference queue immediately.
+        let m_resp = client
+            .get(format!("http://127.0.0.1:{port}/v1/models"))
+            .bearer_auth(&token)
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(m_resp.status(), StatusCode::OK);
+        let tags_resp = client
+            .get(format!("http://127.0.0.1:{port}/api/tags"))
+            .bearer_auth(&token)
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(tags_resp.status(), StatusCode::OK);
+
+        // 3. Fill both FIFO queue slots (req-2, req-3).
+        let c2 = client.clone();
+        let u2 = post_url.clone();
+        let t2 = token.clone();
+        let r2 = tokio::spawn(async move {
+            c2.post(&u2)
+                .bearer_auth(&t2)
+                .body("req-2")
+                .send()
+                .await
+                .unwrap()
+        });
+        tokio::time::sleep(std::time::Duration::from_millis(40)).await;
+
+        let c3 = client.clone();
+        let u3 = post_url.clone();
+        let t3 = token.clone();
+        let r3 = tokio::spawn(async move {
+            c3.post(&u3)
+                .bearer_auth(&t3)
+                .body("req-3")
+                .send()
+                .await
+                .unwrap()
+        });
+        tokio::time::sleep(std::time::Duration::from_millis(40)).await;
+
+        // 4. 4th concurrent POST overflows the queue -> immediate 503 + Retry-After: 5 + x-proxy-reason: queue-full.
+        let overflow = client
+            .post(&post_url)
+            .bearer_auth(&token)
+            .body("req-overflow")
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(overflow.status(), StatusCode::SERVICE_UNAVAILABLE);
+        assert_eq!(
+            overflow
+                .headers()
+                .get("retry-after")
+                .and_then(|v| v.to_str().ok()),
+            Some("5")
+        );
+        assert_eq!(
+            overflow
+                .headers()
+                .get("x-proxy-reason")
+                .and_then(|v| v.to_str().ok()),
+            Some("queue-full")
+        );
+
+        // 5. Cancel/drop req-3 while queued -> frees a queue slot so req-4 can enqueue!
+        r3.abort();
+        let _ = r3.await;
+        tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+
+        let c4 = client.clone();
+        let u4 = post_url.clone();
+        let t4 = token.clone();
+        let r4 = tokio::spawn(async move {
+            c4.post(&u4)
+                .bearer_auth(&t4)
+                .body("req-4")
+                .send()
+                .await
+                .unwrap()
+        });
+        tokio::time::sleep(std::time::Duration::from_millis(40)).await;
+
+        // Release req-1, then req-2, then req-4 in FIFO order.
+        up.release.notify_one();
+        let resp1 = r1.await.unwrap();
+        assert_eq!(resp1.status(), StatusCode::OK);
+        assert_eq!(resp1.text().await.unwrap(), "req-1");
+
+        up.entered.notified().await;
+        up.release.notify_one();
+        let resp2 = r2.await.unwrap();
+        assert_eq!(resp2.status(), StatusCode::OK);
+        assert_eq!(resp2.text().await.unwrap(), "req-2");
+
+        up.entered.notified().await;
+        up.release.notify_one();
+        let resp4 = r4.await.unwrap();
+        assert_eq!(resp4.status(), StatusCode::OK);
+        assert_eq!(resp4.text().await.unwrap(), "req-4");
+
+        assert_eq!(
+            up.max_seen.load(Ordering::SeqCst),
+            1,
+            "in-flight POST concurrency must never exceed max_concurrent"
+        );
+        assert_eq!(
+            *up.order.lock().unwrap(),
+            vec![
+                "req-1".to_string(),
+                "req-2".to_string(),
+                "req-4".to_string()
+            ],
+            "queued requests must drain strictly in FIFO order"
+        );
+
+        proxy_handle.abort();
+        up_handle.abort();
+    }
+
+    #[tokio::test]
+    async fn proxy_streams_post_incrementally_and_handles_overflow_and_early_upstream_error() {
+        use futures_util::StreamExt as _;
+        use tokio::sync::{Notify, mpsc};
+
+        // Real consuming Axum upstream:
+        // - /stream notifies `first_chunk_received` as soon as the first body
+        //   chunk arrives BEFORE the client sends the rest of the body, proving
+        //   true incremental streaming (impossible if the proxy called to_bytes).
+        // - /early-error immediately responds 400 without consuming the upload.
+        let first_chunk_received = Arc::new(Notify::new());
+        let first_notify = Arc::clone(&first_chunk_received);
+        let app = Router::new()
+            .route(
+                "/stream",
+                axum::routing::post(move |req: Request| {
+                    let notify = Arc::clone(&first_notify);
+                    async move {
+                        let mut stream = req.into_body().into_data_stream();
+                        let mut total = 0usize;
+                        let mut notified = false;
+                        while let Some(next) = stream.next().await {
+                            let bytes = match next {
+                                Ok(b) => b,
+                                Err(_) => return (StatusCode::BAD_REQUEST, "stream err".into()),
+                            };
+                            total += bytes.len();
+                            if !notified && total > 0 {
+                                notified = true;
+                                notify.notify_one();
+                            }
+                        }
+                        (StatusCode::OK, total.to_string())
+                    }
+                }),
+            )
+            .route(
+                "/early-error",
+                axum::routing::post(|| async { (StatusCode::BAD_REQUEST, "rejected early") }),
+            );
+
+        let up_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let up_port = up_listener.local_addr().unwrap().port();
+        let up_handle = tokio::spawn(async move {
+            axum::serve(up_listener, app).await.unwrap();
+        });
+
+        let (store, _dir) = fresh_store();
+        let token = store.issue("stream-client").unwrap().token;
+        let listener = test_proxy_listener().await;
+        let port = listener.local_addr().unwrap().port();
+        let cfg = ProxyConfig {
+            listen_port: port,
+            backend_url: format!("http://127.0.0.1:{up_port}"),
+            path_prefix: "/".into(),
+            inject_api_key: None,
+            synthetic_models: None,
+            stt_engine: None,
+            stt_router: None,
+            max_concurrent: Some(2),
+            max_queue_depth: Some(4),
+        };
+        // Small 1024-byte body limit in this test so we can exercise streaming
+        // overflow deterministically without allocating 256 MiB.
+        let proxy_handle = spawn_auth_proxy_with_limits(listener, cfg, store, None, 1024)
+            .await
+            .unwrap();
+        tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+
+        let client = Client::new();
+
+        let rx_stream = |rx: mpsc::Receiver<Result<axum::body::Bytes, std::io::Error>>| {
+            futures_util::stream::unfold(
+                rx,
+                |mut r| async move { r.recv().await.map(|item| (item, r)) },
+            )
+        };
+
+        // 1. Incremental streaming proof: send chunk 1, wait for upstream to
+        //    confirm receipt BEFORE sending chunk 2 and closing the stream.
+        let (tx, rx) = mpsc::channel::<Result<axum::body::Bytes, std::io::Error>>(4);
+        let body_stream = rx_stream(rx);
+        let req_fut = client
+            .post(format!("http://127.0.0.1:{port}/stream"))
+            .bearer_auth(&token)
+            .body(reqwest::Body::wrap_stream(body_stream))
+            .send();
+
+        let send_task = tokio::spawn(req_fut);
+        tx.send(Ok(axum::body::Bytes::from_static(b"chunk-one")))
+            .await
+            .unwrap();
+        tokio::time::timeout(
+            std::time::Duration::from_secs(2),
+            first_chunk_received.notified(),
+        )
+        .await
+        .expect("upstream must receive chunk 1 BEFORE client closes the POST body");
+
+        tx.send(Ok(axum::body::Bytes::from_static(b"-chunk-two")))
+            .await
+            .unwrap();
+        drop(tx);
+        let resp = send_task.await.unwrap().unwrap();
+        assert_eq!(resp.status(), StatusCode::OK);
+        assert_eq!(resp.text().await.unwrap(), "19");
+
+        // 2. Declared Content-Length > limit -> immediate 413.
+        let resp_cl = client
+            .post(format!("http://127.0.0.1:{port}/stream"))
+            .bearer_auth(&token)
+            .body(vec![b'a'; 1500])
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(resp_cl.status(), StatusCode::PAYLOAD_TOO_LARGE);
+
+        // 3. Chunked streaming upload exceeding limit -> 413 Payload Too Large.
+        let (tx_big, rx_big) = mpsc::channel::<Result<axum::body::Bytes, std::io::Error>>(4);
+        let big_stream = rx_stream(rx_big);
+        let big_task = tokio::spawn({
+            let client = client.clone();
+            let token = token.clone();
+            async move {
+                client
+                    .post(format!("http://127.0.0.1:{port}/stream"))
+                    .bearer_auth(&token)
+                    .body(reqwest::Body::wrap_stream(big_stream))
+                    .send()
+                    .await
+                    .unwrap()
+            }
+        });
+        let _ = tx_big
+            .send(Ok(axum::body::Bytes::from(vec![b'x'; 600])))
+            .await;
+        let _ = tx_big
+            .send(Ok(axum::body::Bytes::from(vec![b'y'; 600])))
+            .await;
+        drop(tx_big);
+        let resp_big = big_task.await.unwrap();
+        assert_eq!(resp_big.status(), StatusCode::PAYLOAD_TOO_LARGE);
+
+        // 4. Upstream replies early (400) before consuming a streaming upload ->
+        //    proxy returns the upstream 400 cleanly without hanging.
+        let (tx_early, rx_early) = mpsc::channel::<Result<axum::body::Bytes, std::io::Error>>(2);
+        let early_stream = rx_stream(rx_early);
+        let _ = tx_early
+            .send(Ok(axum::body::Bytes::from_static(b"hi")))
+            .await;
+        drop(tx_early);
+        let resp_early = client
+            .post(format!("http://127.0.0.1:{port}/early-error"))
+            .bearer_auth(&token)
+            .body(reqwest::Body::wrap_stream(early_stream))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(resp_early.status(), StatusCode::BAD_REQUEST);
+
+        proxy_handle.abort();
+        up_handle.abort();
     }
 }
