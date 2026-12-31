@@ -64,8 +64,8 @@ pub fn init_or_load_escrowed_wrapping_key(
         Ok((key, _is_new)) => Ok(key),
         Err(keychain::KeychainPrepareError::Keychain(e)) => Err(crate::BackupError::Keychain(e)),
         Err(keychain::KeychainPrepareError::Prepare(e)) => Err(e),
-        Err(keychain::KeychainPrepareError::IncompleteRollback(msg)) => {
-            Err(crate::BackupError::Escrow(msg))
+        Err(err @ keychain::KeychainPrepareError::IncompleteRollback(_)) => {
+            Err(crate::BackupError::Escrow(err.to_string()))
         }
     }
 }
@@ -210,5 +210,75 @@ mod tests {
         assert_eq!(crate::escrow::read_key_from_usb(&u1).unwrap(), stored);
         assert_eq!(crate::escrow::read_key_from_sheet(&s2).unwrap(), stored);
         assert_eq!(crate::escrow::read_key_from_usb(&u2).unwrap(), stored);
+    }
+
+    /// Regression for P3 bug #19: `init_or_load_escrowed_wrapping_key` must preserve
+    /// `KeychainPrepareError::IncompleteRollback`'s full explanatory Display prefix.
+    #[test]
+    fn init_or_load_escrowed_wrapping_key_preserves_incomplete_rollback_display_prefix() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
+        let _guard = keychain::serial_test_lock();
+
+        struct IncompleteRollbackProvider {
+            inner: keychain::TestProvider,
+            reads: AtomicUsize,
+        }
+        impl keychain::SecretProvider for IncompleteRollbackProvider {
+            fn get_secret(&self, account: &str) -> keychain::KeychainResult<Option<[u8; 32]>> {
+                let n = self.reads.fetch_add(1, Ordering::SeqCst);
+                if n == 1 {
+                    return Err(keychain::KeychainError::Access(
+                        "simulated readback failure".into(),
+                    ));
+                }
+                self.inner.get_secret(account)
+            }
+            fn set_secret(&self, account: &str, key: [u8; 32]) -> keychain::KeychainResult<()> {
+                self.inner.set_secret(account, key)
+            }
+            fn delete_secret(&self, _account: &str) -> keychain::KeychainResult<()> {
+                Err(keychain::KeychainError::Access(
+                    "simulated delete failure".into(),
+                ))
+            }
+        }
+
+        let dir = tempfile::tempdir().unwrap();
+        let sheet = dir.path().join(crate::escrow::SHEET_FILENAME);
+        let usb = dir.path().join(crate::escrow::USB_FILENAME);
+
+        let err = keychain::with_test_provider(
+            IncompleteRollbackProvider {
+                inner: keychain::TestProvider::empty(),
+                reads: AtomicUsize::new(0),
+            },
+            || {
+                init_or_load_escrowed_wrapping_key(&sheet, &usb)
+                    .expect_err("incomplete rollback must error")
+            },
+        );
+
+        let msg = err.to_string();
+        assert!(
+            matches!(err, crate::BackupError::Escrow(_)),
+            "expected BackupError::Escrow, got {err:?}"
+        );
+        assert!(
+            msg.contains("keychain persistence failed and key removal could not be confirmed"),
+            "missing explanatory IncompleteRollback Display prefix: {msg}"
+        );
+        assert!(
+            msg.contains("recovery artifacts were preserved on disk"),
+            "missing preserved-artifacts explanation: {msg}"
+        );
+        assert!(
+            msg.contains("simulated readback failure"),
+            "missing underlying cause in IncompleteRollback message: {msg}"
+        );
+        assert!(
+            sheet.exists() && usb.exists(),
+            "recovery artifacts must be preserved on disk on IncompleteRollback"
+        );
     }
 }

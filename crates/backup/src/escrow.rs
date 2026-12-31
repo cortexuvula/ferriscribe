@@ -107,13 +107,19 @@ pub fn write_recovery_sheet(path: &Path, wrapping: &[u8; 32]) -> std::io::Result
     write_private_atomic(path, text.as_bytes())
 }
 
-/// Write the binary USB escrow artifact: `[FBK1][key 32][canary 32]`.
-pub fn write_usb_file(path: &Path, wrapping: &[u8; 32]) -> std::io::Result<()> {
+/// Render the binary USB escrow artifact bytes: `[FBK1][key 32][canary 32]`.
+fn render_usb_bytes(wrapping: &[u8; 32]) -> Zeroizing<Vec<u8>> {
     let canary = keys::escrow_canary_tag(wrapping);
     let mut out = Zeroizing::new(Vec::with_capacity(USB_MAGIC.len() + 32 + 32));
     out.extend_from_slice(USB_MAGIC);
     out.extend_from_slice(wrapping);
     out.extend_from_slice(&canary);
+    out
+}
+
+/// Write the binary USB escrow artifact: `[FBK1][key 32][canary 32]`.
+pub fn write_usb_file(path: &Path, wrapping: &[u8; 32]) -> std::io::Result<()> {
+    let out = render_usb_bytes(wrapping);
     write_private_atomic(path, &out)
 }
 
@@ -122,35 +128,123 @@ enum ArtifactPreState {
     Existing(Zeroizing<Vec<u8>>),
 }
 
+struct ArtifactRollback {
+    path: PathBuf,
+    prev: ArtifactPreState,
+    expected_written: Zeroizing<Vec<u8>>,
+    touched: bool,
+}
+
 /// Captures the pre-write state of both escrow artifact paths so any write
 /// failure (including post-rename `sync_dir_fd` errors in `atomic_write_private`)
-/// or confirmed keychain rollback restores both paths to their exact original
-/// state without clobbering pre-existing recovery files.
+/// or confirmed keychain rollback restores only touched paths to their exact
+/// original state without clobbering untouched or raced files.
 pub struct EscrowArtifactsRollback {
-    sheet_path: PathBuf,
-    sheet_prev: ArtifactPreState,
-    usb_path: PathBuf,
-    usb_prev: ArtifactPreState,
+    sheet: ArtifactRollback,
+    usb: ArtifactRollback,
 }
 
 impl EscrowArtifactsRollback {
-    /// Restore both `sheet_path` and `usb_path` to their pre-write state
-    /// (removing newly created files or restoring exact previous bytes).
+    /// Restore any touched escrow artifact path to its pre-write state
+    /// (securely shredding and unlinking newly created files whose bytes match
+    /// our write, or restoring exact previous bytes when overwritten).
     pub fn rollback(self) {
-        restore_artifact_state(&self.sheet_path, self.sheet_prev);
-        restore_artifact_state(&self.usb_path, self.usb_prev);
+        restore_artifact_state(self.sheet);
+        restore_artifact_state(self.usb);
     }
 }
 
-fn restore_artifact_state(path: &Path, prev: ArtifactPreState) {
-    match prev {
+fn file_matches_bytes_nofollow(path: &Path, expected: &[u8]) -> bool {
+    let Ok(file) = medical_security::secure_fs::open_readonly_nofollow(path) else {
+        return false;
+    };
+    let Ok(meta) = file.metadata() else {
+        return false;
+    };
+    if meta.len() != expected.len() as u64 {
+        return false;
+    }
+    let mut buf = Zeroizing::new(Vec::with_capacity(expected.len()));
+    let mut limited = std::io::Read::take(file, expected.len() as u64 + 1);
+    if std::io::Read::read_to_end(&mut limited, &mut buf).is_err() {
+        return false;
+    }
+    buf.as_slice() == expected
+}
+
+fn restore_artifact_state(artifact: ArtifactRollback) {
+    if !artifact.touched {
+        return;
+    }
+    match artifact.prev {
         ArtifactPreState::Absent => {
-            let _ = std::fs::remove_file(path);
+            // Only shred & unlink if our write actually materialized our exact
+            // key artifact at this path — never delete a symlink or foreign
+            // file that raced in before a pre-rename refusal.
+            if file_matches_bytes_nofollow(&artifact.path, &artifact.expected_written) {
+                let _ = medical_security::secure_fs::secure_shred_and_unlink(&artifact.path);
+            }
         }
         ArtifactPreState::Existing(bytes) => {
-            let _ = write_private_atomic(path, &bytes);
+            // Only restore when our write actually replaced the target with
+            // different bytes (avoiding clobbering untouched files on
+            // pre-rename failure or unrelated concurrent replacements).
+            if artifact.expected_written.as_slice() != bytes.as_slice()
+                && file_matches_bytes_nofollow(&artifact.path, &artifact.expected_written)
+            {
+                let _ = write_private_atomic(&artifact.path, &bytes);
+            }
         }
     }
+}
+
+fn artifact_path_identity(path: &Path) -> BackupResult<(PathBuf, std::ffi::OsString)> {
+    let parent = path
+        .parent()
+        .filter(|p| !p.as_os_str().is_empty())
+        .ok_or_else(|| {
+            crate::BackupError::Escrow(
+                "recovery artifact path must include a parent directory".into(),
+            )
+        })?;
+    let file_name = path.file_name().ok_or_else(|| {
+        crate::BackupError::Escrow("recovery artifact path must include a file name".into())
+    })?;
+    let canonical_parent = std::fs::canonicalize(parent)?;
+    Ok((canonical_parent, file_name.to_os_string()))
+}
+
+#[cfg(any(target_os = "macos", target_os = "windows"))]
+fn artifact_identities_collide(
+    (parent_a, name_a): &(PathBuf, std::ffi::OsString),
+    (parent_b, name_b): &(PathBuf, std::ffi::OsString),
+) -> bool {
+    parent_a.to_string_lossy().to_lowercase() == parent_b.to_string_lossy().to_lowercase()
+        && name_a.to_string_lossy().to_lowercase() == name_b.to_string_lossy().to_lowercase()
+}
+
+#[cfg(not(any(target_os = "macos", target_os = "windows")))]
+fn artifact_identities_collide(
+    (parent_a, name_a): &(PathBuf, std::ffi::OsString),
+    (parent_b, name_b): &(PathBuf, std::ffi::OsString),
+) -> bool {
+    parent_a == parent_b && name_a == name_b
+}
+
+fn ensure_distinct_artifact_paths(sheet_path: &Path, usb_path: &Path) -> BackupResult<()> {
+    if sheet_path == usb_path {
+        return Err(crate::BackupError::Escrow(
+            "recovery sheet path and USB escrow path must be distinct".into(),
+        ));
+    }
+    let sheet_id = artifact_path_identity(sheet_path)?;
+    let usb_id = artifact_path_identity(usb_path)?;
+    if artifact_identities_collide(&sheet_id, &usb_id) {
+        return Err(crate::BackupError::Escrow(
+            "recovery sheet path and USB escrow path must not refer to the same file".into(),
+        ));
+    }
+    Ok(())
 }
 
 fn snapshot_artifact_pre_state(
@@ -182,12 +276,14 @@ fn snapshot_artifact_pre_state(
 
 /// Write and fsync both the recovery sheet and USB `.escrow` artifact
 /// transactionally:
+/// - Rejects colliding or aliased `sheet_path` and `usb_path` up front.
 /// - When `is_new_key == true` (initializing from an empty keychain), refuses
 ///   up front if EITHER path already exists so older recovery artifacts are
 ///   never overwritten.
 /// - Snapshots the pre-write state of BOTH paths before writing either file,
-///   and rolls back BOTH paths on any write failure (including post-rename
-///   directory-sync errors).
+///   and rolls back only touched paths on any write failure (including
+///   post-rename directory-sync errors, without removing raced files refused
+///   before rename).
 /// - On success, returns an [`EscrowArtifactsRollback`] handle that the caller
 ///   can invoke if keychain commitment fails and absence is confirmed.
 pub fn write_escrow_artifacts_txn(
@@ -218,19 +314,30 @@ where
     FS: FnOnce(&Path, &[u8; 32]) -> std::io::Result<()>,
     FU: FnOnce(&Path, &[u8; 32]) -> std::io::Result<()>,
 {
+    ensure_distinct_artifact_paths(sheet_path, usb_path)?;
     let sheet_prev = snapshot_artifact_pre_state(sheet_path, is_new_key)?;
     let usb_prev = snapshot_artifact_pre_state(usb_path, is_new_key)?;
-    let rollback = EscrowArtifactsRollback {
-        sheet_path: sheet_path.to_path_buf(),
-        sheet_prev,
-        usb_path: usb_path.to_path_buf(),
-        usb_prev,
+    let mut rollback = EscrowArtifactsRollback {
+        sheet: ArtifactRollback {
+            path: sheet_path.to_path_buf(),
+            prev: sheet_prev,
+            expected_written: Zeroizing::new(render_recovery_sheet(wrapping).into_bytes()),
+            touched: false,
+        },
+        usb: ArtifactRollback {
+            path: usb_path.to_path_buf(),
+            prev: usb_prev,
+            expected_written: render_usb_bytes(wrapping),
+            touched: false,
+        },
     };
 
+    rollback.sheet.touched = true;
     if let Err(e) = write_sheet(sheet_path, wrapping) {
         rollback.rollback();
         return Err(crate::BackupError::Io(e));
     }
+    rollback.usb.touched = true;
     if let Err(e) = write_usb(usb_path, wrapping) {
         rollback.rollback();
         return Err(crate::BackupError::Io(e));
@@ -777,6 +884,252 @@ mod tests {
                 orig_usb,
                 "existing usb overwritten before post-rename sync error must be restored byte-for-byte"
             );
+        }
+    }
+
+    /// Regression for P1 bug #8:
+    /// - Failed `write_sheet` must never touch `usb_path`.
+    /// - Pre-rename refusal on a raced symlink or foreign regular file must NEVER
+    ///   unlink the raced entry.
+    /// - Newly written `Absent` key material cleanup uses `secure_shred_and_unlink`.
+    #[test]
+    fn write_escrow_artifacts_txn_tracks_touched_paths_and_protects_raced_entries() {
+        let old_key = [0x11u8; 32];
+        let new_key = [0x22u8; 32];
+
+        // 8a. Existing-key re-emit where `write_sheet` fails: `usb_path` is untouched
+        //     (same inode on Unix, same bytes everywhere).
+        {
+            let dir = tmp();
+            let sheet = dir.path().join(SHEET_FILENAME);
+            let usb = dir.path().join(USB_FILENAME);
+            write_recovery_sheet(&sheet, &old_key).unwrap();
+            write_usb_file(&usb, &old_key).unwrap();
+            let orig_usb = std::fs::read(&usb).unwrap();
+            #[cfg(unix)]
+            let usb_id_before = {
+                use std::os::unix::fs::MetadataExt;
+                let m = std::fs::symlink_metadata(&usb).unwrap();
+                (m.dev(), m.ino())
+            };
+
+            let err = write_escrow_artifacts_txn_with(
+                &sheet,
+                &usb,
+                &new_key,
+                false,
+                |_p, _k| Err(std::io::Error::other("simulated pre-rename sheet failure")),
+                write_usb_file,
+            )
+            .err()
+            .expect("sheet failure must error");
+            assert!(err.to_string().contains("sheet failure"));
+            assert_eq!(std::fs::read(&usb).unwrap(), orig_usb);
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::MetadataExt;
+                let m = std::fs::symlink_metadata(&usb).unwrap();
+                assert_eq!(
+                    (m.dev(), m.ino()),
+                    usb_id_before,
+                    "failed write_sheet must not rewrite or replace untouched usb_path"
+                );
+            }
+        }
+
+        // 8b. Fresh-key init where a file races in at `usb_path` while `write_sheet`
+        //     fails: `usb_path` was never touched by us and must NOT be unlinked.
+        {
+            let dir = tmp();
+            let sheet = dir.path().join(SHEET_FILENAME);
+            let usb = dir.path().join(USB_FILENAME);
+            let usb_clone = usb.clone();
+            let err = write_escrow_artifacts_txn_with(
+                &sheet,
+                &usb,
+                &new_key,
+                true,
+                move |_p, _k| {
+                    std::fs::write(&usb_clone, b"raced-unrelated-usb")?;
+                    Err(std::io::Error::other("sheet write failed"))
+                },
+                write_usb_file,
+            )
+            .err()
+            .expect("sheet failure must error");
+            assert!(err.to_string().contains("sheet write failed"));
+            assert_eq!(
+                std::fs::read(&usb).unwrap(),
+                b"raced-unrelated-usb",
+                "untouched usb_path must never be unlinked when write_sheet fails"
+            );
+        }
+
+        // 8c. Fresh-key init where a foreign regular file races in at `sheet_path`
+        //     before `write_sheet` fails pre-rename: raced file must NOT be unlinked.
+        {
+            let dir = tmp();
+            let sheet = dir.path().join(SHEET_FILENAME);
+            let usb = dir.path().join(USB_FILENAME);
+            let err = write_escrow_artifacts_txn_with(
+                &sheet,
+                &usb,
+                &new_key,
+                true,
+                |p, _k| {
+                    std::fs::write(p, b"raced-user-file")?;
+                    Err(std::io::Error::other("pre-rename refusal"))
+                },
+                write_usb_file,
+            )
+            .err()
+            .expect("pre-rename failure must error");
+            assert!(err.to_string().contains("pre-rename refusal"));
+            assert_eq!(
+                std::fs::read(&sheet).unwrap(),
+                b"raced-user-file",
+                "pre-rename failure must never unlink a raced regular file"
+            );
+        }
+
+        // 8d (Unix). Fresh-key init where a symlink races in at `sheet_path` (or `usb_path`)
+        //    and `atomic_write_private` refuses it: the raced symlink and its target must
+        //    remain intact, while an already-written `sheet_path` IS cleaned up on `usb_path` refusal.
+        #[cfg(unix)]
+        {
+            let dir = tmp();
+            let decoy = dir.path().join("decoy.txt");
+            std::fs::write(&decoy, b"precious").unwrap();
+            let sheet = dir.path().join(SHEET_FILENAME);
+            let usb = dir.path().join(USB_FILENAME);
+            let decoy_for_sheet = decoy.clone();
+
+            // Raced symlink at sheet_path refused by write_recovery_sheet.
+            assert!(
+                write_escrow_artifacts_txn_with(
+                    &sheet,
+                    &usb,
+                    &new_key,
+                    true,
+                    move |p, k| {
+                        std::os::unix::fs::symlink(&decoy_for_sheet, p)?;
+                        write_recovery_sheet(p, k)
+                    },
+                    write_usb_file,
+                )
+                .is_err()
+            );
+            assert!(
+                std::fs::symlink_metadata(&sheet)
+                    .expect("raced symlink at sheet_path must not be unlinked")
+                    .file_type()
+                    .is_symlink()
+            );
+            assert_eq!(std::fs::read(&decoy).unwrap(), b"precious");
+
+            // Clean up symlink, then test raced symlink at usb_path after sheet succeeded.
+            std::fs::remove_file(&sheet).unwrap();
+            let decoy_for_usb = decoy.clone();
+            assert!(
+                write_escrow_artifacts_txn_with(
+                    &sheet,
+                    &usb,
+                    &new_key,
+                    true,
+                    write_recovery_sheet,
+                    move |p, k| {
+                        std::os::unix::fs::symlink(&decoy_for_usb, p)?;
+                        write_usb_file(p, k)
+                    },
+                )
+                .is_err()
+            );
+            assert!(
+                !sheet.exists(),
+                "our newly written sheet must be rolled back when usb write fails"
+            );
+            assert!(
+                std::fs::symlink_metadata(&usb)
+                    .expect("raced symlink at usb_path must not be unlinked")
+                    .file_type()
+                    .is_symlink()
+            );
+            assert_eq!(std::fs::read(&decoy).unwrap(), b"precious");
+        }
+
+        // 8e (Unix). Verify Absent cleanup routes through `secure_shred_and_unlink`
+        //    (which refuses multi-hardlink aliases, unlike `std::fs::remove_file`).
+        #[cfg(unix)]
+        {
+            let dir = tmp();
+            let sheet = dir.path().join(SHEET_FILENAME);
+            let usb = dir.path().join(USB_FILENAME);
+            let rb = write_escrow_artifacts_txn(&sheet, &usb, &new_key, true).unwrap();
+            let hard_alias = dir.path().join("alias.txt");
+            std::fs::hard_link(&sheet, &hard_alias).unwrap();
+
+            rb.rollback();
+            assert!(
+                sheet.exists() && hard_alias.exists(),
+                "secure_shred_and_unlink must refuse to shred/unlink a hard-linked alias"
+            );
+            assert!(
+                !usb.exists(),
+                "normal newly created usb artifact must be shredded and unlinked"
+            );
+        }
+    }
+
+    /// Regression for P2 bug #14: colliding or aliased `sheet_path` and `usb_path`
+    /// must be rejected up front before touching either file.
+    #[test]
+    fn write_escrow_artifacts_txn_rejects_colliding_and_aliased_paths() {
+        let key = [0x33u8; 32];
+        let dir = tmp();
+
+        // 1. Exact same path.
+        let same = dir.path().join("escrow.txt");
+        let err = write_escrow_artifacts_txn(&same, &same, &key, true)
+            .err()
+            .expect("identical paths must be rejected");
+        assert!(err.to_string().contains("distinct"));
+        assert!(!same.exists());
+
+        // 2. Dot / parent-traversal alias resolving to the same canonical parent + file name.
+        let sub = dir.path().join("sub");
+        std::fs::create_dir(&sub).unwrap();
+        let alias_a = dir.path().join(".").join("same-name.escrow");
+        let alias_b = sub.join("..").join("same-name.escrow");
+        let err = write_escrow_artifacts_txn(&alias_a, &alias_b, &key, true)
+            .err()
+            .expect("parent-traversal aliased paths must be rejected");
+        assert!(err.to_string().contains("same file"));
+        assert!(!dir.path().join("same-name.escrow").exists());
+
+        // 3. Symlinked parent directory alias (Unix).
+        #[cfg(unix)]
+        {
+            let link_sub = dir.path().join("sub-link");
+            std::os::unix::fs::symlink(&sub, &link_sub).unwrap();
+            let real_file = sub.join("key.dat");
+            let linked_file = link_sub.join("key.dat");
+            let err = write_escrow_artifacts_txn(&real_file, &linked_file, &key, true)
+                .err()
+                .expect("symlinked parent alias must be rejected");
+            assert!(err.to_string().contains("same file"));
+            assert!(!real_file.exists());
+        }
+
+        // 4. Case-variant alias on case-insensitive macOS/Windows filesystems.
+        #[cfg(any(target_os = "macos", target_os = "windows"))]
+        {
+            let upper = dir.path().join("Recovery-Key.TXT");
+            let lower = dir.path().join("recovery-key.txt");
+            let err = write_escrow_artifacts_txn(&upper, &lower, &key, true)
+                .err()
+                .expect("case-variant colliding paths must be rejected on macOS/Windows");
+            assert!(err.to_string().contains("same file"));
+            assert!(!upper.exists() && !lower.exists());
         }
     }
 }

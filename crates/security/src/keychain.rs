@@ -1007,11 +1007,18 @@ pub enum KeychainPrepareError<E> {
 ///   `prepare(&fresh, true)` FIRST (e.g. writing and fsyncing off-machine escrow
 ///   artifacts), and ONLY if `prepare` succeeds calls `set_secret` + post-write
 ///   readback verification (`get_secret(account) == Ok(Some(fresh))`).
-/// - If `set_secret` or post-write readback fails, attempts `delete_secret(account)`
-///   and verifies `get_secret(account) == Ok(None)` WHILE STILL HOLDING BOTH LOCKS.
-///   Only when absence is confirmed is `rollback()` invoked; otherwise `rollback()`
-///   is skipped (preserving on-disk recovery artifacts) and
-///   [`KeychainPrepareError::IncompleteRollback`] is returned.
+/// - If `set_secret` or post-write readback fails, inspects `get_secret(account)`
+///   FIRST while still holding both locks:
+///   - `Ok(None)`: nothing persisted; skips `delete_secret`, invokes `rollback()`,
+///     and returns [`KeychainPrepareError::Keychain`].
+///   - `Ok(Some(other))` where `other != *fresh`: a foreign/concurrent key is
+///     stored; preserves `other` without calling `delete_secret`, invokes
+///     `rollback()`, and returns [`KeychainPrepareError::Keychain`].
+///   - `Ok(Some(k))` where `k == *fresh` or `Err(_)`: attempts
+///     `delete_secret(account)` and verifies `get_secret(account) == Ok(None)`.
+///     Only when absence is confirmed is `rollback()` invoked; otherwise
+///     `rollback()` is skipped (preserving on-disk recovery artifacts) and
+///     [`KeychainPrepareError::IncompleteRollback`] is returned.
 pub fn get_or_create_secret_with_prepare<E, P, R>(
     account: &str,
     prepare: P,
@@ -1036,24 +1043,41 @@ where
     rand::rng().fill_bytes(&mut *fresh);
     prepare(&fresh, true).map_err(KeychainPrepareError::Prepare)?;
 
-    let commit_err: Option<KeychainError> = match set_secret(account, *fresh) {
-        Err(e) => Some(e),
-        Ok(()) => match get_secret(account) {
-            Ok(Some(persisted)) if persisted == *fresh => return Ok((persisted, true)),
-            Ok(Some(_)) => Some(KeychainError::Access(
-                "post-write keychain readback returned mismatched secret".into(),
-            )),
-            Ok(None) => Some(KeychainError::Access(
-                "post-write keychain readback returned absent secret".into(),
-            )),
-            Err(e) => Some(e),
-        },
+    let (cause, observed): (KeychainError, KeychainResult<Option<[u8; 32]>>) =
+        match set_secret(account, *fresh) {
+            Err(e) => (e, get_secret(account)),
+            Ok(()) => match get_secret(account) {
+                Ok(Some(persisted)) if persisted == *fresh => return Ok((persisted, true)),
+                Ok(Some(other)) => (
+                    KeychainError::Access(
+                        "post-write keychain readback returned mismatched secret".into(),
+                    ),
+                    Ok(Some(other)),
+                ),
+                Ok(None) => (
+                    KeychainError::Access(
+                        "post-write keychain readback returned absent secret".into(),
+                    ),
+                    Ok(None),
+                ),
+                Err(e) => (e, get_secret(account)),
+            },
+        };
+
+    let safe_to_rollback = match observed {
+        Ok(None) => true,
+        Ok(Some(mut other)) if other != *fresh => {
+            other.zeroize();
+            true
+        }
+        Ok(Some(mut persisted)) => {
+            persisted.zeroize();
+            delete_secret(account).is_ok() && matches!(get_secret(account), Ok(None))
+        }
+        Err(_) => delete_secret(account).is_ok() && matches!(get_secret(account), Ok(None)),
     };
 
-    let cause = commit_err.expect("commit failed");
-    let deleted_and_absent =
-        delete_secret(account).is_ok() && matches!(get_secret(account), Ok(None));
-    if deleted_and_absent {
+    if safe_to_rollback {
         rollback();
         Err(KeychainPrepareError::Keychain(cause))
     } else {
@@ -1583,6 +1607,276 @@ mod test_harness {
                 !rolled_back_2.load(Ordering::SeqCst),
                 "artifacts MUST be preserved on disk when keychain deletion cannot be confirmed"
             );
+        }
+
+        /// Regression for P0 bug #1: when a concurrent/foreign key exists in the
+        /// keychain on post-write readback mismatch (or on `set_secret` failure),
+        /// `get_or_create_secret_with_prepare` must NEVER call `delete_secret` —
+        /// it preserves the foreign key, runs `rollback()`, and returns `Keychain(_)`.
+        #[test]
+        fn get_or_create_secret_with_prepare_preserves_foreign_key_on_mismatch_or_set_failure() {
+            use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+
+            let _guard = serial_test_lock();
+            let foreign_key = [0xEEu8; 32];
+
+            // Case 1a: `set_secret` succeeds, but a foreign writer's key is observed on readback.
+            struct ForeignMismatchProvider {
+                inner: TestProvider,
+                foreign: [u8; 32],
+                deletes: Arc<AtomicUsize>,
+            }
+            impl SecretProvider for ForeignMismatchProvider {
+                fn get_secret(&self, account: &str) -> KeychainResult<Option<[u8; 32]>> {
+                    self.inner.get_secret(account)
+                }
+                fn set_secret(&self, account: &str, _key: [u8; 32]) -> KeychainResult<()> {
+                    // Simulate a concurrent external writer winning with `foreign`.
+                    self.inner.set_secret(account, self.foreign)
+                }
+                fn delete_secret(&self, account: &str) -> KeychainResult<()> {
+                    self.deletes.fetch_add(1, Ordering::SeqCst);
+                    self.inner.delete_secret(account)
+                }
+            }
+
+            let deletes = Arc::new(AtomicUsize::new(0));
+            let rolled_back = Arc::new(AtomicBool::new(false));
+            let rb = Arc::clone(&rolled_back);
+            let (res, remaining) = with_test_provider(
+                ForeignMismatchProvider {
+                    inner: TestProvider::empty(),
+                    foreign: foreign_key,
+                    deletes: Arc::clone(&deletes),
+                },
+                || {
+                    let r = get_or_create_secret_with_prepare::<String, _, _>(
+                        KEYCHAIN_BACKUP_KEY_ACCOUNT,
+                        |_k, _is_new| Ok(()),
+                        || rb.store(true, Ordering::SeqCst),
+                    );
+                    let remaining = get_secret(KEYCHAIN_BACKUP_KEY_ACCOUNT).unwrap();
+                    (r, remaining)
+                },
+            );
+            assert!(
+                matches!(res, Err(KeychainPrepareError::Keychain(_))),
+                "mismatched readback must return Keychain error, not IncompleteRollback"
+            );
+            assert_eq!(
+                deletes.load(Ordering::SeqCst),
+                0,
+                "must NEVER call delete_secret when keychain holds a foreign key"
+            );
+            assert_eq!(
+                remaining,
+                Some(foreign_key),
+                "foreign key in keychain must remain intact"
+            );
+            assert!(
+                rolled_back.load(Ordering::SeqCst),
+                "un-committed artifacts for fresh key must be rolled back"
+            );
+
+            // Case 1b: `set_secret` returns Err while a foreign key is present.
+            struct SetFailWithForeignKeyProvider {
+                inner: TestProvider,
+                foreign: [u8; 32],
+                deletes: Arc<AtomicUsize>,
+            }
+            impl SecretProvider for SetFailWithForeignKeyProvider {
+                fn get_secret(&self, account: &str) -> KeychainResult<Option<[u8; 32]>> {
+                    self.inner.get_secret(account)
+                }
+                fn set_secret(&self, account: &str, _key: [u8; 32]) -> KeychainResult<()> {
+                    // Concurrent writer placed `foreign`, and our write failed.
+                    self.inner.set_secret(account, self.foreign)?;
+                    Err(KeychainError::Access("duplicate item".into()))
+                }
+                fn delete_secret(&self, account: &str) -> KeychainResult<()> {
+                    self.deletes.fetch_add(1, Ordering::SeqCst);
+                    self.inner.delete_secret(account)
+                }
+            }
+
+            let deletes_b = Arc::new(AtomicUsize::new(0));
+            let rolled_back_b = Arc::new(AtomicBool::new(false));
+            let rb_b = Arc::clone(&rolled_back_b);
+            let (res_b, remaining_b) = with_test_provider(
+                SetFailWithForeignKeyProvider {
+                    inner: TestProvider::empty(),
+                    foreign: foreign_key,
+                    deletes: Arc::clone(&deletes_b),
+                },
+                || {
+                    let r = get_or_create_secret_with_prepare::<String, _, _>(
+                        KEYCHAIN_BACKUP_KEY_ACCOUNT,
+                        |_k, _is_new| Ok(()),
+                        || rb_b.store(true, Ordering::SeqCst),
+                    );
+                    let remaining = get_secret(KEYCHAIN_BACKUP_KEY_ACCOUNT).unwrap();
+                    (r, remaining)
+                },
+            );
+            assert!(matches!(res_b, Err(KeychainPrepareError::Keychain(_))));
+            assert_eq!(deletes_b.load(Ordering::SeqCst), 0);
+            assert_eq!(remaining_b, Some(foreign_key));
+            assert!(rolled_back_b.load(Ordering::SeqCst));
+
+            // Case 1c: `set_secret` returns Err, yet our own `*fresh` WAS persisted.
+            // Must attempt `delete_secret` (succeeding -> rollback, failing -> IncompleteRollback).
+            struct SetFailButPersistedProvider {
+                inner: TestProvider,
+                fail_delete: bool,
+                deletes: Arc<AtomicUsize>,
+            }
+            impl SecretProvider for SetFailButPersistedProvider {
+                fn get_secret(&self, account: &str) -> KeychainResult<Option<[u8; 32]>> {
+                    self.inner.get_secret(account)
+                }
+                fn set_secret(&self, account: &str, key: [u8; 32]) -> KeychainResult<()> {
+                    self.inner.set_secret(account, key)?;
+                    Err(KeychainError::Access("post-store status error".into()))
+                }
+                fn delete_secret(&self, account: &str) -> KeychainResult<()> {
+                    self.deletes.fetch_add(1, Ordering::SeqCst);
+                    if self.fail_delete {
+                        return Err(KeychainError::Access("delete failed".into()));
+                    }
+                    self.inner.delete_secret(account)
+                }
+            }
+
+            let deletes_c1 = Arc::new(AtomicUsize::new(0));
+            let rolled_back_c1 = Arc::new(AtomicBool::new(false));
+            let rb_c1 = Arc::clone(&rolled_back_c1);
+            let (res_c1, rem_c1) = with_test_provider(
+                SetFailButPersistedProvider {
+                    inner: TestProvider::empty(),
+                    fail_delete: false,
+                    deletes: Arc::clone(&deletes_c1),
+                },
+                || {
+                    let r = get_or_create_secret_with_prepare::<String, _, _>(
+                        KEYCHAIN_BACKUP_KEY_ACCOUNT,
+                        |_k, _is_new| Ok(()),
+                        || rb_c1.store(true, Ordering::SeqCst),
+                    );
+                    (r, get_secret(KEYCHAIN_BACKUP_KEY_ACCOUNT).unwrap())
+                },
+            );
+            assert!(matches!(res_c1, Err(KeychainPrepareError::Keychain(_))));
+            assert_eq!(deletes_c1.load(Ordering::SeqCst), 1);
+            assert!(rem_c1.is_none());
+            assert!(rolled_back_c1.load(Ordering::SeqCst));
+
+            let deletes_c2 = Arc::new(AtomicUsize::new(0));
+            let rolled_back_c2 = Arc::new(AtomicBool::new(false));
+            let rb_c2 = Arc::clone(&rolled_back_c2);
+            let res_c2 = with_test_provider(
+                SetFailButPersistedProvider {
+                    inner: TestProvider::empty(),
+                    fail_delete: true,
+                    deletes: Arc::clone(&deletes_c2),
+                },
+                || {
+                    get_or_create_secret_with_prepare::<String, _, _>(
+                        KEYCHAIN_BACKUP_KEY_ACCOUNT,
+                        |_k, _is_new| Ok(()),
+                        || rb_c2.store(true, Ordering::SeqCst),
+                    )
+                },
+            );
+            assert!(matches!(
+                res_c2,
+                Err(KeychainPrepareError::IncompleteRollback(_))
+            ));
+            assert_eq!(deletes_c2.load(Ordering::SeqCst), 1);
+            assert!(!rolled_back_c2.load(Ordering::SeqCst));
+        }
+
+        /// Regression for P1 bug #7: on a write-denied / read-only keychain where
+        /// both `set_secret` and `delete_secret` fail while `get_secret` confirms
+        /// `Ok(None)`, `get_or_create_secret_with_prepare` must skip `delete_secret`,
+        /// run `rollback()`, and return `Keychain(_)` (never `IncompleteRollback`).
+        #[test]
+        fn get_or_create_secret_with_prepare_skips_delete_on_read_only_keychain_when_absent() {
+            use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+
+            let _guard = serial_test_lock();
+
+            struct ReadOnlyKeychainProvider {
+                drop_write_silently: bool,
+                deletes: Arc<AtomicUsize>,
+            }
+            impl SecretProvider for ReadOnlyKeychainProvider {
+                fn get_secret(&self, _account: &str) -> KeychainResult<Option<[u8; 32]>> {
+                    Ok(None)
+                }
+                fn set_secret(&self, _account: &str, _key: [u8; 32]) -> KeychainResult<()> {
+                    if self.drop_write_silently {
+                        Ok(())
+                    } else {
+                        Err(KeychainError::Access("keychain is read-only".into()))
+                    }
+                }
+                fn delete_secret(&self, _account: &str) -> KeychainResult<()> {
+                    self.deletes.fetch_add(1, Ordering::SeqCst);
+                    Err(KeychainError::Access("keychain is read-only".into()))
+                }
+            }
+
+            // 7a: set_secret fails with Access, get_secret confirms Ok(None).
+            let deletes_a = Arc::new(AtomicUsize::new(0));
+            let rolled_back_a = Arc::new(AtomicBool::new(false));
+            let rb_a = Arc::clone(&rolled_back_a);
+            let res_a = with_test_provider(
+                ReadOnlyKeychainProvider {
+                    drop_write_silently: false,
+                    deletes: Arc::clone(&deletes_a),
+                },
+                || {
+                    get_or_create_secret_with_prepare::<String, _, _>(
+                        KEYCHAIN_BACKUP_KEY_ACCOUNT,
+                        |_k, _is_new| Ok(()),
+                        || rb_a.store(true, Ordering::SeqCst),
+                    )
+                },
+            );
+            assert!(
+                matches!(res_a, Err(KeychainPrepareError::Keychain(_))),
+                "confirmed absent secret on write-denied keychain must return Keychain, not IncompleteRollback"
+            );
+            assert_eq!(
+                deletes_a.load(Ordering::SeqCst),
+                0,
+                "must skip delete_secret when get_secret already confirmed Ok(None)"
+            );
+            assert!(
+                rolled_back_a.load(Ordering::SeqCst),
+                "un-persisted artifacts must be rolled back when keychain is confirmed empty"
+            );
+
+            // 7b: set_secret returns Ok(()), but post-write readback returns Ok(None).
+            let deletes_b = Arc::new(AtomicUsize::new(0));
+            let rolled_back_b = Arc::new(AtomicBool::new(false));
+            let rb_b = Arc::clone(&rolled_back_b);
+            let res_b = with_test_provider(
+                ReadOnlyKeychainProvider {
+                    drop_write_silently: true,
+                    deletes: Arc::clone(&deletes_b),
+                },
+                || {
+                    get_or_create_secret_with_prepare::<String, _, _>(
+                        KEYCHAIN_BACKUP_KEY_ACCOUNT,
+                        |_k, _is_new| Ok(()),
+                        || rb_b.store(true, Ordering::SeqCst),
+                    )
+                },
+            );
+            assert!(matches!(res_b, Err(KeychainPrepareError::Keychain(_))));
+            assert_eq!(deletes_b.load(Ordering::SeqCst), 0);
+            assert!(rolled_back_b.load(Ordering::SeqCst));
         }
     }
 }
