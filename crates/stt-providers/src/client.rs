@@ -1,5 +1,9 @@
 //! HTTP client for Whisper STT API communication.
 
+use std::sync::Arc;
+use std::time::Duration;
+
+use rand::Rng;
 use reqwest::{
     Client, StatusCode,
     multipart::{Form, Part},
@@ -8,7 +12,105 @@ use serde::Deserialize;
 use tokio_util::sync::CancellationToken;
 
 use medical_core::error::{AppError, AppResult, ServiceKind};
-use medical_core::types::settings::LocalSttEngine;
+use medical_core::types::settings::{AppConfig, LocalSttEngine};
+
+/// Default total wall-clock budget for retrying busy (`429` / `503`) remote STT responses.
+pub const DEFAULT_STT_BUSY_MAX_WAIT: Duration = Duration::from_secs(90);
+/// Default initial backoff before retrying a busy remote STT response.
+pub const DEFAULT_STT_BUSY_INITIAL_DELAY: Duration = Duration::from_secs(2);
+/// Default per-attempt delay cap for busy remote STT retries (without `Retry-After`).
+pub const DEFAULT_STT_BUSY_MAX_DELAY: Duration = Duration::from_secs(10);
+/// Default cap applied to server-supplied `Retry-After` headers on remote STT retries.
+pub const DEFAULT_STT_RETRY_AFTER_CAP: Duration = Duration::from_secs(30);
+
+/// Busy-retry policy for remote STT uploads (`429` / `503`).
+#[derive(Debug, Clone)]
+pub struct SttRetryConfig {
+    /// Total wall-clock budget for busy (`429` / `503`) retries. `Duration::ZERO`
+    /// disables retries completely.
+    pub busy_max_wait: Duration,
+    pub initial_delay: Duration,
+    pub max_delay: Duration,
+    pub retry_after_cap: Duration,
+}
+
+impl Default for SttRetryConfig {
+    fn default() -> Self {
+        Self {
+            busy_max_wait: DEFAULT_STT_BUSY_MAX_WAIT,
+            initial_delay: DEFAULT_STT_BUSY_INITIAL_DELAY,
+            max_delay: DEFAULT_STT_BUSY_MAX_DELAY,
+            retry_after_cap: DEFAULT_STT_RETRY_AFTER_CAP,
+        }
+    }
+}
+
+impl SttRetryConfig {
+    /// Disable all remote STT busy retries (sends exactly once).
+    pub fn disabled() -> Self {
+        Self {
+            busy_max_wait: Duration::ZERO,
+            ..Self::default()
+        }
+    }
+
+    /// Construct from persisted user settings (`auto_retry_failed=false` or
+    /// `max_retry_attempts=0` disables remote STT busy retries).
+    pub fn from_app_config(cfg: &AppConfig) -> Self {
+        if !cfg.auto_retry_failed || cfg.max_retry_attempts == 0 {
+            return Self::disabled();
+        }
+        Self::default()
+    }
+
+    fn delay_for_attempt(&self, attempt: u32) -> Duration {
+        let millis = self.initial_delay.as_millis() as f64 * 2.0_f64.powi(attempt as i32);
+        let capped = millis.min(self.max_delay.as_millis() as f64) as u64;
+        let base = Duration::from_millis(capped);
+        if base.is_zero() {
+            return base;
+        }
+        let factor = rand::rng().random_range(0.75..=1.25);
+        Duration::from_millis((base.as_millis() as f64 * factor) as u64)
+    }
+}
+
+/// PHI-safe wait/retry notification emitted while remote STT is waiting on a
+/// busy (`429` / `503`) transcription server.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum SttWaitEvent {
+    BusyRetry {
+        attempt: u32,
+        delay_secs: u64,
+        status_code: u16,
+    },
+}
+
+/// Callback receiving PHI-safe [`SttWaitEvent`] notifications for the current task.
+pub type SttWaitObserver = Arc<dyn Fn(SttWaitEvent) + Send + Sync>;
+
+tokio::task_local! {
+    static STT_WAIT_OBSERVER: SttWaitObserver;
+}
+
+/// Run `fut` with a task-local [`SttWaitObserver`] that receives [`SttWaitEvent`]s
+/// whenever [`post_audio_with_retry`] backs off on a busy (`429` / `503`) response.
+pub async fn with_stt_wait_observer<F, T>(observer: SttWaitObserver, fut: F) -> T
+where
+    F: std::future::Future<Output = T>,
+{
+    STT_WAIT_OBSERVER.scope(observer, fut).await
+}
+
+fn notify_stt_wait(event: SttWaitEvent) {
+    let _ = STT_WAIT_OBSERVER.try_with(|obs| obs(event));
+}
+
+fn parse_retry_after(headers: &reqwest::header::HeaderMap) -> Option<Duration> {
+    let v = headers.get(reqwest::header::RETRY_AFTER)?;
+    let s = v.to_str().ok()?;
+    s.trim().parse::<u64>().ok().map(Duration::from_secs)
+}
 
 /// Response structure from Whisper API `verbose_json` format.
 ///
@@ -79,6 +181,37 @@ pub async fn post_audio(
     decode: RemoteDecodeOptions,
     cancel: &CancellationToken,
 ) -> AppResult<VerboseJson> {
+    post_audio_with_retry(
+        client,
+        base_url,
+        model,
+        api_key,
+        engine,
+        wav_bytes,
+        language,
+        decode,
+        &SttRetryConfig::default(),
+        cancel,
+    )
+    .await
+}
+
+/// Like [`post_audio`], with an explicit [`SttRetryConfig`] governing `429`/`503`
+/// busy retries (honoring `auto_retry_failed=false` when disabled and aborting
+/// immediately when `cancel` fires during either upload or backoff sleep).
+#[allow(clippy::too_many_arguments)]
+pub async fn post_audio_with_retry(
+    client: &Client,
+    base_url: &str,
+    model: &str,
+    api_key: Option<&str>,
+    engine: Option<LocalSttEngine>,
+    wav_bytes: Vec<u8>,
+    language: Option<&str>,
+    decode: RemoteDecodeOptions,
+    retry_policy: &SttRetryConfig,
+    cancel: &CancellationToken,
+) -> AppResult<VerboseJson> {
     let url = format!("{}/v1/audio/transcriptions", base_url);
 
     // Anti-hallucination defaults match the local Whisper path (`temperature=0.0`,
@@ -96,68 +229,115 @@ pub async fn post_audio(
     } else {
         "0.0"
     };
+    let normalized_language = crate::whisper::normalize_whisper_language(language);
 
-    // Build multipart form
-    let mut form = Form::new()
-        .part(
-            "file",
-            Part::bytes(wav_bytes)
-                .file_name("audio.wav")
-                .mime_str("audio/wav")
-                .map_err(|e| AppError::stt_provider(format!("multipart error: {}", e)))?,
-        )
-        .text("model", model.to_string())
-        .text("response_format", "verbose_json")
-        .text("timestamp_granularities[]", "word")
-        .text("temperature", temperature)
-        .text("condition_on_previous_text", condition_on_previous_text);
+    let started = tokio::time::Instant::now();
+    let busy_deadline = started + retry_policy.busy_max_wait;
+    let mut busy_attempt: u32 = 0;
 
-    if let Some(best_of) = retry_best_of {
-        form = form.text("best_of", best_of.to_string());
-    }
-
-    if let Some(normalized) = crate::whisper::normalize_whisper_language(language) {
-        // whisper.cpp's HTTP server rejects BCP-47 tags with a region/script
-        // suffix (e.g. "en-US") and is case-sensitive on ISO language codes —
-        // `whisper_lang_id` returns -1 and the server crashes, surfacing as
-        // 502/EOF. `normalize_whisper_language` trims, lowercases, drops empty
-        // or "auto", strips region/script suffixes, and preserves 3-letter
-        // codes such as "yue"/"haw".
-        form = form.text("language", normalized);
-    }
-
-    // Build request with optional auth
-    let mut req = client.post(&url).multipart(form);
-    if let Some(key) = api_key.filter(|k| !k.is_empty()) {
-        req = req.header("Authorization", format!("Bearer {}", key));
-    }
-    if let Some(engine) = engine {
-        req = req.header("x-ferriscribe-stt-engine", engine.as_str());
-    }
-
-    // Drive the HTTP send concurrently with the cancellation token.
-    // With `biased;`, the cancel branch is checked first on each poll so a
-    // mid-flight cancellation is observed promptly. Dropping the request future
-    // tears down the underlying reqwest connection at the TCP layer.
-    let resp = tokio::select! {
-        biased;
-        _ = cancel.cancelled() => {
+    let resp = loop {
+        if cancel.is_cancelled() {
             return Err(AppError::Cancelled);
         }
-        result = req.send() => {
-            result.map_err(|e| {
-                use medical_core::preflight::classify_reqwest_error;
-                match classify_reqwest_error(&e) {
-                    Some(reason) => AppError::EndpointOffline {
-                        service: ServiceKind::RemoteStt,
-                        endpoint: base_url.to_string(),
-                        reason,
-                        provider_name: "Whisper STT".into(),
-                    },
-                    None => AppError::stt_provider(format!("Whisper request failed: {}", e)),
-                }
-            })?
+
+        // Build multipart form fresh on each attempt (`Form` is consumed by send).
+        let mut form = Form::new()
+            .part(
+                "file",
+                Part::bytes(wav_bytes.clone())
+                    .file_name("audio.wav")
+                    .mime_str("audio/wav")
+                    .map_err(|e| AppError::stt_provider(format!("multipart error: {}", e)))?,
+            )
+            .text("model", model.to_string())
+            .text("response_format", "verbose_json")
+            .text("timestamp_granularities[]", "word")
+            .text("temperature", temperature)
+            .text("condition_on_previous_text", condition_on_previous_text);
+
+        if let Some(best_of) = retry_best_of {
+            form = form.text("best_of", best_of.to_string());
         }
+
+        if let Some(ref normalized) = normalized_language {
+            // whisper.cpp's HTTP server rejects BCP-47 tags with a region/script
+            // suffix (e.g. "en-US") and is case-sensitive on ISO language codes —
+            // `whisper_lang_id` returns -1 and the server crashes, surfacing as
+            // 502/EOF. `normalize_whisper_language` trims, lowercases, drops empty
+            // or "auto", strips region/script suffixes, and preserves 3-letter
+            // codes such as "yue"/"haw".
+            form = form.text("language", normalized.clone());
+        }
+
+        // Build request with optional auth
+        let mut req = client.post(&url).multipart(form);
+        if let Some(key) = api_key.filter(|k| !k.is_empty()) {
+            req = req.header("Authorization", format!("Bearer {}", key));
+        }
+        if let Some(engine) = engine {
+            req = req.header("x-ferriscribe-stt-engine", engine.as_str());
+        }
+
+        // Drive the HTTP send concurrently with the cancellation token.
+        // With `biased;`, the cancel branch is checked first on each poll so a
+        // mid-flight cancellation is observed promptly. Dropping the request future
+        // tears down the underlying reqwest connection at the TCP layer.
+        let resp = tokio::select! {
+            biased;
+            _ = cancel.cancelled() => {
+                return Err(AppError::Cancelled);
+            }
+            result = req.send() => {
+                result.map_err(|e| {
+                    use medical_core::preflight::classify_reqwest_error;
+                    match classify_reqwest_error(&e) {
+                        Some(reason) => AppError::EndpointOffline {
+                            service: ServiceKind::RemoteStt,
+                            endpoint: base_url.to_string(),
+                            reason,
+                            provider_name: "Whisper STT".into(),
+                        },
+                        None => AppError::stt_provider(format!("Whisper request failed: {}", e)),
+                    }
+                })?
+            }
+        };
+
+        let status = resp.status();
+        if (status == StatusCode::TOO_MANY_REQUESTS || status == StatusCode::SERVICE_UNAVAILABLE)
+            && !retry_policy.busy_max_wait.is_zero()
+        {
+            let now = tokio::time::Instant::now();
+            if now < busy_deadline {
+                let delay = match parse_retry_after(resp.headers()) {
+                    Some(d) => std::cmp::min(d, retry_policy.retry_after_cap),
+                    None => retry_policy.delay_for_attempt(busy_attempt),
+                };
+                let budget_left = busy_deadline.saturating_duration_since(now);
+                if delay < budget_left {
+                    busy_attempt += 1;
+                    notify_stt_wait(SttWaitEvent::BusyRetry {
+                        attempt: busy_attempt,
+                        delay_secs: delay.as_secs().max(1),
+                        status_code: status.as_u16(),
+                    });
+                    tracing::info!(
+                        attempt = busy_attempt,
+                        delay_ms = delay.as_millis() as u64,
+                        status = status.as_u16(),
+                        "Remote STT server busy, waiting before retry"
+                    );
+                    tokio::select! {
+                        biased;
+                        _ = cancel.cancelled() => return Err(AppError::Cancelled),
+                        _ = tokio::time::sleep(delay) => {}
+                    }
+                    continue;
+                }
+            }
+        }
+
+        break resp;
     };
 
     // Handle HTTP errors
@@ -481,7 +661,7 @@ mod tests {
             .await;
 
         let client = Client::new();
-        let result = post_audio(
+        let result = post_audio_with_retry(
             &client,
             &server.uri(),
             "whisper-1",
@@ -490,6 +670,7 @@ mod tests {
             vec![0u8; 100],
             None,
             RemoteDecodeOptions::default(),
+            &SttRetryConfig::disabled(),
             &CancellationToken::new(),
         )
         .await;
@@ -498,6 +679,105 @@ mod tests {
         let err = result.unwrap_err();
         let err_msg = err.to_string();
         assert!(err_msg.contains("internal error"), "got: {}", err_msg);
+        assert_eq!(server.received_requests().await.unwrap().len(), 1);
+    }
+
+    #[tokio::test]
+    async fn busy_503_and_429_retry_then_succeed_and_notify_observer() {
+        use std::sync::{Arc, Mutex};
+        let server = MockServer::start().await;
+        Mock::given(method("POST"))
+            .and(path("/v1/audio/transcriptions"))
+            .respond_with(ResponseTemplate::new(503).insert_header("retry-after", "0"))
+            .up_to_n_times(2)
+            .mount(&server)
+            .await;
+        Mock::given(method("POST"))
+            .and(path("/v1/audio/transcriptions"))
+            .respond_with(ResponseTemplate::new(429))
+            .up_to_n_times(1)
+            .mount(&server)
+            .await;
+        Mock::given(method("POST"))
+            .and(path("/v1/audio/transcriptions"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(verbose_body()))
+            .mount(&server)
+            .await;
+
+        let policy = SttRetryConfig {
+            busy_max_wait: Duration::from_secs(2),
+            initial_delay: Duration::from_millis(15),
+            max_delay: Duration::from_millis(40),
+            retry_after_cap: Duration::from_millis(50),
+        };
+        let seen: Arc<Mutex<Vec<SttWaitEvent>>> = Arc::new(Mutex::new(Vec::new()));
+        let seen_c = Arc::clone(&seen);
+        let parsed = with_stt_wait_observer(
+            Arc::new(move |ev| seen_c.lock().unwrap().push(ev)),
+            post_audio_with_retry(
+                &Client::new(),
+                &server.uri(),
+                "whisper-1",
+                None,
+                None,
+                vec![0u8; 100],
+                None,
+                RemoteDecodeOptions::default(),
+                &policy,
+                &CancellationToken::new(),
+            ),
+        )
+        .await
+        .expect("must recover after busy 503/429");
+
+        assert_eq!(parsed.text.as_deref(), Some("Hello patient."));
+        assert_eq!(server.received_requests().await.unwrap().len(), 4);
+        let events = seen.lock().unwrap();
+        assert_eq!(events.len(), 3);
+        assert_eq!(
+            events[0],
+            SttWaitEvent::BusyRetry {
+                attempt: 1,
+                delay_secs: 1,
+                status_code: 503,
+            }
+        );
+    }
+
+    #[tokio::test]
+    async fn busy_retry_aborts_immediately_when_cancelled_mid_backoff() {
+        let server = MockServer::start().await;
+        Mock::given(method("POST"))
+            .and(path("/v1/audio/transcriptions"))
+            .respond_with(ResponseTemplate::new(503).insert_header("retry-after", "10"))
+            .mount(&server)
+            .await;
+
+        let cancel = CancellationToken::new();
+        let cancel_trigger = cancel.clone();
+        tokio::spawn(async move {
+            tokio::time::sleep(Duration::from_millis(60)).await;
+            cancel_trigger.cancel();
+        });
+
+        let started = std::time::Instant::now();
+        let err = post_audio_with_retry(
+            &Client::new(),
+            &server.uri(),
+            "whisper-1",
+            None,
+            None,
+            vec![0u8; 100],
+            None,
+            RemoteDecodeOptions::default(),
+            &SttRetryConfig::default(),
+            &cancel,
+        )
+        .await
+        .expect_err("must cancel mid-backoff");
+        assert!(matches!(err, AppError::Cancelled), "got: {err:?}");
+        assert!(started.elapsed() < Duration::from_millis(500));
+        assert_eq!(server.received_requests().await.unwrap().len(), 1);
     }
 
     #[tokio::test]

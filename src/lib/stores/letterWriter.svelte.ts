@@ -67,6 +67,7 @@ class LetterWriterStore {
     if (this.cancelling) return 'Cancelling…';
     const p = this.progress;
     if (!p) return 'Preparing…';
+    if (p.phase === 'waiting') return p.statusMessage ?? 'Waiting for local AI server…';
     if (p.phase === 'thinking') {
       return p.thinkingTokens && p.thinkingTokens > 0
         ? `Thinking… ${p.thinkingTokens} tokens`

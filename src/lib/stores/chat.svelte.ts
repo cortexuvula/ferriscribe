@@ -73,7 +73,7 @@ export interface IndexingProgress {
   total: number;
 }
 
-export type StreamStatus = 'idle' | 'indexing' | 'thinking' | 'streaming';
+export type StreamStatus = 'idle' | 'indexing' | 'thinking' | 'streaming' | 'waiting';
 
 /**
  * Parse a manual `ocrTextOverride` edit back into chat document items so
@@ -219,6 +219,8 @@ class ChatStore {
 
   /** Live phase of the active stream for subtle UI status feedback. */
   streamStatus = $state<StreamStatus>('idle');
+  /** PHI-free queue/retry message for the active local provider request. */
+  waitingMessage = $state<string | null>(null);
   /** Chunk progress emitted during chart-review indexing (`chat-indexing`). */
   indexingProgress = $state<IndexingProgress | null>(null);
   /** True when the backend reported BM25/FTS5-only retrieval (no semantic embeddings). */
@@ -289,6 +291,7 @@ class ChatStore {
   private _doneUnlisten: UnlistenFn | null = null;
   private _errorUnlisten: UnlistenFn | null = null;
   private _thinkingUnlisten: UnlistenFn | null = null;
+  private _waitingUnlisten: UnlistenFn | null = null;
   private _indexingUnlisten: UnlistenFn | null = null;
   private _retrievalModeUnlisten: UnlistenFn | null = null;
   private _safetyTimeout: ReturnType<typeof setTimeout> | null = null;
@@ -480,11 +483,14 @@ class ChatStore {
     this._errorUnlisten = null;
     this._thinkingUnlisten?.();
     this._thinkingUnlisten = null;
+    this._waitingUnlisten?.();
+    this._waitingUnlisten = null;
     this._indexingUnlisten?.();
     this._indexingUnlisten = null;
     this._retrievalModeUnlisten?.();
     this._retrievalModeUnlisten = null;
     this.streamStatus = 'idle';
+    this.waitingMessage = null;
     this.indexingProgress = null;
     this.stopStreaming();
   }
@@ -573,6 +579,7 @@ class ChatStore {
         (event) => {
           if (!isMine(event.payload)) return; // stale stream draining out
           this.streamStatus = 'streaming';
+          this.waitingMessage = null;
           this.indexingProgress = null;
           this._enqueueTokenDelta(event.payload.content);
           armSafetyTimeout('(Stream timed out)');
@@ -592,6 +599,7 @@ class ChatStore {
           last.content = '';
         }
         this.streamStatus = 'thinking';
+        this.waitingMessage = null;
         armSafetyTimeout('(Stream timed out)');
       });
       if (isStale()) {
@@ -604,6 +612,7 @@ class ChatStore {
         'chat-thinking',
         (event) => {
           if (!isMine(event.payload)) return;
+          this.waitingMessage = null;
           if (this.streamStatus !== 'streaming') {
             this.streamStatus = 'thinking';
           }
@@ -615,6 +624,24 @@ class ChatStore {
         return;
       }
       this._thinkingUnlisten = thinkingUnlisten;
+
+      const waitingUnlisten = await listen<{ stream_id: string; message: string }>(
+        'chat-waiting',
+        (event) => {
+          if (!isMine(event.payload)) return;
+          this.streamStatus = 'waiting';
+          this.waitingMessage = event.payload.message;
+          this.indexingProgress = null;
+          // Waiting heartbeats are activity too: a busy local server may
+          // legitimately queue this request for longer than five minutes.
+          armSafetyTimeout('(Stream timed out — waiting for local AI server)');
+        },
+      );
+      if (isStale()) {
+        waitingUnlisten();
+        return;
+      }
+      this._waitingUnlisten = waitingUnlisten;
 
       const indexingUnlisten = await listen<{
         stream_id: string;

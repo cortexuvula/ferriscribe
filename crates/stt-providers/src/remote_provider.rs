@@ -284,6 +284,8 @@ pub struct RemoteSttProvider {
     /// Where requests go, how they authenticate and which engine they ask
     /// for.
     route: RwLock<Route>,
+    /// Busy (`429`/`503`) retry policy propagated to [`BoundRemote`] and [`client::post_audio_with_retry`].
+    retry_policy: client::SttRetryConfig,
 }
 
 impl RemoteSttProvider {
@@ -327,6 +329,7 @@ impl RemoteSttProvider {
                 api_key,
                 engine: None,
             }),
+            retry_policy: client::SttRetryConfig::default(),
         })
     }
 
@@ -383,6 +386,7 @@ impl RemoteSttProvider {
                 api_key: effective_api_key,
                 engine: None,
             }),
+            retry_policy: client::SttRetryConfig::default(),
         })
     }
 
@@ -401,6 +405,12 @@ impl RemoteSttProvider {
         self
     }
 
+    /// Configure the busy (`429`/`503`) retry policy for remote uploads.
+    pub fn with_retry_policy(mut self, policy: client::SttRetryConfig) -> Self {
+        self.retry_policy = policy;
+        self
+    }
+
     /// Bind the provider's CURRENT routing. Requests through the view go to
     /// that destination, with that credential, asking for that engine — for
     /// as long as the view lives, whatever is done to the provider.
@@ -415,6 +425,7 @@ impl RemoteSttProvider {
             app_data_dir: self.app_data_dir.clone(),
             url_cache: Arc::clone(&self.url_cache),
             route,
+            retry_policy: self.retry_policy.clone(),
             #[cfg(test)]
             test_diarizer: self.test_diarizer.clone(),
             #[cfg(test)]
@@ -525,6 +536,7 @@ pub struct BoundRemote {
     /// Shared with the provider this view was bound from.
     url_cache: Arc<UrlCache>,
     route: Route,
+    retry_policy: client::SttRetryConfig,
     #[cfg(test)]
     test_diarizer: Option<TestDiarizer>,
     #[cfg(test)]
@@ -584,7 +596,7 @@ impl BoundRemote {
         decode: client::RemoteDecodeOptions,
         cancel: &CancellationToken,
     ) -> AppResult<client::VerboseJson> {
-        client::post_audio(
+        client::post_audio_with_retry(
             &self.client,
             base_url,
             &self.model,
@@ -593,6 +605,7 @@ impl BoundRemote {
             wav_bytes,
             language,
             decode,
+            &self.retry_policy,
             cancel,
         )
         .await
@@ -2975,5 +2988,34 @@ mod offline_tests {
             )
             .await
             .expect("retry decode options forwarded");
+    }
+
+    #[tokio::test]
+    async fn auto_retry_failed_false_disables_remote_stt_busy_retries() {
+        let server = MockServer::start().await;
+        Mock::given(method("POST"))
+            .and(path("/v1/audio/transcriptions"))
+            .respond_with(ResponseTemplate::new(503))
+            .expect(1)
+            .mount(&server)
+            .await;
+
+        let mut cfg = medical_core::types::settings::AppConfig::default();
+        cfg.auto_retry_failed = false;
+        let policy = crate::client::SttRetryConfig::from_app_config(&cfg);
+        assert!(policy.busy_max_wait.is_zero());
+
+        let provider = provider_at(&server.uri(), None).with_retry_policy(policy);
+        let bound = provider.bound().await;
+        let err = bound
+            .transcribe(
+                dummy_audio(),
+                SttConfig::default(),
+                CancellationToken::new(),
+            )
+            .await
+            .expect_err("503 must fail immediately when auto_retry_failed=false");
+        assert!(err.to_string().contains("503"), "got: {err}");
+        assert_eq!(server.received_requests().await.unwrap().len(), 1);
     }
 }

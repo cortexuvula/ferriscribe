@@ -15,6 +15,7 @@ tracing = { workspace = true }
 async-trait = { workspace = true }
 futures-core = { workspace = true }
 reqwest = { workspace = true }
+rand = { workspace = true }
 tokio-stream = "0.1"
 # Local STT
 whisper-rs = "0.16"

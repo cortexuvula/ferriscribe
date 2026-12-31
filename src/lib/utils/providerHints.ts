@@ -41,3 +41,23 @@ export function officeServedHint(provider: string): string {
     provider
   )} right now. Start it on the office machine (or pick a provider the office serves), then click Refresh.`;
 }
+
+/** Session-only guidance after a local provider reports contention. */
+export function providerConcurrencyHint(provider: string, paired = false): string {
+  const location = paired ? 'on the office server' : 'on this machine';
+  switch (provider.trim().toLowerCase()) {
+    case 'ollama':
+      return `In Ollama ${location}, set OLLAMA_NUM_PARALLEL to 2–4 and OLLAMA_MAX_LOADED_MODELS to at least 2 when using a separate OCR or translation model, so concurrent requests can run without serializing or swapping models. Allow enough memory for the loaded models.`;
+    case 'lmstudio':
+      return `In LM Studio server settings ${location}, enable concurrent request handling or increase parallel prediction slots. Keep a small model loaded for OCR or translation.`;
+    case 'omlx':
+      return `oMLX supports continuous batching natively. If requests still wait ${location}, check available memory or reduce context length.`;
+    default:
+      return `Check the local AI server's concurrent request settings and available memory ${location}. Keep a small model loaded for OCR or translation.`;
+  }
+}
+
+/** Always-visible setup guidance for Office Sharing hosts. */
+export function officeConcurrencyHint(): string {
+  return 'FerriScribe queues concurrent client requests automatically. For more parallel capacity on this office server, oMLX supports continuous batching; in Ollama, set OLLAMA_NUM_PARALLEL to 2–4 and OLLAMA_MAX_LOADED_MODELS to at least 2 for separate OCR or translation models, if memory allows.';
+}

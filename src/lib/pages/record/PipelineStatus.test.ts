@@ -96,6 +96,28 @@ describe('PipelineStatus.svelte live generation progress', () => {
 
   afterEach(cleanup);
 
+  it('renders busy transcription and SOAP waiting messages, then replaces them with live progress', async () => {
+    pipeline.launch('rec-waiting');
+    render(PipelineStatus, { props: makeProps() });
+    transcriptionStageHandler!({ payload: { recordingId: 'rec-waiting', stage: 'waiting' } });
+    await screen.findByText('Waiting for transcription server (busy)…');
+    transcriptionStageHandler!({ payload: { recordingId: 'rec-waiting', stage: 'transcribing' } });
+    await screen.findByText('Transcribing audio...');
+    expect(screen.queryByText('Waiting for transcription server (busy)…')).toBeNull();
+
+    pipelineProgressHandler!({ payload: { recording_id: 'rec-waiting', stage: 'generating_soap' } });
+    pipeline.setStatusText('rec-waiting', 'Waiting — AI server busy (retry 1)');
+    await screen.findByText('Waiting — AI server busy (retry 1)');
+    expect(screen.getByRole('button', { name: 'Cancel' })).toBeTruthy();
+    pipeline.setStatusText('rec-waiting', '');
+    await screen.findByText('Generating SOAP note...');
+    pipeline.setStatusText('rec-waiting', 'Waiting for AI server…');
+    await screen.findByText('Waiting for AI server…');
+    pipeline.setProgressStats('rec-waiting', { tokens: 40, elapsed_ms: 1000, tokens_per_second: 40 });
+    await screen.findByText('Generating… 40 tokens · 40.0 tok/s');
+    expect(screen.queryByText('Waiting for AI server…')).toBeNull();
+  });
+
   it('renders live streaming token/sec stats from pipeline.state.current.progress during generating_soap', async () => {
     pipeline.launch('rec-1');
     render(PipelineStatus, { props: makeProps() });

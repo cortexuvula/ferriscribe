@@ -435,8 +435,18 @@ fn push_bounded_history(session: &mut TranslationSession, entry: TranslationEntr
 /// Holds an [`InFlightGuard`] for the duration of the LLM call so
 /// clear/restart reject instead of racing the push (and panics/cancellations
 /// always release the counter).
+#[cfg(test)]
 async fn translate_and_record(
     state: &AppState,
+    speaker: Speaker,
+    original: &str,
+) -> AppResult<TranslationEntry> {
+    translate_and_record_with_app(state, None, speaker, original).await
+}
+
+async fn translate_and_record_with_app(
+    state: &AppState,
+    app: Option<&tauri::AppHandle>,
     speaker: Speaker,
     original: &str,
 ) -> AppResult<TranslationEntry> {
@@ -462,7 +472,7 @@ async fn translate_and_record(
     };
 
     translate_and_record_with_guard(
-        state, speaker, original, source, target, timestamp, _in_flight,
+        state, app, speaker, original, source, target, timestamp, _in_flight,
     )
     .await
 }
@@ -471,8 +481,10 @@ async fn translate_and_record(
 /// [`InFlightGuard`] and snapshotted `(source, target)` (e.g.
 /// `translation_capture_stop`, which spans drop → WAV → STT → LLM under one
 /// uninterrupted guard so clear/restart cannot race STT).
+#[allow(clippy::too_many_arguments)]
 async fn translate_and_record_with_guard(
     state: &AppState,
+    app: Option<&tauri::AppHandle>,
     speaker: Speaker,
     original: &str,
     source: String,
@@ -486,7 +498,7 @@ async fn translate_and_record_with_guard(
         "Nothing to translate — the text is empty",
     )?;
 
-    let translated = translate_utterance(state, original, &source, &target).await?;
+    let translated = translate_utterance(state, app, original, &source, &target).await?;
 
     let entry = {
         let mut translation = state.translation.lock().await;
@@ -523,6 +535,7 @@ async fn translate_and_record_with_guard(
 /// configured model, and run the translation.
 async fn translate_utterance(
     state: &AppState,
+    app: Option<&tauri::AppHandle>,
     original: &str,
     source: &str,
     target: &str,
@@ -542,11 +555,22 @@ async fn translate_utterance(
     .await?;
     let model = translation_model_from_config(&config);
     let translator = AiTranslationProvider::with_model(dispatch.provider, model.clone());
-    let translated = translator
-        .translate(original, Some(source), target)
-        .await?
-        .trim()
-        .to_string();
+    let app_for_wait = app.cloned();
+    let provider_for_wait = provider_name.clone();
+    let observer = Arc::new(move |_ev: medical_ai_providers::http_client::WaitEvent| {
+        crate::commands::generation::stream::emit_ai_server_busy(
+            app_for_wait.as_ref(),
+            &provider_for_wait,
+            "busy_retry",
+        );
+    });
+    let translated = medical_ai_providers::http_client::with_wait_observer(
+        observer,
+        translator.translate(original, Some(source), target),
+    )
+    .await?
+    .trim()
+    .to_string();
     if translated.is_empty() {
         return Err(AppError::translation(
             "The AI provider returned an empty translation".to_string(),
@@ -562,16 +586,17 @@ async fn translate_utterance(
 /// given speaker, bypassing audio capture entirely.
 #[tauri::command]
 #[instrument(
-    skip(state, text),
+    skip_all,
     name = "translation::text_utterance",
     fields(speaker = ?speaker, text_len = text.len())
 )]
 pub async fn translation_text_utterance(
+    app: tauri::AppHandle,
     state: tauri::State<'_, AppState>,
     speaker: Speaker,
     text: String,
 ) -> AppResult<TranslationEntry> {
-    translate_and_record(&state, speaker, &text).await
+    translate_and_record_with_app(&state, Some(&app), speaker, &text).await
 }
 
 // ─────────────────────────────────────────────────────────────────────────────
@@ -1308,6 +1333,7 @@ pub async fn translation_capture_stop(
     let _ = app.emit("translation-progress", "translating");
     let entry = translate_and_record_with_guard(
         &state,
+        Some(&app),
         speaker,
         &original,
         source_lang,

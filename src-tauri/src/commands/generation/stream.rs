@@ -4,11 +4,42 @@
 
 use std::sync::Arc;
 
+use medical_ai_providers::http_client::{WaitEvent, with_wait_observer};
 use medical_ai_providers::strip_leading_think_block;
 use medical_core::error::{AppError, AppResult};
 use medical_core::traits::AiProvider;
 use medical_core::types::{CompletionRequest, CompletionResponse, StreamChunk, UsageInfo};
+use tauri::Emitter;
 use tokio_util::sync::CancellationToken;
+
+/// Event name emitted whenever a local AI server exhibits busy contention
+/// (`429`/`503` retry, slow start, or header/first-chunk timeout).
+/// Carries ONLY static `provider` id + static `kind` — never PHI.
+pub(crate) const AI_SERVER_BUSY_EVENT: &str = "ai-server-busy";
+
+/// PHI-safe payload for [`AI_SERVER_BUSY_EVENT`].
+#[derive(Debug, Clone, serde::Serialize)]
+pub(crate) struct AiServerBusyPayload<'a> {
+    pub provider: &'a str,
+    pub kind: &'static str,
+}
+
+/// Emit a PHI-safe `"ai-server-busy"` event to the frontend.
+pub(crate) fn emit_ai_server_busy(
+    app: Option<&tauri::AppHandle>,
+    provider: &str,
+    kind: &'static str,
+) {
+    if let Some(app) = app {
+        let _ = app.emit(AI_SERVER_BUSY_EVENT, AiServerBusyPayload { provider, kind });
+    }
+}
+
+/// Delay before emitting the first `"waiting"` heartbeat when headers or the
+/// first chunk have not arrived yet.
+const SLOW_START_INITIAL: std::time::Duration = std::time::Duration::from_secs(5);
+/// Interval between subsequent `"waiting"` heartbeats until the first chunk arrives.
+const SLOW_START_INTERVAL: std::time::Duration = std::time::Duration::from_secs(15);
 
 /// No data from the model for this long once streaming has started → stalled.
 /// Reasoning deltas (`delta.reasoning_content`, `delta.reasoning`, and
@@ -37,7 +68,7 @@ const ESTIMATED_BYTES_PER_TOKEN: f64 = 4.0;
 /// Counts and durations only — never content (AGENTS.md PHI rule).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(super) struct CancellableStreamProgress {
-    /// `"thinking"` when the latest chunk was reasoning, else `"streaming"`.
+    /// `"waiting"`, `"thinking"`, or `"streaming"`.
     pub phase: &'static str,
     /// Estimated (or exact, once usage arrives) content/output tokens generated.
     pub tokens_generated: u64,
@@ -45,30 +76,61 @@ pub(super) struct CancellableStreamProgress {
     pub thinking_tokens: u64,
     /// Milliseconds elapsed since the stream started.
     pub elapsed_ms: u64,
+    /// Present only when `phase == "waiting"` during a `429`/`503` retry attempt.
+    pub wait_attempt: Option<u32>,
 }
 
 /// Drive a streamed completion with explicit cancellation support, enforcing
 /// the 600s first-chunk / 120s mid-stream idle timeouts. `on_progress` is
 /// invoked on phase transitions and at most every 500ms with count-only stats.
+#[cfg(test)]
 pub(super) async fn stream_to_completion_cancellable(
     provider: &Arc<dyn AiProvider>,
     cancel: &CancellationToken,
     mut on_progress: impl FnMut(CancellableStreamProgress),
     request: CompletionRequest,
 ) -> AppResult<(CompletionResponse, CancellableStreamProgress)> {
-    stream_with_timeouts_and_cancel(
+    stream_with_timeouts_and_cancel_and_busy(
         provider,
         cancel,
         &mut on_progress,
+        &mut |_| {},
         request,
         STREAM_FIRST_CHUNK_TIMEOUT,
         STREAM_IDLE_TIMEOUT,
+        SLOW_START_INITIAL,
+        SLOW_START_INTERVAL,
+    )
+    .await
+}
+
+/// Like [`stream_to_completion_cancellable`], also invoking `on_busy(kind)`
+/// (`"busy_retry"`, `"slow_start"`, `"header_timeout"`) so callers can emit
+/// PHI-safe `"ai-server-busy"` events.
+pub(super) async fn stream_to_completion_cancellable_with_busy(
+    provider: &Arc<dyn AiProvider>,
+    cancel: &CancellationToken,
+    mut on_progress: impl FnMut(CancellableStreamProgress),
+    mut on_busy: impl FnMut(&'static str),
+    request: CompletionRequest,
+) -> AppResult<(CompletionResponse, CancellableStreamProgress)> {
+    stream_with_timeouts_and_cancel_and_busy(
+        provider,
+        cancel,
+        &mut on_progress,
+        &mut on_busy,
+        request,
+        STREAM_FIRST_CHUNK_TIMEOUT,
+        STREAM_IDLE_TIMEOUT,
+        SLOW_START_INITIAL,
+        SLOW_START_INTERVAL,
     )
     .await
 }
 
 /// Testable cancellable streaming core with injectable first-chunk and
 /// mid-stream idle budgets.
+#[cfg(test)]
 pub(super) async fn stream_with_timeouts_and_cancel(
     provider: &Arc<dyn AiProvider>,
     cancel: &CancellationToken,
@@ -76,6 +138,32 @@ pub(super) async fn stream_with_timeouts_and_cancel(
     request: CompletionRequest,
     first_chunk_timeout: std::time::Duration,
     idle: std::time::Duration,
+) -> AppResult<(CompletionResponse, CancellableStreamProgress)> {
+    stream_with_timeouts_and_cancel_and_busy(
+        provider,
+        cancel,
+        on_progress,
+        &mut |_| {},
+        request,
+        first_chunk_timeout,
+        idle,
+        SLOW_START_INITIAL,
+        SLOW_START_INTERVAL,
+    )
+    .await
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(super) async fn stream_with_timeouts_and_cancel_and_busy(
+    provider: &Arc<dyn AiProvider>,
+    cancel: &CancellationToken,
+    on_progress: &mut impl FnMut(CancellableStreamProgress),
+    on_busy: &mut impl FnMut(&'static str),
+    mut request: CompletionRequest,
+    first_chunk_timeout: std::time::Duration,
+    idle: std::time::Duration,
+    slow_start_initial: std::time::Duration,
+    slow_start_interval: std::time::Duration,
 ) -> AppResult<(CompletionResponse, CancellableStreamProgress)> {
     use futures_util::StreamExt;
 
@@ -85,11 +173,70 @@ pub(super) async fn stream_with_timeouts_and_cancel(
 
     let model = request.model.clone();
     let started_at = std::time::Instant::now();
-    let mut stream = tokio::select! {
-        biased;
-        _ = cancel.cancelled() => return Err(AppError::Cancelled),
-        res = provider.complete_stream(request) => res?,
+    let first_chunk_deadline = started_at + first_chunk_timeout;
+    let first_chunk_deadline_tokio = tokio::time::Instant::now() + first_chunk_timeout;
+    if request.timeout.is_none() {
+        request.timeout = Some(first_chunk_timeout);
+    }
+
+    let (wait_tx, mut wait_rx) = tokio::sync::mpsc::unbounded_channel::<WaitEvent>();
+    let observer = Arc::new(move |ev: WaitEvent| {
+        let _ = wait_tx.send(ev);
+    });
+    let mut open_fut = Box::pin(with_wait_observer(
+        observer,
+        provider.complete_stream(request),
+    ));
+    let mut slow_timer = Box::pin(tokio::time::sleep(slow_start_initial));
+    let mut saw_busy_retry = false;
+
+    let mut stream = loop {
+        tokio::select! {
+            biased;
+            _ = cancel.cancelled() => return Err(AppError::Cancelled),
+            res = &mut open_fut => match res {
+                Ok(s) => break s,
+                Err(e) => {
+                    if e.to_string().contains("timed out") {
+                        on_busy("header_timeout");
+                    }
+                    return Err(e);
+                }
+            },
+            Some(ev) = wait_rx.recv() => {
+                let WaitEvent::BusyRetry { attempt, .. } = ev;
+                saw_busy_retry = true;
+                on_busy("busy_retry");
+                on_progress(CancellableStreamProgress {
+                    phase: "waiting",
+                    tokens_generated: 0,
+                    thinking_tokens: 0,
+                    elapsed_ms: started_at.elapsed().as_millis() as u64,
+                    wait_attempt: Some(attempt),
+                });
+                slow_timer.as_mut().reset(tokio::time::Instant::now() + slow_start_interval);
+            }
+            _ = &mut slow_timer => {
+                on_busy("slow_start");
+                on_progress(CancellableStreamProgress {
+                    phase: "waiting",
+                    tokens_generated: 0,
+                    thinking_tokens: 0,
+                    elapsed_ms: started_at.elapsed().as_millis() as u64,
+                    wait_attempt: None,
+                });
+                slow_timer.as_mut().reset(tokio::time::Instant::now() + slow_start_interval);
+            }
+            _ = tokio::time::sleep_until(first_chunk_deadline_tokio) => {
+                on_busy("header_timeout");
+                return Err(AppError::ai_provider(format!(
+                    "model did not start responding within {}s (still loading or processing prompt)",
+                    first_chunk_timeout.as_secs()
+                )));
+            }
+        }
     };
+    let _ = saw_busy_retry;
 
     let mut content = String::new();
     let mut usage = UsageInfo::default();
@@ -107,30 +254,58 @@ pub(super) async fn stream_with_timeouts_and_cancel(
             return Err(AppError::Cancelled);
         }
         let waiting_for_first = first_chunk_at.is_none();
-        let budget = if waiting_for_first {
-            first_chunk_timeout
-        } else {
-            idle
-        };
-        let chunk = tokio::select! {
-            biased;
-            _ = cancel.cancelled() => return Err(AppError::Cancelled),
-            next = tokio::time::timeout(budget, stream.next()) => match next {
-                Err(_) => {
-                    if waiting_for_first {
-                        return Err(AppError::ai_provider(format!(
-                            "model did not start responding within {}s (still loading or processing prompt)",
-                            budget.as_secs()
-                        )));
-                    }
+        let chunk = if waiting_for_first {
+            let remaining =
+                first_chunk_deadline.saturating_duration_since(std::time::Instant::now());
+            if remaining.is_zero() {
+                on_busy("header_timeout");
+                return Err(AppError::ai_provider(format!(
+                    "model did not start responding within {}s (still loading or processing prompt)",
+                    first_chunk_timeout.as_secs()
+                )));
+            }
+            tokio::select! {
+                biased;
+                _ = cancel.cancelled() => return Err(AppError::Cancelled),
+                next = stream.next() => match next {
+                    None => break,
+                    Some(result) => result?,
+                },
+                _ = &mut slow_timer => {
+                    on_busy("slow_start");
+                    on_progress(CancellableStreamProgress {
+                        phase: "waiting",
+                        tokens_generated: 0,
+                        thinking_tokens: 0,
+                        elapsed_ms: started_at.elapsed().as_millis() as u64,
+                        wait_attempt: None,
+                    });
+                    slow_timer.as_mut().reset(tokio::time::Instant::now() + slow_start_interval);
+                    continue;
+                }
+                _ = tokio::time::sleep_until(first_chunk_deadline_tokio) => {
+                    on_busy("header_timeout");
                     return Err(AppError::ai_provider(format!(
-                        "generation stalled — no data from the model for {}s",
-                        budget.as_secs()
+                        "model did not start responding within {}s (still loading or processing prompt)",
+                        first_chunk_timeout.as_secs()
                     )));
                 }
-                Ok(None) => break,
-                Ok(Some(result)) => result?,
-            },
+            }
+        } else {
+            tokio::select! {
+                biased;
+                _ = cancel.cancelled() => return Err(AppError::Cancelled),
+                next = tokio::time::timeout(idle, stream.next()) => match next {
+                    Err(_) => {
+                        return Err(AppError::ai_provider(format!(
+                            "generation stalled — no data from the model for {}s",
+                            idle.as_secs()
+                        )));
+                    }
+                    Ok(None) => break,
+                    Ok(Some(result)) => result?,
+                },
+            }
         };
 
         let now = std::time::Instant::now();
@@ -180,6 +355,7 @@ pub(super) async fn stream_with_timeouts_and_cancel(
                 tokens_generated,
                 thinking_tokens,
                 elapsed_ms: now.duration_since(started_at).as_millis() as u64,
+                wait_attempt: None,
             });
             last_emit = Some(now);
             last_emitted_phase = Some(current_phase);
@@ -191,6 +367,7 @@ pub(super) async fn stream_with_timeouts_and_cancel(
         tokens_generated: reported_tokens(est_content_tokens, exact_tokens),
         thinking_tokens: est_thinking_tokens.ceil() as u64,
         elapsed_ms: started_at.elapsed().as_millis() as u64,
+        wait_attempt: None,
     };
 
     Ok((
@@ -545,5 +722,165 @@ mod tests {
         );
         assert_eq!(final_stats.phase, "streaming");
         assert!(final_stats.thinking_tokens >= 10);
+    }
+
+    #[tokio::test]
+    async fn shared_first_chunk_deadline_bounds_header_plus_first_chunk_and_allows_continued_streaming()
+     {
+        use async_trait::async_trait;
+        use futures_util::Stream;
+        use medical_core::types::{ModelInfo, ToolCompletionResponse, ToolDef};
+
+        struct StagedDelayProvider {
+            header_delay: std::time::Duration,
+            first_chunk_delay: std::time::Duration,
+            second_chunk_delay: std::time::Duration,
+        }
+
+        #[async_trait]
+        impl AiProvider for StagedDelayProvider {
+            fn name(&self) -> &str {
+                "staged-delay"
+            }
+            async fn available_models(&self) -> AppResult<Vec<ModelInfo>> {
+                Ok(vec![])
+            }
+            async fn complete(&self, _req: CompletionRequest) -> AppResult<CompletionResponse> {
+                unreachable!()
+            }
+            async fn complete_stream(
+                &self,
+                _req: CompletionRequest,
+            ) -> AppResult<Box<dyn Stream<Item = AppResult<StreamChunk>> + Send + Unpin>>
+            {
+                tokio::time::sleep(self.header_delay).await;
+                let d1 = self.first_chunk_delay;
+                let d2 = self.second_chunk_delay;
+                let stream = async_stream::stream! {
+                    tokio::time::sleep(d1).await;
+                    yield Ok(StreamChunk::Delta { text: "first ".into() });
+                    tokio::time::sleep(d2).await;
+                    yield Ok(StreamChunk::Delta { text: "second".into() });
+                    yield Ok(StreamChunk::Done);
+                };
+                Ok(Box::new(Box::pin(stream)))
+            }
+            async fn complete_with_tools(
+                &self,
+                _req: CompletionRequest,
+                _tools: Vec<ToolDef>,
+            ) -> AppResult<ToolCompletionResponse> {
+                unreachable!()
+            }
+        }
+
+        let budget = std::time::Duration::from_millis(200);
+        let idle = std::time::Duration::from_millis(400);
+        let cancel = CancellationToken::new();
+
+        // 1. Header (120ms) + first chunk (120ms) = 240ms > 200ms shared budget -> must fail
+        // even though each phase individually fits inside 200ms.
+        let p_exceed: Arc<dyn AiProvider> = Arc::new(StagedDelayProvider {
+            header_delay: std::time::Duration::from_millis(120),
+            first_chunk_delay: std::time::Duration::from_millis(120),
+            second_chunk_delay: std::time::Duration::from_millis(10),
+        });
+        let err =
+            stream_with_timeouts_and_cancel(&p_exceed, &cancel, &mut |_| {}, req(), budget, idle)
+                .await
+                .expect_err("combined header + first-chunk delay exceeding budget must time out");
+        assert!(
+            err.to_string().contains("did not start responding"),
+            "unexpected error: {err}"
+        );
+
+        // 2. Header (60ms) + first chunk (60ms) = 120ms < 200ms, followed by a 160ms
+        // active-streaming delta (total 280ms > 200ms first-chunk budget) -> must succeed.
+        let p_within: Arc<dyn AiProvider> = Arc::new(StagedDelayProvider {
+            header_delay: std::time::Duration::from_millis(60),
+            first_chunk_delay: std::time::Duration::from_millis(60),
+            second_chunk_delay: std::time::Duration::from_millis(160),
+        });
+        let (resp, _) =
+            stream_with_timeouts_and_cancel(&p_within, &cancel, &mut |_| {}, req(), budget, idle)
+                .await
+                .expect(
+                    "header + first chunk within budget must allow continued streaming past budget",
+                );
+        assert_eq!(resp.content, "first second");
+    }
+
+    #[tokio::test]
+    async fn emits_waiting_and_busy_signals_during_503_retries_and_slow_starts() {
+        use medical_ai_providers::http_client::RetryConfig;
+        use medical_ai_providers::ollama::OllamaProvider;
+        use wiremock::matchers::{method, path};
+        use wiremock::{Mock, MockServer, ResponseTemplate};
+
+        let server = MockServer::start().await;
+        Mock::given(method("POST"))
+            .and(path("/v1/chat/completions"))
+            .respond_with(ResponseTemplate::new(503).insert_header("retry-after", "0"))
+            .up_to_n_times(2)
+            .mount(&server)
+            .await;
+        let sse = "data: {\"choices\":[{\"delta\":{\"content\":\"OK\"}}]}\n\ndata: [DONE]\n\n";
+        Mock::given(method("POST"))
+            .and(path("/v1/chat/completions"))
+            .respond_with(
+                ResponseTemplate::new(200)
+                    .set_delay(std::time::Duration::from_millis(80))
+                    .insert_header("content-type", "text/event-stream")
+                    .set_body_string(sse),
+            )
+            .mount(&server)
+            .await;
+
+        let policy = RetryConfig {
+            max_retries: 2,
+            initial_delay: std::time::Duration::from_millis(15),
+            backoff_factor: 2.0,
+            max_delay: std::time::Duration::from_millis(50),
+            busy_max_wait: std::time::Duration::from_secs(2),
+            busy_initial_delay: std::time::Duration::from_millis(15),
+            busy_max_delay: std::time::Duration::from_millis(40),
+            busy_retry_after_cap: std::time::Duration::from_millis(40),
+        };
+        let p: Arc<dyn AiProvider> = Arc::new(
+            OllamaProvider::new(Some(&server.uri()), false, None, policy).expect("ollama"),
+        );
+
+        let cancel = CancellationToken::new();
+        let mut updates = Vec::new();
+        let mut busy_kinds = Vec::new();
+        let (resp, _) = stream_with_timeouts_and_cancel_and_busy(
+            &p,
+            &cancel,
+            &mut |u| updates.push(u),
+            &mut |k| busy_kinds.push(k),
+            req(),
+            std::time::Duration::from_secs(3),
+            std::time::Duration::from_secs(3),
+            std::time::Duration::from_millis(30),
+            std::time::Duration::from_millis(30),
+        )
+        .await
+        .expect("must recover after busy retries and slow start");
+
+        assert_eq!(resp.content, "OK");
+        assert!(
+            updates
+                .iter()
+                .any(|u| u.phase == "waiting" && u.wait_attempt == Some(1)),
+            "must emit waiting phase with retry attempt: {updates:?}"
+        );
+        assert!(
+            busy_kinds.contains(&"busy_retry"),
+            "must emit busy_retry signal: {busy_kinds:?}"
+        );
+        assert!(
+            busy_kinds.contains(&"slow_start"),
+            "must emit slow_start signal on delayed response: {busy_kinds:?}"
+        );
     }
 }

@@ -340,9 +340,21 @@ async fn capture_ocr_inner(
     // provider stack as document OCR, and runs the shared echo cleaner
     // (`clean_ocr_text`) on the response before returning. No new network
     // surface.
-    let text = medical_processing::ocr::ocr_image_bytes(&png, "png", &ocr_model, &provider)
-        .await
-        .map_err(|e| AppError::Other(format!("OCR failed: {e}")))?;
+    let provider_name = provider.name().to_string();
+    let app_for_wait = app.clone();
+    let observer = std::sync::Arc::new(move |_ev: medical_ai_providers::http_client::WaitEvent| {
+        crate::commands::generation::stream::emit_ai_server_busy(
+            Some(&app_for_wait),
+            &provider_name,
+            "busy_retry",
+        );
+    });
+    let text = medical_ai_providers::http_client::with_wait_observer(
+        observer,
+        medical_processing::ocr::ocr_image_bytes(&png, "png", &ocr_model, &provider),
+    )
+    .await
+    .map_err(|e| AppError::Other(format!("OCR failed: {e}")))?;
 
     if text.is_empty() {
         return Ok(CaptureOcrOutcome {

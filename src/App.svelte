@@ -6,6 +6,7 @@
   import { icd9 as icd9Store } from './lib/stores/icd9.svelte';
   import { theme } from './lib/stores/theme.svelte';
   import { generation } from './lib/stores/generation.svelte';
+  import { providerBusy, type BusyKind } from './lib/stores/providerBusy.svelte';
   import type { GenerationProgressStats } from './lib/types';
   import { updater } from './lib/stores/updater.svelte';
   import { invoke } from '@tauri-apps/api/core';
@@ -235,6 +236,7 @@
   let userDictSyncTimer: ReturnType<typeof setTimeout> | null = null;
 
   let progressUnlisten: UnlistenFn | null = null;
+  let providerBusyUnlisten: UnlistenFn | null = null;
   let pipelineCompleteUnlisten: UnlistenFn | null = null;
   let pipelineFailedUnlisten: UnlistenFn | null = null;
   let contentChangedUnlisten: UnlistenFn | null = null;
@@ -285,6 +287,8 @@
     }
     progressUnlisten?.();
     progressUnlisten = null;
+    providerBusyUnlisten?.();
+    providerBusyUnlisten = null;
     pipeline.destroy();
     pipelineCompleteUnlisten?.();
     pipelineCompleteUnlisten = null;
@@ -419,33 +423,62 @@
     // Register all independent event listeners and subsystem init concurrently
     // instead of chaining them in a startup waterfall.
     await Promise.allSettled([
+      register(
+        listen<{ provider: string; kind: BusyKind }>('ai-server-busy', (event) => {
+          if (isStale()) return;
+          providerBusy.recordBusy(event.payload.provider, event.payload.kind);
+        }),
+        (u) => {
+          providerBusyUnlisten = u;
+        },
+      ),
       // Listen for generation progress events globally so state persists across tab switches.
       register(
         listen<{
-          type: string;
+          type?: string;
+          doc_type?: string;
           status: string;
           recording_id: string;
           progress?: GenerationProgressStats;
+          tokens_generated?: number;
+          thinking_tokens?: number;
+          elapsed_ms?: number;
         }>('generation-progress', (event) => {
-          const { type, status, recording_id, progress } = event.payload;
-          const liveStats = status === 'generating' && progress ? progress : null;
+          if (isStale()) return;
+          const { status, recording_id, progress, tokens_generated, elapsed_ms } = event.payload;
+          // Rust currently serializes doc_type as "type" and nests stats.
+          const type = event.payload.doc_type ?? event.payload.type;
+          const normalizedStatus = status.trim();
+          const waiting = normalizedStatus.toLowerCase().startsWith('waiting');
+          const waitingText = waiting
+            ? normalizedStatus.charAt(0).toUpperCase() + normalizedStatus.slice(1)
+            : null;
+          const streaming = ['generating', 'streaming'].includes(normalizedStatus.toLowerCase());
+          const liveStats = streaming
+            ? progress ?? (tokens_generated && elapsed_ms && elapsed_ms > 0
+              ? { tokens: tokens_generated, elapsed_ms, tokens_per_second: tokens_generated / (elapsed_ms / 1000) }
+              : null)
+            : null;
 
           // Route SOAP streaming progress to an active pipeline run for this recording
           // (pipeline.launch never sets generation.state.generating). Non-SOAP events
           // and unrelated recordings are ignored so standalone GenerateTab runs cannot
           // cross-contaminate pipeline state.
-          if (type === 'soap' && pipeline.isActive(recording_id)) {
+          if (pipeline.isActive(recording_id) && (type === 'soap' ||
+            (!type && pipeline.state.active[recording_id]?.stage === 'generating_soap'))) {
             pipeline.setProgressStats(recording_id, liveStats);
+            pipeline.setStatusText(recording_id, waitingText);
           }
 
           // Keep standalone GenerateTab routing strictly filtered by generatingRecordingId.
           if (generation.state.generating === null) return;
           if (recording_id !== generation.state.generatingRecordingId) return;
+          const docType = type ?? generation.state.generating;
           const prettyType =
-            type === 'peer_discussion'
+            docType === 'peer_discussion'
               ? 'Peer discussion'
-              : type.charAt(0).toUpperCase() + type.slice(1);
-          generation.setProgress(`${prettyType}: ${status}`);
+              : docType.charAt(0).toUpperCase() + docType.slice(1);
+          generation.setProgress(waitingText ?? `${prettyType}: ${status}`);
           generation.setProgressStats(liveStats);
         }),
         (u) => {

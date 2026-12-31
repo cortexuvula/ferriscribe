@@ -83,6 +83,7 @@
 
   function transcriptionStageLabel(subStage: string | null | undefined): string {
     switch (subStage) {
+      case 'waiting': return 'Waiting for transcription server (busy)…';
       case 'loading': return 'Loading speech model...';
       case 'transcribing': return 'Transcribing audio...';
       case 'diarizing': return 'Identifying speakers...';
@@ -168,7 +169,9 @@
     </div>
 
     <p class="pipeline-label">
-      {stageLabel(pipeline.state.current.stage, pipeline.state.current.transcriptionStage)}
+      {pipeline.state.current.stage === 'generating_soap' && pipeline.state.current.progress === null
+        ? pipeline.state.current.statusText || 'Generating SOAP note...'
+        : stageLabel(pipeline.state.current.stage, pipeline.state.current.transcriptionStage)}
     </p>
 
     {#if pipeline.state.current.stage === 'generating_soap' && pipeline.state.current.progress}

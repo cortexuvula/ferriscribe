@@ -37,6 +37,27 @@ function props(): ComponentProps<typeof GenerateControls> {
 }
 
 describe('Generation Configure → Operate composition', () => {
+  it('shows waiting progress on the matching document and replaces it with streaming stats', async () => {
+    const p = props();
+    p.generationState.generating = 'soap';
+    p.generationState.generatingRecordingId = recording.id;
+    p.generationState.progressStatus = 'Waiting — AI server busy (retry 1)';
+    const { rerender } = render(GenerateControls, p);
+    const row = screen.getByRole('article', { name: 'SOAP note' });
+    expect(within(row).getByRole('status').textContent).toContain('Waiting — AI server busy (retry 1)');
+    expect(screen.getByRole('button', { name: 'Cancel SOAP note generation' })).toBeTruthy();
+
+    p.generationState = { ...p.generationState, progressStatus: 'Soap: generating', progress: { tokens: 12, elapsed_ms: 1000, tokens_per_second: 12 } };
+    await rerender(p);
+    expect(within(row).getByRole('status').textContent).toContain('Generating… 12 tokens');
+    expect(screen.queryByText(/Waiting — AI server busy/)).toBeNull();
+
+    p.generationState = { ...p.generationState, progress: null, progressStatus: 'Waiting for AI server…' };
+    p.recording = { ...recording, id: 'other-recording' };
+    await rerender(p);
+    expect(screen.queryByText('Waiting for AI server…')).toBeNull();
+  });
+
   it('keeps completed documents together with type-specific preview and actions; never guesses freshness', async () => {
     const p = props();
     p.recording = { ...recording, soap_note: 'Synthetic SOAP', referral: 'Synthetic referral', letter: 'Synthetic letter', peer_discussion: 'Synthetic discussion' };

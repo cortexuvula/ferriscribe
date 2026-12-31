@@ -1192,9 +1192,11 @@ pub fn init_stt_providers_with_keys(
                 whisper_ep,
             ) {
                 Ok(p) => {
-                    // The engine preference is read at build time, so every
-                    // settings-driven rebuild picks up a changed choice.
-                    let arc = Arc::new(p.with_engine(engine));
+                    // The engine preference and retry policy are read at build
+                    // time, so every settings-driven rebuild picks up changes.
+                    let retry_policy =
+                        medical_stt_providers::client::SttRetryConfig::from_app_config(config);
+                    let arc = Arc::new(p.with_engine(engine).with_retry_policy(retry_policy));
                     SttProviderHandles {
                         provider: Some(Arc::clone(&arc) as Arc<dyn SttProvider + Send + Sync>),
                         remote: Some(arc),

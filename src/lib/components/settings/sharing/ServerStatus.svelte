@@ -6,6 +6,8 @@
   import { renameClient } from '../../../api/sharing';
   import { confirmDialog } from '../../../stores/confirm.svelte';
   import { formatError } from '../../../types/errors';
+  import { officeConcurrencyHint } from '../../../utils/providerHints';
+  import Callout from '../Callout.svelte';
 
   type Props = {
     onstopped?: () => void;
@@ -258,6 +260,10 @@
     {/each}
   </div>
 
+  <div class="concurrency-hint">
+    <Callout kind="info" role="note">{officeConcurrencyHint()}</Callout>
+  </div>
+
   <div class="grid">
     <div>
       <h4>Pairing</h4>
@@ -327,6 +333,7 @@
 </section>
 
 <style>
+  .concurrency-hint { margin-top: 0.75rem; overflow-wrap: anywhere; }
   .grid { display: grid; grid-template-columns: 1fr 1fr; gap: 2rem; }
   .clients { list-style: none; padding: 0; }
   .clients li {

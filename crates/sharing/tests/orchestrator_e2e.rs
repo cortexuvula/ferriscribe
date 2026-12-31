@@ -95,6 +95,8 @@ async fn pair_and_proxy_round_trip() {
             synthetic_models: None,
             stt_engine: None,
             stt_router: None,
+            max_concurrent: None,
+            max_queue_depth: None,
         },
         store.clone(),
     )
@@ -117,6 +119,8 @@ async fn pair_and_proxy_round_trip() {
             stt_engine: Some("whisper".into()),
             synthetic_models: Some(vec!["large-v3-turbo".to_string()]),
             stt_router: None,
+            max_concurrent: None,
+            max_queue_depth: None,
         },
         store.clone(),
     )

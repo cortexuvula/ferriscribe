@@ -398,6 +398,44 @@ describe('pipeline live generation progress stats', () => {
   const sampleStats = { tokens: 128, elapsed_ms: 4000, tokens_per_second: 32.0 };
   const updatedStats = { tokens: 256, elapsed_ms: 6000, tokens_per_second: 42.7 };
 
+  it('scopes waiting text to SOAP pipelines and clears it when stats arrive', () => {
+    pipeline.launch('rec-1');
+    pipeline.setStatusText('rec-1', 'Waiting for local AI server…');
+    expect(pipeline.state.current?.statusText).toBeFalsy();
+    pipeline.setStatusText('missing', 'Waiting for local AI server…');
+    expect(pipeline.state.active.missing).toBeUndefined();
+
+    capturedHandler!({ payload: { recording_id: 'rec-1', stage: 'generating_soap' } });
+    pipeline.setStatusText('rec-1', 'Waiting for local AI server…');
+    expect(pipeline.state.current?.statusText).toBe('Waiting for local AI server…');
+    pipeline.setProgressStats('rec-1', null);
+    expect(pipeline.state.current?.statusText).toBe('Waiting for local AI server…');
+    pipeline.setProgressStats('rec-1', sampleStats);
+    expect(pipeline.state.current?.statusText).toBeNull();
+    expect(pipeline.state.active['rec-1'].statusText).toBeNull();
+
+    pipeline.launch('rec-2');
+    pipeline.setStatusText('rec-1', 'Waiting again…');
+    expect(pipeline.state.active['rec-1'].statusText).toBe('Waiting again…');
+    expect(pipeline.state.current?.recordingId).toBe('rec-2');
+    expect(pipeline.state.current?.statusText).toBeFalsy();
+    pipeline.setStatusText('rec-1', null);
+    expect(pipeline.state.active['rec-1'].statusText).toBeNull();
+  });
+
+  it.each(['transcribing', 'completed', 'cancelled', 'failed', 'draft_retained', 'preservation_failed'])(
+    'clears waiting text on transition to %s and ignores late waiting events',
+    (stage) => {
+      pipeline.launch('rec-1');
+      capturedHandler!({ payload: { recording_id: 'rec-1', stage: 'generating_soap' } });
+      pipeline.setStatusText('rec-1', 'Waiting for local AI server…');
+      capturedHandler!({ payload: { recording_id: 'rec-1', stage } });
+      expect(pipeline.state.current?.statusText).toBeNull();
+      pipeline.setStatusText('rec-1', 'Stale wait');
+      expect(pipeline.state.active['rec-1'].statusText).toBeNull();
+    },
+  );
+
   it('tracks live progress for an active recording in generating_soap and ignores unrelated recordings', () => {
     pipeline.launch('rec-1');
     expect(pipeline.state.current?.progress).toBeNull();

@@ -1,6 +1,6 @@
 // @vitest-environment jsdom
 import { cleanup, render, screen, fireEvent, waitFor } from '@testing-library/svelte';
-import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
+import { afterEach, beforeAll, beforeEach, describe, expect, it, vi } from 'vitest';
 
 const mockInvoke = vi.fn();
 const mockListen = vi.fn();
@@ -23,6 +23,54 @@ vi.mock('qrcode', () => ({
 }));
 
 import ServerStatus from './ServerStatus.svelte';
+
+describe('ServerStatus concurrency guidance with only Tauri IPC mocked', () => {
+  let ui: typeof import('@testing-library/svelte/pure');
+  let Component: typeof ServerStatus;
+
+  beforeAll(async () => {
+    vi.resetModules();
+    vi.doUnmock('../../../stores/confirm.svelte');
+    vi.doUnmock('../../../api/sharing');
+    vi.doUnmock('qrcode');
+    ui = await import('@testing-library/svelte/pure');
+    ({ default: Component } = await import('./ServerStatus.svelte'));
+  });
+
+  afterEach(() => ui.cleanup());
+
+  it('shows actionable static office-server guidance without patient content', async () => {
+    const privateContent = ['SYNTHETIC-PATIENT-U7', 'SYNTHETIC-TRANSCRIPT-U7', 'SYNTHETIC-SOAP-U7'];
+    mockListen.mockResolvedValue(() => {});
+    mockInvoke.mockImplementation(async (command: string) => {
+      if (command === 'sharing_status') {
+        return {
+          ...okStatus,
+          patient: privateContent[0],
+          transcript: privateContent[1],
+          soap_note: privateContent[2],
+        };
+      }
+      if (command === 'list_paired_clients') return [];
+      if (command === 'pairing_qr') return '';
+      throw new Error(`Unexpected IPC command: ${command}`);
+    });
+
+    const { container } = ui.render(Component);
+    expect(ui.screen.getByRole('heading', { name: 'This machine is the office server' })).toBeTruthy();
+    const hint = ui.screen.getByRole('note');
+    expect(hint.classList.contains('info')).toBe(true);
+    expect(hint.textContent).toContain('FerriScribe queues concurrent client requests automatically');
+    expect(hint.textContent).toContain('oMLX supports continuous batching');
+    expect(hint.textContent).toContain('OLLAMA_NUM_PARALLEL');
+    expect(hint.textContent).toContain('OLLAMA_MAX_LOADED_MODELS');
+    expect(hint.textContent).toContain('2–4');
+    expect(hint.textContent).toContain('at least 2');
+    expect(hint.closest('details')).toBeNull();
+    await ui.waitFor(() => expect(mockInvoke).toHaveBeenCalledWith('pairing_qr'));
+    for (const text of privateContent) expect(container.textContent).not.toContain(text);
+  });
+});
 
 const okStatus = {
   enabled: true,

@@ -775,7 +775,7 @@ pub(crate) async fn preflight_ai_dispatch(
     if is_loopback_origin_host(&host) {
         return Ok(());
     }
-    medical_core::preflight::probe_endpoint_with_policy(
+    medical_core::preflight::probe_endpoint_for_command(
         ServiceKind::AiProvider,
         bound.display_name(),
         &origin,
@@ -1880,6 +1880,79 @@ pub(crate) mod tests {
         assert_eq!(
             super::extract_origin_host("http://[::1]:11434").unwrap(),
             "[::1]"
+        );
+    }
+
+    #[tokio::test]
+    async fn preflight_ai_dispatch_proceeds_on_post_connect_response_timeout_and_fails_on_closed_port()
+     {
+        use crate::commands::generation::test_helpers::build_test_state_with_recording;
+        use medical_ai_providers::http_client::RetryConfig;
+        use medical_ai_providers::ollama::OllamaProvider;
+        use medical_core::error::OfflineReason;
+        use medical_core::preflight::CommandKind;
+        use medical_core::types::settings::AppConfig;
+        use std::sync::Arc;
+        use wiremock::matchers::{method, path};
+        use wiremock::{Mock, MockServer, ResponseTemplate};
+
+        let server = MockServer::start().await;
+        Mock::given(method("GET"))
+            .and(path("/api/tags"))
+            .respond_with(ResponseTemplate::new(200).set_delay(std::time::Duration::from_secs(7)))
+            .mount(&server)
+            .await;
+
+        let port = server.address().port();
+        let cfg = AppConfig {
+            ai_provider: "ollama".into(),
+            ollama_host: "localhost.".into(),
+            ollama_port: port,
+            ..Default::default()
+        };
+        let (state, _) = build_test_state_with_recording(cfg.clone(), "synthetic").await;
+        let url = format!("http://localhost.:{port}");
+        let provider = OllamaProvider::new(Some(&url), false, None, RetryConfig::default())
+            .expect("build ollama provider");
+        let bound = provider.bound().await;
+        let dispatch = super::AiDispatch {
+            provider: Arc::new(provider),
+            bound: Some(bound),
+        };
+
+        let res =
+            super::preflight_ai_dispatch(&state, CommandKind::GenerateSoap, &cfg, &dispatch).await;
+        assert!(
+            res.is_ok(),
+            "preflight_ai_dispatch must proceed on post-connect response timeout; got {res:?}"
+        );
+
+        // Closed port on a non-loopback-skipped host still fails immediately with ConnectionRefused.
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let closed_port = listener.local_addr().unwrap().port();
+        drop(listener);
+        let closed_url = format!("http://localhost.:{closed_port}");
+        let closed_provider =
+            OllamaProvider::new(Some(&closed_url), false, None, RetryConfig::default())
+                .expect("build closed ollama provider");
+        let closed_bound = closed_provider.bound().await;
+        let closed_dispatch = super::AiDispatch {
+            provider: Arc::new(closed_provider),
+            bound: Some(closed_bound),
+        };
+        let err =
+            super::preflight_ai_dispatch(&state, CommandKind::GenerateSoap, &cfg, &closed_dispatch)
+                .await
+                .expect_err("closed port must fail preflight_ai_dispatch");
+        assert!(
+            matches!(
+                err,
+                AppError::EndpointOffline {
+                    reason: OfflineReason::ConnectionRefused,
+                    ..
+                }
+            ),
+            "expected ConnectionRefused, got {err:?}"
         );
     }
 }

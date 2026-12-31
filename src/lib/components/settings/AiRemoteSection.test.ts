@@ -1,6 +1,6 @@
 // @vitest-environment jsdom
 import { render, screen, fireEvent, waitFor, cleanup, within } from '@testing-library/svelte';
-import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
+import { afterEach, beforeAll, beforeEach, describe, expect, it, vi } from 'vitest';
 import type { RemoteAiCapabilities } from '../../api/sharing';
 import type { ModelInfo } from '../../api/chat';
 
@@ -524,5 +524,122 @@ describe('AiRemoteSection', () => {
     await fireEvent.change(providerSelect, { target: { value: 'lmstudio' } });
     await waitFor(() => expect(mockUpdateField).toHaveBeenCalledWith('ai_model', 'my-custom-lm'));
     expect(mockUsePairedAiProvider).not.toHaveBeenCalled();
+  });
+});
+
+describe('AiRemoteSection concurrency hints with only Tauri IPC mocked', () => {
+  let ui: typeof import('@testing-library/svelte/pure');
+  let Component: typeof AiRemoteSection;
+  let settings: typeof import('../../stores/settings.svelte').settings;
+  let providerBusy: typeof import('../../stores/providerBusy.svelte').providerBusy;
+  let remote: typeof remoteAi;
+  let defaults: typeof settings.state;
+  const ipc = vi.fn();
+  let caps: RemoteAiCapabilities;
+  const privateContent = ['SYNTHETIC-PATIENT-U7', 'SYNTHETIC-TRANSCRIPT-U7', 'SYNTHETIC-SOAP-U7'];
+
+  beforeAll(async () => {
+    // Keep the older interaction tests' mocks isolated. This module graph uses
+    // real settings, API wrappers, hint helpers, busy store, and child components.
+    vi.resetModules();
+    vi.doUnmock('../../stores/settings.svelte');
+    vi.doUnmock('../../api/sharing');
+    vi.doUnmock('../../api/chat');
+    vi.doUnmock('../../api/settings');
+    vi.doMock('@tauri-apps/api/core', () => ({ invoke: ipc }));
+    ui = await import('@testing-library/svelte/pure');
+    ({ default: Component } = await import('./AiRemoteSection.svelte'));
+    ({ settings } = await import('../../stores/settings.svelte'));
+    ({ providerBusy } = await import('../../stores/providerBusy.svelte'));
+    ({ remoteAi: remote } = await import('../../stores/remoteAi.svelte'));
+    defaults = { ...settings.state };
+  });
+
+  beforeEach(() => {
+    providerBusy.reset();
+    remote.reset();
+    settings.applyCommitted({ ...defaults, ai_model: 'general-model' });
+    caps = makePairedCapabilities();
+    ipc.mockReset();
+    ipc.mockImplementation(async (command: string) => {
+      switch (command) {
+        case 'get_remote_ai_capabilities':
+          return {
+            ...caps,
+            patient: privateContent[0],
+            transcript: privateContent[1],
+            soap_note: privateContent[2],
+          };
+        case 'get_api_key':
+          return null;
+        case 'list_models':
+          return [{ id: 'general-model', name: 'general-model', provider: settings.state.ai_provider }];
+        default:
+          throw new Error(`Unexpected IPC command: ${command}`);
+      }
+    });
+  });
+
+  afterEach(() => {
+    ui.cleanup();
+    providerBusy.reset();
+    remote.reset();
+  });
+
+  it.each([
+    { provider: 'ollama', paired: false, copy: ['OLLAMA_NUM_PARALLEL', '2–4', 'OLLAMA_MAX_LOADED_MODELS', 'at least 2', 'OCR or translation'] },
+    { provider: 'ollama', paired: true, copy: ['OLLAMA_NUM_PARALLEL', 'OLLAMA_MAX_LOADED_MODELS'] },
+    { provider: 'lmstudio', paired: false, copy: ['LM Studio server settings', 'concurrent request handling', 'parallel prediction slots', 'small model loaded'] },
+    { provider: 'lmstudio', paired: true, copy: ['LM Studio server settings', 'parallel prediction slots'] },
+    { provider: 'omlx', paired: false, copy: ['oMLX', 'continuous batching', 'available memory', 'reduce context length'] },
+    { provider: 'omlx', paired: true, copy: ['oMLX', 'continuous batching', 'available memory'] },
+    { provider: ' OLLAMA ', paired: false, copy: ['OLLAMA_NUM_PARALLEL', 'OLLAMA_MAX_LOADED_MODELS'] },
+    { provider: 'future-provider', paired: true, copy: ['concurrent request settings', 'available memory'] },
+  ])('shows and dismisses PHI-free hints for $provider (paired=$paired)', async ({ provider, paired, copy }) => {
+    settings.applyCommitted({ ...defaults, ai_provider: provider, ai_model: 'general-model' });
+    caps = makePairedCapabilities({
+      paired,
+      active_uses_paired_server: paired,
+      uses_paired_server: paired,
+      active_provider: provider === 'ollama' || provider === 'lmstudio' || provider === 'omlx'
+        ? provider
+        : '',
+      default_model: 'general-model',
+      providers: [],
+      ocr: { available: false, configured_on_server: false },
+    });
+
+    const { container } = ui.render(Component);
+    await ui.screen.findByLabelText('AI Provider');
+    expect(providerBusy.hasHint(provider)).toBe(false);
+    expect(ui.screen.queryByRole('button', { name: 'Dismiss' })).toBeNull();
+    expect(container.querySelector('.callout.info')).toBeNull();
+
+    // A different provider's busy event must not trigger the active provider's hint.
+    providerBusy.recordBusy('unselected-provider', 'busy_retry');
+    await ui.waitFor(() => expect(ui.screen.queryByRole('button', { name: 'Dismiss' })).toBeNull());
+
+    providerBusy.recordBusy(provider, 'busy_retry');
+    const dismiss = await ui.screen.findByRole('button', { name: 'Dismiss' });
+    const callout = dismiss.closest('[role="status"]')!;
+    expect(callout.classList.contains('info')).toBe(true);
+    expect(callout.closest('details')).toBeNull();
+    for (const text of copy) expect(callout.textContent).toContain(text);
+    expect(callout.textContent).toContain(paired ? 'on the office server' : 'on this machine');
+    expect(callout.textContent).not.toContain(paired ? 'on this machine' : 'on the office server');
+    for (const text of privateContent) expect(container.textContent).not.toContain(text);
+
+    await ui.fireEvent.click(dismiss);
+    expect(providerBusy.hasHint(provider)).toBe(false);
+    expect(ui.screen.queryByRole('button', { name: 'Dismiss' })).toBeNull();
+    providerBusy.recordBusy(provider, 'slow_start');
+    await ui.waitFor(() => {
+      expect(providerBusy.hasHint(provider)).toBe(false);
+      expect(ui.screen.queryByRole('button', { name: 'Dismiss' })).toBeNull();
+    });
+    ui.cleanup();
+    ui.render(Component);
+    await ui.screen.findByLabelText('AI Provider');
+    expect(ui.screen.queryByRole('button', { name: 'Dismiss' })).toBeNull();
   });
 });
