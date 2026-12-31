@@ -9,6 +9,33 @@ library crates version independently and are not bumped with app releases.
 Releases before 0.86.0 were recorded only as version-bump commits (e.g.
 `chore(release): vX.Y.Z`) — see `git log --oneline --grep='release' --grep='bump version'`.
 
+## [0.98.0] — 2026-12-31 — Office Sharing pinned TLS, real-time sync & Mobile API hardening
+
+Encrypts Office Sharing LAN and Tailscale traffic with pinned self-signed HTTPS
+by default, hardens real-time sync delivery and device revocation teardown,
+exposes custom dictionary sync in Settings, and closes security and atomicity
+gaps in the Mobile API and content-sync paths (#225):
+
+### Security
+- **Default-on pinned self-signed TLS across Office Sharing (`crates/core/src/{tls_pin,types/endpoint}.rs`, `crates/sharing/src/{tls,mdns,orchestrator}.rs`, `crates/{ai-providers,stt-providers,rag}/`, `src-tauri/src/{office_api_client,commands/sharing/*,commands/providers,commands/chat_docs/embeddings}.rs`):**
+  Enabled pinned self-signed TLS (`app_data/tls`) by default on Office Server listeners (retaining `FERRISCRIBE_OFFICE_TLS=0`/`false` as an emergency plaintext opt-out and legacy HTTP client fallback when no fingerprint is stored). Consolidated certificate-pinning and leaf-capture primitives in `medical_core::tls_pin`, advertised `tf=<sha256:...>` in mDNS TXT records (rejecting malformed pins rather than downgrading), verified leaf certificates against `/info.tls_fingerprint` during Tailscale discovery (refusing plaintext fallback after HTTPS identity rejection), and wired pinned HTTPS across pairing, `OfficeApiClient` (JSON + SSE), AI/STT proxies, embeddings, health probes, `backfill_tailscale`, and pair-time provider probes.
+- **Immediate SSE teardown on device revocation & unpair (`crates/sharing/src/token_store.rs`, `src-tauri/src/sharing_vocab_api/{content_sync,condition_chips,user_dictionary,mobile}.rs`, `src-tauri/src/commands/{sharing/pairing,sse_sync}.rs`):**
+  Added live revocation broadcasting to `TokenStore::revoke` and wired all four SSE endpoints (`/v1/content/events`, `/v1/condition-chips/events`, `/v1/user-dictionary/events`, `/v1/jobs/{id}/events`) to subscribe before checking active status and close streams immediately upon revocation without disrupting other peers. `unpair_inner` cancels all local SSE subscribers and `start_sse_subscriber` serializes against pair/unpair mutations to prevent concurrent re-subscription races.
+- **Mobile API & `/pair/enroll` hardening (`src-tauri/src/sharing_vocab_api/mobile.rs`, `crates/sharing/src/{token_store,pairing,orchestrator}.rs`):**
+  Canonicalized UUID aliases for `JobRegistry` deduplication (`409 Conflict` on duplicate in-flight generations), added RAII `GenerationClaim` cleanup so panicked or abandoned dispatches settle and release slots, replaced unstructured error strings in mobile job snapshots with fixed safe labels, enforced `patient_name` (256 chars) and `GenerateRequest` caps, moved mobile recording creation into `BEGIN IMMEDIATE`, and trimmed/rejected empty `/pair/enroll` labels with 80-char Unicode truncation offloaded to `spawn_blocking`.
+- **Audio sync safety parity (`src-tauri/src/commands/content_sync.rs`):**
+  Validated and canonicalized UUIDs at the entry of `fetch_audio_from_server` before target lookup or directory resolution, and unified `upload_audio_to_server` with `read_local_audio` on active-row checks, `ArtifactAccess::Capture` guards, recordings-dir containment, `read_file_nofollow`, finalized-ciphertext SHA-256 verification, and no-plaintext-downgrade protection.
+
+### Added
+- **Sharing Settings UI & TLS fingerprint confirmation (`src/lib/components/settings/{Sharing,sharing/UserDictionarySync,sharing/ConditionChipSync,sharing/ClientPair}.svelte`, `src/lib/composables/usePairing.svelte.ts`, `src/lib/{types/index.ts,stores/settings.svelte.ts}`):**
+  Added `UserDictionarySync.svelte` (`sync_user_dictionary` toggle with rollback and live SSE lifecycle), wired `subscribe_condition_chips` on enable/disable in `ConditionChipSync.svelte`, added `onStatusChange` refresh between `ClientPair.svelte` and `Sharing.svelte`, and parsed/validated `tf=` pairing URLs while displaying a short human-verifiable TLS fingerprint snippet alongside the 6-digit PIN input.
+
+### Fixed
+- **Server-local SSE broadcasts, lag recovery & condition-chip sync (`src-tauri/src/{edit_coordinator,state,sharing_vocab_api/*,commands/*}.rs`, `crates/db/src/condition_chips.rs`):**
+  Added `SharingChangeNotifier` and a post-commit `EditCoordinator` hook (covering ordinary saves and backend-owned flushes strictly after `tx.commit()`, suppressed on replay/conflict/rollback) plus post-commit broadcasts across recording, draft, producer, condition-chip, and user-dictionary mutations. Lagged content/condition-chip SSE streams now emit a coalesced `changed` notification; condition-chip sync ignores expired incoming tombstones (`>365d`), suppresses no-op broadcasts, and pushes tombstones on add/increment.
+- **Single-transaction content-sync merge+purge & sparse-field `null` clear propagation (`crates/db/src/content_sync.rs`, `src-tauri/src/{sync_sparse_fields,sharing_vocab_api/content_sync}.rs`):**
+  Merged `merge_incoming` and `apply_purged_refs` into one `BEGIN IMMEDIATE` transaction (`merge_incoming_and_apply_purged_refs`) tracking both newly tombstoned rows and purge-ledger insertions/advances so first delivery broadcasts while identical replays suppress SSE. `build_sparse_fields` now emits `Value::Null` for cleared nullable text fields with revisions (preserving `rev.updated_at` without `row_ts` inflation), and `apply_field` guards non-nullable `tags`/`metadata` against `Value::Null`.
+
 ## [0.97.0] — 2026-12-30 — Local model concurrency resilience & busy-state UX
 
 Improves FerriScribe's resilience and user feedback when local AI or STT
