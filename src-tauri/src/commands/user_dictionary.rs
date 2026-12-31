@@ -174,6 +174,7 @@ pub async fn user_dict_add(state: tauri::State<'_, AppState>, word: String) -> A
     //    sync-gate / pairing / keychain resolution runs off the command's
     //    critical path). Skip on no-op duplicate adds.
     if added {
+        state.notify_dict_changed();
         let http_client = state.http_client.clone();
         let db2 = Arc::clone(&state.db);
         let pairing_cache = Arc::clone(&state.pairing_cache);
@@ -241,6 +242,7 @@ pub async fn user_dict_remove(state: tauri::State<'_, AppState>, word: String) -
     //    so the server records the deletion. Runs fully in the background so
     //    the UI returns immediately; skipped when no active word was removed.
     if removed {
+        state.notify_dict_changed();
         let http_client = state.http_client.clone();
         let db2 = Arc::clone(&state.db);
         let pairing_cache = Arc::clone(&state.pairing_cache);
@@ -441,6 +443,7 @@ mod tests {
                 vocab,
             },
             label: "office".into(),
+            tls_fingerprint: None,
         }
     }
 

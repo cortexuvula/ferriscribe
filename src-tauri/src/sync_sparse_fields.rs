@@ -58,8 +58,8 @@ pub(crate) fn build_sparse_fields(
         }
     };
 
-    let mut push_text = |name: &str, val: Option<&str>| {
-        if let Some(s) = val {
+    let mut push_text = |name: &str, val: Option<&str>| match val {
+        Some(s) => {
             let (ts, device) = field_ts(rev_map.get(name).copied());
             fields.insert(
                 name.to_string(),
@@ -69,6 +69,23 @@ pub(crate) fn build_sparse_fields(
                     origin_device: device,
                 },
             );
+        }
+        None => {
+            // Explicit clear propagation: if a nullable text column is `None`
+            // AND a `recording_field_revisions` entry exists for that field,
+            // emit `Value::Null` with the revision's exact `updated_at` (never
+            // `row_ts` inflation) so intentional clears propagate via LWW while
+            // genuinely untouched `None` fields stay omitted.
+            if let Some(rev) = rev_map.get(name).copied() {
+                fields.insert(
+                    name.to_string(),
+                    SyncFieldValue {
+                        value: serde_json::Value::Null,
+                        updated_at: rev.updated_at.clone(),
+                        origin_device: rev.origin_device.clone(),
+                    },
+                );
+            }
         }
     };
 
@@ -188,5 +205,36 @@ mod tests {
         let t = fields.get("transcript").expect("present");
         assert_eq!(t.origin_device.as_deref(), Some("device-a"));
         assert_eq!(t.updated_at, "2999-01-01T00:00:00+00:00");
+    }
+
+    #[test]
+    fn emits_null_clear_for_none_text_field_with_revision_without_row_ts_inflation() {
+        let mut r = rec_with_metadata(serde_json::json!({}));
+        r.soap_note = None;
+        r.referral = None;
+        // Row timestamp is much newer than the soap_note clear revision (e.g.,
+        // a sibling field was edited later).
+        r.updated_at = Some(
+            chrono::DateTime::parse_from_rfc3339("2026-08-01T12:00:00+00:00")
+                .unwrap()
+                .with_timezone(&chrono::Utc),
+        );
+
+        let clear_ts = "2026-08-01T10:00:00+00:00";
+        let fields = build_sparse_fields(&r, &[rev("soap_note", clear_ts)]);
+
+        let soap = fields
+            .get("soap_note")
+            .expect("cleared text field with revision must emit Value::Null");
+        assert_eq!(soap.value, serde_json::Value::Null);
+        assert_eq!(
+            soap.updated_at, clear_ts,
+            "cleared field must keep rev.updated_at without row_ts inflation"
+        );
+        assert_eq!(soap.origin_device.as_deref(), Some("device-a"));
+        assert!(
+            !fields.contains_key("referral"),
+            "genuinely untouched None field without revision must stay omitted"
+        );
     }
 }

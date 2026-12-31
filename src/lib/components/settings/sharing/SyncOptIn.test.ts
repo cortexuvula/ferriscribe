@@ -16,17 +16,25 @@ const h = vi.hoisted(() => ({
   settingsState: {
     sync_content: false,
     sync_condition_chips: false,
+    sync_user_dictionary: false,
   },
+  invoke: vi.fn(),
   updateField: vi.fn(),
   syncContentNow: vi.fn(),
   subscribeContentSync: vi.fn(),
   syncConditionChips: vi.fn(),
+  syncUserDictionary: vi.fn(),
+  subscribeUserDictionary: vi.fn(),
   startBackgroundSync: vi.fn(),
   stopBackgroundSync: vi.fn(),
   recordingsSyncNow: vi.fn(),
   recordingsLastSyncError: null as string | null,
   toastError: vi.fn(),
   toastSuccess: vi.fn(),
+}));
+
+vi.mock('@tauri-apps/api/core', () => ({
+  invoke: (...args: unknown[]) => h.invoke(...args),
 }));
 
 vi.mock('@tauri-apps/api/event', () => ({
@@ -51,6 +59,11 @@ vi.mock('../../../api/conditions', () => ({
   syncConditionChips: (...args: unknown[]) => h.syncConditionChips(...args),
 }));
 
+vi.mock('../../../api/userDictionary', () => ({
+  syncUserDictionary: (...args: unknown[]) => h.syncUserDictionary(...args),
+  subscribeUserDictionary: (...args: unknown[]) => h.subscribeUserDictionary(...args),
+}));
+
 vi.mock('../../../stores/recordings.svelte', () => ({
   recordings: {
     syncing: false,
@@ -73,12 +86,18 @@ vi.mock('../../../stores/toasts.svelte', () => ({
 
 import ContentSync from './ContentSync.svelte';
 import ConditionChipSync from './ConditionChipSync.svelte';
+import UserDictionarySync from './UserDictionarySync.svelte';
 
 beforeEach(() => {
   vi.clearAllMocks();
   callOrder.length = 0;
-  h.settingsState = { sync_content: false, sync_condition_chips: false };
+  h.settingsState = {
+    sync_content: false,
+    sync_condition_chips: false,
+    sync_user_dictionary: false,
+  };
   h.recordingsLastSyncError = null;
+  h.invoke.mockResolvedValue(undefined);
   vi.spyOn(console, 'error').mockImplementation(() => {});
 });
 
@@ -176,6 +195,9 @@ describe('P1-36: ConditionChipSync opt-in ordering', () => {
     h.syncConditionChips.mockImplementation(async () => {
       callOrder.push('syncConditionChips');
     });
+    h.invoke.mockImplementation(async (cmd: string) => {
+      callOrder.push(`invoke:${cmd}`);
+    });
 
     render(ConditionChipSync, { visible: true });
     const checkbox = screen.getByRole('checkbox') as HTMLInputElement;
@@ -185,11 +207,57 @@ describe('P1-36: ConditionChipSync opt-in ordering', () => {
     expect(h.syncConditionChips).not.toHaveBeenCalled();
 
     releasePersist();
-    await waitFor(() => expect(h.syncConditionChips).toHaveBeenCalledTimes(1));
+    await waitFor(() => expect(h.invoke).toHaveBeenCalledWith('subscribe_condition_chips'));
     expect(callOrder).toEqual([
       'updateField:start:sync_condition_chips=true',
       'updateField:done:sync_condition_chips=true',
       'syncConditionChips',
+      'invoke:subscribe_condition_chips',
     ]);
+  });
+
+  it('calls subscribe_condition_chips on disable to tear down SSE subscriber', async () => {
+    h.settingsState.sync_condition_chips = true;
+    h.updateField.mockImplementation(async (key: string, val: boolean) => {
+      callOrder.push(`updateField:${key}=${val}`);
+      (h.settingsState as Record<string, boolean>)[key] = val;
+    });
+    h.invoke.mockImplementation(async (cmd: string) => {
+      callOrder.push(`invoke:${cmd}`);
+    });
+
+    render(ConditionChipSync, { visible: true });
+    const checkbox = screen.getByRole('checkbox') as HTMLInputElement;
+    await fireEvent.click(checkbox);
+
+    await waitFor(() => expect(h.invoke).toHaveBeenCalledWith('subscribe_condition_chips'));
+    expect(callOrder).toEqual([
+      'updateField:sync_condition_chips=false',
+      'invoke:subscribe_condition_chips',
+    ]);
+  });
+});
+
+describe('U7: UserDictionarySync opt-in ordering & rollback', () => {
+  it('persists sync_user_dictionary=true BEFORE syncUserDictionary and subscribeUserDictionary, and rolls back on failure', async () => {
+    h.updateField.mockImplementation(async (key: string, val: boolean) => {
+      callOrder.push(`updateField:${key}=${val}`);
+      (h.settingsState as Record<string, boolean>)[key] = val;
+    });
+    h.syncUserDictionary.mockRejectedValueOnce(new Error('network down'));
+    h.subscribeUserDictionary.mockResolvedValue(undefined);
+
+    render(UserDictionarySync, { visible: true });
+    const checkbox = screen.getByRole('checkbox') as HTMLInputElement;
+    await fireEvent.click(checkbox);
+
+    await waitFor(() => expect(h.toastError).toHaveBeenCalledTimes(1));
+    expect(callOrder).toEqual([
+      'updateField:sync_user_dictionary=true',
+      'updateField:sync_user_dictionary=false',
+    ]);
+    expect(h.settingsState.sync_user_dictionary).toBe(false);
+    expect(checkbox.checked).toBe(false);
+    expect(h.subscribeUserDictionary).toHaveBeenCalledTimes(1);
   });
 });

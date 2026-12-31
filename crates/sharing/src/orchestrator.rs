@@ -1267,7 +1267,7 @@ impl SharingService {
             let info = self.info.read().await;
             (info.ports.clone(), info.tailscale.clone())
         };
-        let mdns = match MdnsAdvertiser::start(
+        let mdns = match MdnsAdvertiser::start_with_tls(
             &self.config.friendly_name,
             &mdns_ports,
             &self.config.version,
@@ -1275,6 +1275,7 @@ impl SharingService {
             // omitted and the watcher's update_ports re-advertise will add
             // it once rebuild_info_snapshot resolves the name.
             mdns_tailscale.as_deref(),
+            self.tls_fingerprint(),
         ) {
             Ok(m) => m,
             Err(e) => {
@@ -2134,11 +2135,23 @@ fn build_pairing_router_inner(
         State(st): State<St>,
         Json(req): Json<EnrollReq>,
     ) -> Result<Json<EnrollResp>, StatusCode> {
+        let trimmed = req.label.trim();
+        if trimmed.is_empty() {
+            return Err(StatusCode::BAD_REQUEST);
+        }
+        let truncated: String = trimmed
+            .chars()
+            .take(crate::token_store::TokenStore::MAX_CLIENT_LABEL_CHARS)
+            .collect();
         let token = st
             .pairing
-            .enroll(&req.code, &req.label)
+            .enroll(&req.code, &truncated)
             .await
-            .map_err(|_| StatusCode::UNAUTHORIZED)?;
+            .map_err(|e| match e {
+                crate::pairing::PairingError::EmptyLabel => StatusCode::BAD_REQUEST,
+                crate::pairing::PairingError::Store(_) => StatusCode::INTERNAL_SERVER_ERROR,
+                _ => StatusCode::UNAUTHORIZED,
+            })?;
         let defaults = st.defaults.read().await.clone();
         Ok(Json(EnrollResp { token, defaults }))
     }

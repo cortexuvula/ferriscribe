@@ -536,37 +536,110 @@ enum PendingAudioRead {
     Failed(AppError),
 }
 
-/// Read one recording's local audio for upload. Runs on the blocking pool.
-fn read_local_audio(db: &Arc<Database>, rec_id: &str) -> PendingAudioRead {
-    let conn = match db.conn() {
-        Ok(c) => c,
-        Err(e) => return PendingAudioRead::Failed(e.into()),
-    };
+/// Read one recording's local audio for upload, matching
+/// `sharing_vocab_api/audio.rs`'s safety invariants:
+/// - Acquires `ArtifactAccess::Capture` guard across active-row check and read
+/// - Loads active rows only (`get_by_id_active`) on one pooled connection and
+///   drops `conn` before disk I/O / hashing / decryption
+/// - Enforces recordings-directory containment + `read_file_nofollow`
+/// - Verifies persisted `ciphertext_sha256` when `AudioLifecycle::Finalized`
+/// - Refuses silent plaintext fallback on finalized artifacts (legacy plaintext
+///   WAVs remain readable only when NOT finalized).
+fn read_local_audio(
+    db: &Arc<Database>,
+    data_dir: &std::path::Path,
+    rec_id: &str,
+) -> PendingAudioRead {
     // A malformed id can never resolve — drop it rather than retry forever.
     let Ok(uuid) = uuid::Uuid::parse_str(rec_id) else {
         return PendingAudioRead::Gone;
     };
-    // Active rows only: a tombstoned recording must not upload its audio
-    // (the tombstone push already told the partner it is deleted).
-    let rec = match RecordingsRepo::get_by_id_active(&conn, &uuid) {
-        Ok(rec) => rec,
-        Err(medical_db::DbError::NotFound(_)) => return PendingAudioRead::Gone,
-        Err(e) => return PendingAudioRead::Failed(e.into()),
+    let _capture_guard = match try_acquire_artifact_guard(data_dir, ArtifactAccess::Capture) {
+        Ok(g) => g,
+        Err(e) => return PendingAudioRead::Failed(artifact_guard_error(e)),
     };
-    let path = &rec.audio_path;
+    let (path, recordings_dir, artifact_state) = {
+        let conn = match db.conn() {
+            Ok(c) => c,
+            Err(e) => return PendingAudioRead::Failed(e.into()),
+        };
+        // Active rows only: a tombstoned recording must not upload its audio
+        // (the tombstone push already told the partner it is deleted).
+        let rec = match RecordingsRepo::get_by_id_active(&conn, &uuid) {
+            Ok(rec) => rec,
+            Err(medical_db::DbError::NotFound(_)) => return PendingAudioRead::Gone,
+            Err(e) => return PendingAudioRead::Failed(e.into()),
+        };
+        let recordings_dir =
+            match crate::commands::resolve_recordings_dir_with_conn(&conn, data_dir) {
+                Ok(d) => d,
+                Err(e) => return PendingAudioRead::Failed(e),
+            };
+        let artifact_state =
+            match medical_db::audio_artifacts::AudioArtifactsRepo::state(&conn, &uuid) {
+                Ok(s) => s,
+                Err(e) => return PendingAudioRead::Failed(e.into()),
+            };
+        (rec.audio_path, recordings_dir, artifact_state)
+    };
     if path.as_os_str().is_empty() || !path.exists() {
         return PendingAudioRead::Gone;
     }
-    match medical_security::file_crypto::decrypt_file(path) {
+    let canonical_path = match path.canonicalize() {
+        Ok(p) => p,
+        Err(e) => return PendingAudioRead::Failed(AppError::Io(e)),
+    };
+    let canonical_dir = match recordings_dir.canonicalize() {
+        Ok(d) => d,
+        Err(e) => return PendingAudioRead::Failed(AppError::Io(e)),
+    };
+    if !canonical_path.starts_with(&canonical_dir) {
+        tracing::warn!(
+            recording_id_len = rec_id.len(),
+            "sync: local audio path outside recordings dir — rejected"
+        );
+        return PendingAudioRead::Failed(AppError::security(
+            "local audio path outside recordings directory",
+        ));
+    }
+    let raw_bytes = match medical_security::secure_fs::read_file_nofollow(&path) {
+        Ok(b) => b,
+        Err(e) => return PendingAudioRead::Failed(AppError::Io(e)),
+    };
+    let is_finalized = artifact_state
+        .as_ref()
+        .is_some_and(|s| s.lifecycle == medical_db::audio_artifacts::AudioLifecycle::Finalized);
+    if is_finalized
+        && let Some(expected_sha) = artifact_state
+            .as_ref()
+            .and_then(|s| s.ciphertext_sha256.as_deref())
+    {
+        use sha2::Digest;
+        let actual_sha = hex::encode(sha2::Sha256::digest(&raw_bytes));
+        if !actual_sha.eq_ignore_ascii_case(expected_sha) {
+            tracing::warn!(
+                recording_id_len = rec_id.len(),
+                "sync: finalized ciphertext digest mismatch — rejected"
+            );
+            return PendingAudioRead::Failed(AppError::security(
+                "audio integrity check failed: finalized ciphertext digest mismatch",
+            ));
+        }
+    }
+    match medical_security::file_crypto::decrypt_bytes(&raw_bytes) {
         Ok(bytes) => PendingAudioRead::Bytes(bytes),
+        Err(medical_security::file_crypto::FileCryptoError::NotEncrypted) if !is_finalized => {
+            // Legacy plaintext WAV — allowed only when NOT finalized.
+            PendingAudioRead::Bytes(raw_bytes)
+        }
         Err(medical_security::file_crypto::FileCryptoError::NotEncrypted) => {
-            // Legacy plaintext WAV — auto-detected by the missing magic.
-            match std::fs::read(path) {
-                Ok(bytes) => PendingAudioRead::Bytes(bytes),
-                Err(e) => {
-                    PendingAudioRead::Failed(AppError::Other(format!("audio read failed: {e}")))
-                }
-            }
+            tracing::warn!(
+                recording_id_len = rec_id.len(),
+                "sync: refusing plaintext fallback for finalized audio artifact"
+            );
+            PendingAudioRead::Failed(AppError::security(
+                "refusing plaintext fallback for finalized audio artifact",
+            ))
         }
         Err(e) => {
             PendingAudioRead::Failed(AppError::security(format!("audio decrypt failed: {e}")))
@@ -1021,7 +1094,7 @@ async fn run_sync<R: tauri::Runtime>(
 
             // Drain a bounded slice (oldest first) so one sync cycle can't
             // spend minutes uploading a catch-up backlog.
-            drain_audio_uploads(&db, &mut audio_queue, |id, bytes| async move {
+            drain_audio_uploads(&db, data_dir, &mut audio_queue, |id, bytes| async move {
                 remote.upload_audio(&id, bytes).await
             })
             .await;
@@ -1059,7 +1132,7 @@ async fn run_sync<R: tauri::Runtime>(
     // upload retries would NEVER fire while local changes are quiet — run
     // the same bounded drain once for the round instead.
     if last_batch_was_empty {
-        drain_audio_uploads(&db, &mut audio_queue, |id, bytes| async move {
+        drain_audio_uploads(&db, data_dir, &mut audio_queue, |id, bytes| async move {
             remote.upload_audio(&id, bytes).await
         })
         .await;
@@ -1127,6 +1200,7 @@ async fn run_sync<R: tauri::Runtime>(
 /// but the queue's retries still deserve their attempt).
 async fn drain_audio_uploads<F, Fut>(
     db: &Arc<Database>,
+    data_dir: &std::path::Path,
     audio_queue: &mut Vec<String>,
     mut upload: F,
 ) where
@@ -1141,11 +1215,13 @@ async fn drain_audio_uploads<F, Fut>(
     let mut remove_ids: Vec<String> = Vec::new();
     for rec_id in &attempt {
         let upload_db = Arc::clone(db);
+        let data_dir_owned = data_dir.to_path_buf();
         let rec_id_owned = rec_id.clone();
-        let plaintext_result =
-            tokio::task::spawn_blocking(move || read_local_audio(&upload_db, &rec_id_owned))
-                .await
-                .map_err(crate::commands::join_err);
+        let plaintext_result = tokio::task::spawn_blocking(move || {
+            read_local_audio(&upload_db, &data_dir_owned, &rec_id_owned)
+        })
+        .await
+        .map_err(crate::commands::join_err);
         match plaintext_result {
             // Join failure is transient (task panicked / runtime shutdown)
             // — keep the id.
@@ -1634,12 +1710,16 @@ pub async fn fetch_audio_from_server(
     let remote = crate::content_remote::ContentRemote::from(&conn, Some(bearer), http_client)
         .ok_or_else(|| AppError::Other("content remote unavailable (no tailscale?)".into()))?;
 
-    // Resolve the local target path first so we can short-circuit if the
-    // audio already exists (idempotent).
+    // Validate UUID BEFORE touching disk or formatting a target path so a
+    // malformed or path-traversal id can never probe the filesystem.
+    let (uuid, canonical_id, target_path) = {
+        let data_dir = state.data_dir.clone();
+        let db = Arc::clone(&state.db);
+        let recordings_dir = crate::commands::resolve_recordings_dir(&db, &data_dir)?;
+        validate_fetch_audio_target(&recordings_dir, &recording_id)?
+    };
     let data_dir = state.data_dir.clone();
     let db = Arc::clone(&state.db);
-    let recordings_dir = crate::commands::resolve_recordings_dir(&db, &data_dir)?;
-    let target_path = recordings_dir.join(format!("{recording_id}.enc"));
 
     // First-write-wins, VALIDATED (Stage02 B1a): an existing file at the
     // target is not proof of a successful download — verify its bytes and
@@ -1650,14 +1730,14 @@ pub async fn fetch_audio_from_server(
     if target_path.exists() {
         let guard_dir = data_dir.clone();
         let target_for_task = target_path.clone();
-        let rec_id_for_task = recording_id.clone();
+        let rec_id_for_task = canonical_id.clone();
         let path_str = tokio::task::spawn_blocking(move || {
             publish_validated_existing_audio(&db, &guard_dir, &target_for_task, &rec_id_for_task)
         })
         .await
         .map_err(crate::commands::join_err)??;
         tracing::debug!(
-            recording_id_len = recording_id.len(),
+            recording_id_len = canonical_id.len(),
             "audio already present locally; existing ciphertext validated and bound"
         );
         return Ok(path_str);
@@ -1670,11 +1750,8 @@ pub async fn fetch_audio_from_server(
     // with no row pointing at it.
     {
         let db = Arc::clone(&state.db);
-        let rec_id = recording_id.clone();
         tokio::task::spawn_blocking(move || -> AppResult<()> {
             let conn = db.conn()?;
-            let uuid = uuid::Uuid::parse_str(&rec_id)
-                .map_err(|e| AppError::Other(format!("invalid recording id: {e}")))?;
             RecordingsRepo::get_by_id_active(&conn, &uuid).map_err(AppError::from)?;
             Ok(())
         })
@@ -1683,13 +1760,13 @@ pub async fn fetch_audio_from_server(
     }
 
     // Download decrypted plaintext bytes from the server.
-    let plaintext = remote.fetch_audio(&recording_id).await?;
+    let plaintext = remote.fetch_audio(&canonical_id).await?;
     let byte_count = plaintext.len();
 
     let db2 = Arc::clone(&state.db);
     let guard_dir_for_task = data_dir.clone();
     let target_for_task = target_path.clone();
-    let rec_id_for_task = recording_id.clone();
+    let rec_id_for_task = canonical_id.clone();
     let path_str = tokio::task::spawn_blocking(move || {
         write_fetched_audio_locally(
             &db2,
@@ -1703,7 +1780,7 @@ pub async fn fetch_audio_from_server(
     .map_err(crate::commands::join_err)??;
 
     tracing::debug!(
-        recording_id_len = recording_id.len(),
+        recording_id_len = canonical_id.len(),
         byte_count,
         "audio fetched and re-encrypted locally"
     );
@@ -1988,31 +2065,47 @@ pub async fn upload_audio_to_server(
     let remote = crate::content_remote::ContentRemote::from(&conn, Some(bearer), http_client)
         .ok_or_else(|| AppError::Other("content remote unavailable (no tailscale?)".into()))?;
 
-    // Load the recording + decrypt its audio to plaintext on the blocking pool.
+    // Load the recording + decrypt its audio to plaintext on the blocking pool
+    // using the same hardened local-audio reader as the sync upload queue.
+    let uuid = uuid::Uuid::parse_str(&recording_id)
+        .map_err(|e| AppError::Other(format!("invalid recording id: {e}")))?;
+    let canonical_id = uuid.to_string();
     let db = Arc::clone(&state.db);
-    let rec_id_for_task = recording_id.clone();
+    let data_dir = state.data_dir.clone();
+    let rec_id_for_task = canonical_id.clone();
     let plaintext = tokio::task::spawn_blocking(move || -> AppResult<Vec<u8>> {
-        let conn = db.conn()?;
-        let uuid = uuid::Uuid::parse_str(&rec_id_for_task)
-            .map_err(|e| AppError::Other(format!("invalid recording id: {e}")))?;
-        let rec = RecordingsRepo::get_by_id(&conn, &uuid).map_err(AppError::from)?;
-        let path = &rec.audio_path;
-        if path.as_os_str().is_empty() || !path.exists() {
-            return Err(AppError::Other("local audio file not found".into()));
-        }
-        match medical_security::file_crypto::decrypt_file(path) {
-            Ok(plaintext) => Ok(plaintext),
-            Err(medical_security::file_crypto::FileCryptoError::NotEncrypted) => {
-                // Legacy plaintext file — read as-is.
-                std::fs::read(path).map_err(|e| AppError::Other(format!("audio read failed: {e}")))
-            }
-            Err(e) => Err(AppError::security(format!("audio decrypt failed: {e}"))),
-        }
+        read_local_audio_for_upload(&db, &data_dir, &rec_id_for_task)
     })
     .await
     .map_err(crate::commands::join_err)??;
 
-    remote.upload_audio(&recording_id, plaintext).await
+    remote.upload_audio(&canonical_id, plaintext).await
+}
+
+/// Validate `recording_id` as a UUID BEFORE touching disk or constructing a
+/// target `.enc` path inside `recordings_dir`.
+fn validate_fetch_audio_target(
+    recordings_dir: &std::path::Path,
+    recording_id: &str,
+) -> AppResult<(uuid::Uuid, String, std::path::PathBuf)> {
+    let uuid = uuid::Uuid::parse_str(recording_id)
+        .map_err(|e| AppError::Other(format!("invalid recording id: {e}")))?;
+    let canonical_id = uuid.to_string();
+    let target_path = recordings_dir.join(format!("{canonical_id}.enc"));
+    Ok((uuid, canonical_id, target_path))
+}
+
+/// Shared hardened local-audio reader backing `upload_audio_to_server`.
+fn read_local_audio_for_upload(
+    db: &Arc<Database>,
+    data_dir: &std::path::Path,
+    recording_id: &str,
+) -> AppResult<Vec<u8>> {
+    match read_local_audio(db, data_dir, recording_id) {
+        PendingAudioRead::Bytes(plaintext) => Ok(plaintext),
+        PendingAudioRead::Gone => Err(AppError::Other("local audio file not found".into())),
+        PendingAudioRead::Failed(e) => Err(e),
+    }
 }
 
 // Keep SYNCABLE_FIELDS referenced so the const stays part of the public
@@ -2671,9 +2764,11 @@ mod tests {
 
         let db = Arc::new(Database::open_in_memory().expect("db"));
         let tmp = tempfile::tempdir().expect("tmp");
+        let rec_dir = tmp.path().join("recordings");
+        std::fs::create_dir_all(&rec_dir).expect("recordings dir");
         let rec = {
             let conn = db.conn().expect("conn");
-            let wav = tmp.path().join("queued.wav");
+            let wav = rec_dir.join("queued.wav");
             std::fs::write(&wav, b"RIFF....WAVEfmt ").expect("write wav");
             let rec = Recording::new("queued.wav", wav);
             RecordingsRepo::insert(&conn, &rec).expect("insert");
@@ -2684,7 +2779,7 @@ mod tests {
         let attempts = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
         let attempts_for_upload = std::sync::Arc::clone(&attempts);
         let mut queue = vec![rec.id.to_string()];
-        drain_audio_uploads(&db, &mut queue, move |_id, _bytes| {
+        drain_audio_uploads(&db, tmp.path(), &mut queue, move |_id, _bytes| {
             let attempts = std::sync::Arc::clone(&attempts_for_upload);
             async move {
                 attempts.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
@@ -2701,7 +2796,7 @@ mod tests {
 
         // A failed upload keeps the id for the next round.
         let mut queue = vec![rec.id.to_string()];
-        drain_audio_uploads(&db, &mut queue, move |_id, _bytes| async {
+        drain_audio_uploads(&db, tmp.path(), &mut queue, move |_id, _bytes| async {
             Err(AppError::Other("upload failed".to_string()))
         })
         .await;
@@ -2924,25 +3019,27 @@ mod tests {
         // scoped connection that is dropped BEFORE any read_local_audio
         // call (which checks the pool out itself).
         let tmp = tempfile::tempdir().expect("tmp");
-        let plaintext_wav = tmp.path().join("tombstoned.wav");
+        let rec_dir = tmp.path().join("recordings");
+        std::fs::create_dir_all(&rec_dir).expect("recordings dir");
+        let plaintext_wav = rec_dir.join("tombstoned.wav");
         std::fs::write(&plaintext_wav, b"RIFF....WAVEfmt ").expect("write wav");
         // Encrypted audio (the normal at-rest format). With the test
         // provider installed, `encrypt_file` uses the synthetic key and
         // succeeds deterministically — no OS keychain prompt, no fallback
         // to the keychain-free blob path.
-        let encrypted_wav = tmp.path().join("encrypted.wav");
+        let encrypted_wav = rec_dir.join("encrypted.wav");
         medical_security::file_crypto::encrypt_file(&encrypted_wav, b"SECRET AUDIO")
             .expect("encrypt with synthetic key");
 
         // Malformed id → Gone (can never resolve).
         assert!(matches!(
-            read_local_audio(&db, "not-a-uuid"),
+            read_local_audio(&db, tmp.path(), "not-a-uuid"),
             PendingAudioRead::Gone
         ));
 
         // No row at all → Gone.
         assert!(matches!(
-            read_local_audio(&db, &uuid::Uuid::new_v4().to_string()),
+            read_local_audio(&db, tmp.path(), &uuid::Uuid::new_v4().to_string()),
             PendingAudioRead::Gone
         ));
 
@@ -2963,11 +3060,11 @@ mod tests {
         };
 
         assert!(matches!(
-            read_local_audio(&db, &missing_id.to_string()),
+            read_local_audio(&db, tmp.path(), &missing_id.to_string()),
             PendingAudioRead::Gone
         ));
         assert!(matches!(
-            read_local_audio(&db, &tombstoned_id.to_string()),
+            read_local_audio(&db, tmp.path(), &tombstoned_id.to_string()),
             PendingAudioRead::Gone
         ));
 
@@ -2976,7 +3073,7 @@ mod tests {
             let conn = db.conn().expect("conn");
             RecordingsRepo::restore(&conn, &tombstoned_id).expect("restore");
         }
-        match read_local_audio(&db, &tombstoned_id.to_string()) {
+        match read_local_audio(&db, tmp.path(), &tombstoned_id.to_string()) {
             PendingAudioRead::Bytes(b) => assert_eq!(b, b"RIFF....WAVEfmt "),
             other => panic!("expected Bytes, got {other:?}"),
         }
@@ -2988,7 +3085,7 @@ mod tests {
             rec.audio_path = encrypted_wav;
             RecordingsRepo::update(&conn, &rec).expect("update path");
         }
-        match read_local_audio(&db, &tombstoned_id.to_string()) {
+        match read_local_audio(&db, tmp.path(), &tombstoned_id.to_string()) {
             PendingAudioRead::Bytes(b) => {
                 // With the synthetic test provider installed, the decrypt
                 // round-trip is deterministic — both sides use the same key.
@@ -3373,6 +3470,7 @@ mod tests {
                 vocab: Some(port),
             },
             label: "test-server".into(),
+            tls_fingerprint: None,
         };
         let client = Arc::new(reqwest::Client::new());
         let remote = crate::content_remote::ContentRemote::from_test_loopback(
@@ -3608,6 +3706,7 @@ mod tests {
                 vocab: Some(port),
             },
             label: "test-server".into(),
+            tls_fingerprint: None,
         };
         let client = Arc::new(reqwest::Client::new());
         let remote = crate::content_remote::ContentRemote::from_test_loopback(
@@ -3673,6 +3772,7 @@ mod tests {
                 vocab: Some(port_str.parse().unwrap()),
             },
             label: "skew-server".into(),
+            tls_fingerprint: None,
         };
         let remote = crate::content_remote::ContentRemote::from_test_loopback(
             &paired,
@@ -3773,6 +3873,7 @@ mod tests {
                 vocab: Some(port_str.parse().unwrap()),
             },
             label: "skew-server".into(),
+            tls_fingerprint: None,
         };
         let remote = crate::content_remote::ContentRemote::from_test_loopback(
             &paired,
@@ -3882,5 +3983,149 @@ mod tests {
             vec!["rec-0".to_string()],
             "pending audio queue must roll back atomically with push cursor"
         );
+    }
+
+    #[test]
+    fn fetch_audio_validates_uuid_before_path_and_upload_enforces_hardened_guards() {
+        use medical_db::audio_artifacts::{
+            AudioArtifactsRepo, AudioObligation, AudioPlacement, EvidenceCategory,
+            VerifiedAeadEvidence,
+        };
+
+        let _mock = crate::testutil::KeychainMockGuard::fixed_db_key([0x5Au8; 32]);
+        let tmp = tempfile::tempdir().expect("tmp");
+        let rec_dir = tmp.path().join("recordings");
+        std::fs::create_dir_all(&rec_dir).expect("recordings dir");
+
+        // 1. Pre-disk UUID validation rejects path traversal and non-UUIDs.
+        assert!(validate_fetch_audio_target(&rec_dir, "../secret").is_err());
+        assert!(validate_fetch_audio_target(&rec_dir, "not-a-uuid").is_err());
+        let valid_id = uuid::Uuid::new_v4();
+        let (parsed, canonical, target) =
+            validate_fetch_audio_target(&rec_dir, &valid_id.to_string()).unwrap();
+        assert_eq!(parsed, valid_id);
+        assert_eq!(target, rec_dir.join(format!("{canonical}.enc")));
+
+        // 2. Hardened upload reader rejects soft-deleted rows, out-of-dir paths,
+        //    finalized plaintext downgrade, and finalized ciphertext SHA mismatch,
+        //    and accepts a valid finalized FE1 ciphertext.
+        let db = Arc::new(Database::open_in_memory().expect("db"));
+
+        // 2a. Path outside recordings dir -> rejected.
+        let outside = tmp.path().join("outside.wav");
+        std::fs::write(&outside, b"OUTSIDE").unwrap();
+        let outside_rec = Recording::new("outside.wav", outside);
+        {
+            let conn = db.conn().unwrap();
+            RecordingsRepo::insert(&conn, &outside_rec).unwrap();
+        }
+        let err = read_local_audio_for_upload(&db, tmp.path(), &outside_rec.id.to_string())
+            .expect_err("path outside recordings dir must fail");
+        assert!(err.to_string().contains("outside recordings directory"));
+
+        // 2b. Soft-deleted recording with valid in-dir audio -> rejected.
+        let deleted_path = rec_dir.join("deleted.enc");
+        medical_security::file_crypto::encrypt_file(&deleted_path, b"DEL").unwrap();
+        let deleted_rec = Recording::new("deleted.wav", deleted_path);
+        {
+            let conn = db.conn().unwrap();
+            RecordingsRepo::insert(&conn, &deleted_rec).unwrap();
+            RecordingsRepo::soft_delete(&conn, &deleted_rec.id).unwrap();
+        }
+        assert!(
+            read_local_audio_for_upload(&db, tmp.path(), &deleted_rec.id.to_string()).is_err(),
+            "soft-deleted recording must not be uploaded"
+        );
+
+        // 2c. Finalized artifact replaced with plaintext -> refuses plaintext fallback.
+        let downgraded_path = rec_dir.join("downgraded.enc");
+        std::fs::write(&downgraded_path, b"RIFF....WAVEfmt ").unwrap();
+        let plain_ev =
+            VerifiedAeadEvidence::from_fully_authenticated_ciphertext(b"RIFF....WAVEfmt ");
+        let downgraded_rec = Recording::new("downgraded.wav", downgraded_path.clone());
+        {
+            let conn = db.conn().unwrap();
+            RecordingsRepo::insert(&conn, &downgraded_rec).unwrap();
+            let res = AudioArtifactsRepo::reserve(
+                &conn,
+                &downgraded_rec.id,
+                AudioObligation::Required,
+                AudioPlacement::RequiredHere,
+                EvidenceCategory::LocalCapture,
+                None,
+            )
+            .unwrap();
+            let generation = AudioArtifactsRepo::publish_binding(
+                &conn,
+                &downgraded_rec.id,
+                &downgraded_path,
+                Some(16),
+                &res.generation,
+                EvidenceCategory::LocalCapture,
+                None,
+            )
+            .unwrap();
+            AudioArtifactsRepo::finalize(
+                &conn,
+                &downgraded_rec.id,
+                &generation,
+                &plain_ev,
+                EvidenceCategory::LocalCapture,
+            )
+            .unwrap();
+        }
+        let err = read_local_audio_for_upload(&db, tmp.path(), &downgraded_rec.id.to_string())
+            .expect_err("finalized plaintext downgrade must be rejected");
+        assert!(err.to_string().contains("plaintext fallback"));
+
+        // 2d. Valid finalized FE1 artifact -> succeeds; tampered ciphertext -> fails digest check.
+        let good_path = rec_dir.join("good.enc");
+        medical_security::file_crypto::encrypt_file(&good_path, b"GOOD AUDIO").unwrap();
+        let cipher_bytes = std::fs::read(&good_path).unwrap();
+        let cipher_ev = VerifiedAeadEvidence::from_fully_authenticated_ciphertext(&cipher_bytes);
+        let good_rec = Recording::new("good.wav", good_path.clone());
+        {
+            let conn = db.conn().unwrap();
+            RecordingsRepo::insert(&conn, &good_rec).unwrap();
+            let res = AudioArtifactsRepo::reserve(
+                &conn,
+                &good_rec.id,
+                AudioObligation::Required,
+                AudioPlacement::RequiredHere,
+                EvidenceCategory::LocalCapture,
+                None,
+            )
+            .unwrap();
+            let generation = AudioArtifactsRepo::publish_binding(
+                &conn,
+                &good_rec.id,
+                &good_path,
+                Some(cipher_bytes.len() as u64),
+                &res.generation,
+                EvidenceCategory::LocalCapture,
+                None,
+            )
+            .unwrap();
+            AudioArtifactsRepo::finalize(
+                &conn,
+                &good_rec.id,
+                &generation,
+                &cipher_ev,
+                EvidenceCategory::LocalCapture,
+            )
+            .unwrap();
+        }
+        let bytes = read_local_audio_for_upload(&db, tmp.path(), &good_rec.id.to_string())
+            .expect("valid finalized ciphertext must decrypt");
+        assert_eq!(bytes, b"GOOD AUDIO");
+
+        // Tamper ciphertext on disk -> SHA mismatch must fail closed.
+        let mut tampered = cipher_bytes;
+        let last = tampered.len() - 1;
+        tampered[last] ^= 0xFF;
+        std::fs::write(&good_path, &tampered).unwrap();
+        let err = read_local_audio_for_upload(&db, tmp.path(), &good_rec.id.to_string())
+            .expect_err("tampered finalized ciphertext must fail digest check");
+        assert!(err.to_string().contains("digest mismatch"));
     }
 }

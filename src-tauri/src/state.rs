@@ -1477,6 +1477,36 @@ pub(crate) fn build_shared_http_client() -> Result<reqwest::Client, InitError> {
 }
 
 impl AppState {
+    /// Broadcast a content-sync SSE notification to paired clients when this
+    /// machine is acting as the Office Server. Safe no-op when sharing is off.
+    pub(crate) fn notify_content_changed(&self, recording_id: &str) {
+        if let Ok(guard) = self.vocab_api.try_read()
+            && let Some(handle) = guard.as_ref()
+        {
+            handle.notifier.notify_content_changed(recording_id);
+        }
+    }
+
+    /// Broadcast a condition-chips SSE notification to paired clients when
+    /// this machine is acting as the Office Server. Safe no-op when off.
+    pub(crate) fn notify_chips_changed(&self) {
+        if let Ok(guard) = self.vocab_api.try_read()
+            && let Some(handle) = guard.as_ref()
+        {
+            handle.notifier.notify_chips_changed();
+        }
+    }
+
+    /// Broadcast a user-dictionary SSE notification to paired clients when
+    /// this machine is acting as the Office Server. Safe no-op when off.
+    pub(crate) fn notify_dict_changed(&self) {
+        if let Ok(guard) = self.vocab_api.try_read()
+            && let Some(handle) = guard.as_ref()
+        {
+            handle.notifier.notify_dict_changed();
+        }
+    }
+
     /// Test-only: a throwaway data-directory lease for `AppState` struct
     /// literals in test helpers (A/DB07 made the ownership field
     /// mandatory). Each call gets its own unique directory under the
@@ -2194,6 +2224,7 @@ mod tests {
             tailscale: None,
             port: server.address().port(),
             bearer: Some("pairing-bearer".into()),
+            tls_fingerprint: None,
         };
         let paired_handles = init_ai_providers(&config, Some(&keys), None, None, Some(paired_ep));
         assert_eq!(
@@ -2257,6 +2288,7 @@ mod tests {
             tailscale: None,
             port: server.address().port(),
             bearer: None,
+            tls_fingerprint: None,
         };
         let handles = init_stt_providers_with_config(tmp.path(), &cfg, Some(paired));
         let transcript = handles
@@ -2339,6 +2371,7 @@ mod tests {
             tailscale: None,
             port: server.address().port(),
             bearer: None,
+            tls_fingerprint: None,
         };
         let handles = init_stt_providers_with_config(tmp.path(), &cfg, Some(paired));
         assert_eq!(
@@ -2420,6 +2453,7 @@ mod tests {
                 vocab: None,
             },
             label: "seam-test-server".into(),
+            tls_fingerprint: None,
         };
         std::fs::write(&path, serde_json::to_string(&conn).expect("serialize"))
             .expect("write fixture");
@@ -2548,6 +2582,7 @@ mod tests {
             tailscale: None,
             port: paired_server.address().port(),
             bearer: Some("paired-stt-secret".into()),
+            tls_fingerprint: None,
         };
         let paired_handles =
             init_stt_providers_with_keys(data_dir.path(), &cfg, Some(&keys), Some(paired_ep));
@@ -2597,6 +2632,7 @@ mod tests {
             tailscale: None,
             ports: medical_sharing::qr::PairPorts::default(),
             label: "boot-server".into(),
+            tls_fingerprint: None,
         };
         let preseeded = PairingCache::from_initial(
             epoch,
@@ -2770,6 +2806,7 @@ mod tests {
             tailscale: None,
             ports: medical_sharing::qr::PairPorts::default(),
             label: "recovered-server".into(),
+            tls_fingerprint: None,
         };
         std::fs::write(&paired_path, serde_json::to_string(&conn).unwrap()).unwrap();
         assert_eq!(cache.load_paired_connection().await, Some(conn.clone()));

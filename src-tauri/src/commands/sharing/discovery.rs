@@ -34,6 +34,40 @@ fn build_discovery_client(
         .build()
 }
 
+async fn probe_tailscale_peer_https(
+    url: &str,
+    peer: &TailscalePeer,
+    timeout: std::time::Duration,
+) -> Option<DiscoveredServer> {
+    let (captured_fp, resp) = medical_core::tls_pin::probe_tls_leaf_fingerprint_and_get(
+        url,
+        std::time::Duration::from_millis(800),
+        timeout,
+    )
+    .await
+    .ok()?;
+    if !resp.status().is_success() {
+        return None;
+    }
+    let info: InfoSnapshotWire = resp.json().await.ok()?;
+    // Fail closed if the server did not advertise a matching TLS fingerprint in /info.
+    let advertised_fp = info
+        .tls_fingerprint
+        .as_deref()
+        .and_then(|raw| medical_core::tls_pin::normalize_fingerprint(raw).ok())?;
+    if advertised_fp != captured_fp {
+        tracing::warn!(
+            "discovery: Tailscale HTTPS peer /info tls_fingerprint did not match handshake certificate; ignoring peer"
+        );
+        return None;
+    }
+    Some(discovered_server_from_info(
+        peer.clone(),
+        info,
+        Some(captured_fp),
+    ))
+}
+
 async fn probe_tailscale_peer(
     client: &reqwest::Client,
     url: &str,
@@ -44,7 +78,24 @@ async fn probe_tailscale_peer(
         return None;
     }
     let info: InfoSnapshotWire = resp.json().await.ok()?;
-    Some(discovered_server_from_info(peer.clone(), info))
+    Some(discovered_server_from_info(peer.clone(), info, None))
+}
+
+/// Probe one Tailscale peer on `port`, trying HTTPS (with leaf-certificate
+/// fingerprint verification against `/info.tls_fingerprint`) first and falling
+/// back to plaintext HTTP only for legacy servers.
+async fn probe_tailscale_peer_https_or_http(
+    http_client: &reqwest::Client,
+    peer: &TailscalePeer,
+    port: u16,
+    timeout: std::time::Duration,
+) -> Option<DiscoveredServer> {
+    let https_url = format!("{}/info", medical_core::types::https_url(&peer.dial, port));
+    if let Some(found) = probe_tailscale_peer_https(&https_url, peer, timeout).await {
+        return Some(found);
+    }
+    let http_url = format!("{}/info", medical_core::types::http_url(&peer.dial, port));
+    probe_tailscale_peer(http_client, &http_url, peer).await
 }
 
 /// Discover FerriScribe office servers among the local Tailscale tailnet's
@@ -74,19 +125,17 @@ pub async fn discover_via_tailscale(timeout_ms: u64) -> AppResult<Vec<Discovered
 
     let probes = peers.into_iter().map(|peer| {
         let client = client.clone();
-        async move {
-            // http_url brackets IPv6 literals — a raw format! makes reqwest
-            // fail URL parsing with an opaque "Builder error" (the same trap
-            // the pair handshake documents).
-            let url = format!("{}/info", medical_core::types::http_url(&peer.dial, 11436));
-            probe_tailscale_peer(&client, &url, &peer).await
-        }
+        async move { probe_tailscale_peer_https_or_http(&client, &peer, 11436, remaining).await }
     });
     let results: Vec<Option<DiscoveredServer>> = futures_util::future::join_all(probes).await;
     Ok(results.into_iter().flatten().collect())
 }
 
-fn discovered_server_from_info(peer: TailscalePeer, info: InfoSnapshotWire) -> DiscoveredServer {
+fn discovered_server_from_info(
+    peer: TailscalePeer,
+    info: InfoSnapshotWire,
+    verified_tls_fingerprint: Option<String>,
+) -> DiscoveredServer {
     // Prefer the server-reported MagicDNS name (stable, resolvable)
     // over the peer-dial address (may be a raw 100.x IP). Fall back
     // to peer.dial when the server is an older version that doesn't
@@ -110,6 +159,7 @@ fn discovered_server_from_info(peer: TailscalePeer, info: InfoSnapshotWire) -> D
             vocab: info.ports.vocab,
         },
         version: info.version,
+        tls_fingerprint: verified_tls_fingerprint,
     }
 }
 
@@ -178,6 +228,9 @@ struct InfoSnapshotWire {
     /// back to the peer-dial address in that case.
     #[serde(default)]
     tailscale: Option<String>,
+    /// Server-reported TLS leaf-certificate fingerprint (`"sha256:..."`).
+    #[serde(default)]
+    tls_fingerprint: Option<String>,
 }
 
 #[derive(Debug, Deserialize)]
@@ -373,7 +426,7 @@ mod tests {
             dial: "100.64.0.10".into(),
             host: "clinic-hub".into(),
         };
-        let discovered = discovered_server_from_info(peer.clone(), full);
+        let discovered = discovered_server_from_info(peer.clone(), full, None);
         assert_eq!(
             discovered.instance_name,
             "clinic-hub._ferriscribe._tcp.local."
@@ -404,7 +457,7 @@ mod tests {
             }"#,
         )
         .unwrap();
-        let fallback = discovered_server_from_info(peer, legacy);
+        let fallback = discovered_server_from_info(peer, legacy, None);
         assert!(fallback.addresses.is_empty());
         assert_eq!(
             fallback.tailscale_addresses,

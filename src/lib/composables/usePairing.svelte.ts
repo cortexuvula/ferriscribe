@@ -22,6 +22,8 @@ export type Discovered = {
     vocab: number | null;
   };
   version: string;
+  /// Optional pinned TLS leaf certificate fingerprint (`sha256:<64-hex>`).
+  tls_fingerprint?: string | null;
 };
 
 export type PairPorts = {
@@ -38,7 +40,36 @@ export type PairedConnection = {
   tailscale: string | null;
   ports: PairPorts;
   label: string;
+  tls_fingerprint?: string | null;
 };
+
+const TLS_FINGERPRINT_RE = /^sha256:[0-9a-f]{64}$/i;
+
+/**
+ * Validate and normalize an optional `sha256:<64-hex>` TLS fingerprint.
+ * Returns `null` when absent, normalized lowercase string when valid, or
+ * `'invalid'` when present but malformed.
+ */
+export function normalizeTlsFingerprint(
+  raw: string | null | undefined,
+): string | null | 'invalid' {
+  if (raw === null || raw === undefined) return null;
+  const trimmed = raw.trim();
+  if (!trimmed) return 'invalid';
+  if (!TLS_FINGERPRINT_RE.test(trimmed)) return 'invalid';
+  return trimmed.toLowerCase();
+}
+
+/**
+ * Format a `sha256:<64-hex>` fingerprint into a short human-verifiable
+ * confirmation snippet (first 16 hex chars grouped as `XXXX:XXXX:XXXX:XXXX`).
+ */
+export function formatShortFingerprint(fp: string | null | undefined): string | null {
+  const norm = normalizeTlsFingerprint(fp);
+  if (!norm || norm === 'invalid') return null;
+  const hex = norm.slice('sha256:'.length, 'sha256:'.length + 16).toUpperCase();
+  return `${hex.slice(0, 4)}:${hex.slice(4, 8)}:${hex.slice(8, 12)}:${hex.slice(12, 16)}`;
+}
 
 /** Strip the mDNS suffix `._ferriscribe._tcp.local.` to recover the
  * human-readable friendly name the office-server admin set in the wizard. */
@@ -109,6 +140,9 @@ function dedupeDiscovered(discovered: Discovered[]): Discovered[] {
       for (const a of d.addresses) if (!ex.addresses.includes(a)) ex.addresses.push(a);
       const tsList = (ex.tailscale_addresses ??= []);
       for (const a of d.tailscale_addresses ?? []) if (!tsList.includes(a)) tsList.push(a);
+      if (!ex.tls_fingerprint && d.tls_fingerprint) {
+        ex.tls_fingerprint = d.tls_fingerprint;
+      }
     }
   }
   return Array.from(seen.values());
@@ -210,6 +244,7 @@ export function usePairing(onPaired?: () => void | Promise<void>) {
     tailscale: string | null,
     ports: PairPorts,
     code: string,
+    tlsFingerprint?: string | null,
   ) {
     if (busy || disposed) return;
     busy = true;
@@ -228,13 +263,17 @@ export function usePairing(onPaired?: () => void | Promise<void>) {
         error = 'Please enter a label for this computer.';
         return;
       }
-      await invoke('pair_with_server', {
+      const args: Record<string, unknown> = {
         lan,
         tailscale,
         ports,
         code,
         label: tokenLabel,
-      });
+      };
+      if (tlsFingerprint) {
+        args.tlsFingerprint = tlsFingerprint;
+      }
+      await invoke('pair_with_server', args);
       if (disposed) return;
       await settings.load();
       if (disposed) return;
@@ -316,6 +355,16 @@ export function usePairing(onPaired?: () => void | Promise<void>) {
       return;
     }
 
+    let tf: string | null = null;
+    if (u.searchParams.has('tf')) {
+      const parsedTf = normalizeTlsFingerprint(u.searchParams.get('tf'));
+      if (!parsedTf || parsedTf === 'invalid') {
+        error = 'Pairing URL has an invalid TLS fingerprint (tf).';
+        return;
+      }
+      tf = parsedTf;
+    }
+
     return pairManual(
       lan,
       ts,
@@ -328,6 +377,7 @@ export function usePairing(onPaired?: () => void | Promise<void>) {
         vocab: vp,
       },
       code,
+      tf,
     );
   }
 
@@ -391,7 +441,12 @@ export function usePairing(onPaired?: () => void | Promise<void>) {
       omlx: d.ports.omlx ?? null,
       vocab: d.ports.vocab ?? null,
     };
-    return pairManual(lan, tailscale, ports, trimmedCode);
+    const parsedTf = normalizeTlsFingerprint(d.tls_fingerprint);
+    if (parsedTf === 'invalid') {
+      error = 'Discovered server advertised an invalid TLS fingerprint.';
+      return;
+    }
+    return pairManual(lan, tailscale, ports, trimmedCode, parsedTf);
   }
 
   return {

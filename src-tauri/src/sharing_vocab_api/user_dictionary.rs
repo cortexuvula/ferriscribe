@@ -228,11 +228,44 @@ pub(super) async fn dict_sync_full_handler<R: tauri::Runtime>(
     Ok(Json(merged))
 }
 
-/// Build the SSE stream for `/v1/user-dictionary/events`.
-///
-/// Emits a `connected` sentinel immediately, then a `changed` event for each
-/// broadcast. If the subscriber lags behind the broadcast ring buffer, emits
-/// a single coalesced `changed` event instead of silently dropping updates.
+/// Build the SSE stream for `/v1/user-dictionary/events` with live revocation
+/// teardown so revoking the authenticated client terminates its stream
+/// immediately.
+fn dict_events_stream_with_revocation(
+    mut rx: broadcast::Receiver<()>,
+    mut revoked_rx: broadcast::Receiver<i64>,
+    tokens: std::sync::Arc<medical_sharing::token_store::TokenStore>,
+    client_id: i64,
+) -> impl Stream<Item = Result<Event, std::convert::Infallible>> {
+    async_stream::stream! {
+        yield Ok(Event::default().data("connected"));
+        loop {
+            tokio::select! {
+                biased;
+                rev = revoked_rx.recv() => match rev {
+                    Ok(revoked_id) if revoked_id == client_id => break,
+                    Ok(_) => continue,
+                    Err(broadcast::error::RecvError::Lagged(_)) => {
+                        if !tokens.is_client_active(client_id) {
+                            break;
+                        }
+                    }
+                    Err(broadcast::error::RecvError::Closed) => break,
+                },
+                item = rx.recv() => match item {
+                    Ok(()) => yield Ok(Event::default().data("changed")),
+                    Err(broadcast::error::RecvError::Lagged(_)) => {
+                        yield Ok(Event::default().data("changed"));
+                    }
+                    Err(broadcast::error::RecvError::Closed) => break,
+                }
+            }
+        }
+    }
+}
+
+/// Build the SSE stream for `/v1/user-dictionary/events` (test seam).
+#[cfg(test)]
 fn dict_events_stream(
     mut rx: broadcast::Receiver<()>,
 ) -> impl Stream<Item = Result<Event, std::convert::Infallible>> {
@@ -255,13 +288,25 @@ fn dict_events_stream(
 /// Pushes a `data: connected` event immediately on connection, then a
 /// `data: changed` event each time a user-dictionary sync/add/remove
 /// completes on the server. Clients use this to refresh their local word
-/// list in near-realtime. The stream stays open until the client disconnects
-/// or the server shuts down.
+/// list in near-realtime. The stream stays open until the client disconnects,
+/// its token is revoked, or the server shuts down.
 pub(super) async fn dict_events_handler<R: tauri::Runtime>(
     AxumState(state): AxumState<ApiState<R>>,
+    axum::Extension(super::AuthenticatedClient(client_id)): axum::Extension<
+        super::AuthenticatedClient,
+    >,
 ) -> Result<Sse<impl Stream<Item = Result<Event, std::convert::Infallible>>>, StatusCode> {
+    let revoked_rx = state.tokens.subscribe_revocations();
+    if !state.tokens.is_client_active(client_id) {
+        return Err(StatusCode::UNAUTHORIZED);
+    }
     let rx = state.dict_changed_tx.subscribe();
-    let stream = dict_events_stream(rx);
+    let stream = dict_events_stream_with_revocation(
+        rx,
+        revoked_rx,
+        std::sync::Arc::clone(&state.tokens),
+        client_id,
+    );
     // Keep-alive comments (`:\n\n` every 15s by default) prevent NAT / relay
     // idle timeouts from silently dropping the long-lived SSE stream.
     Ok(Sse::new(stream).keep_alive(KeepAlive::default()))

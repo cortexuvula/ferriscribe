@@ -48,7 +48,7 @@ use tokio::sync::Mutex;
 use medical_core::{
     error::{AppError, AppResult, ServiceKind},
     traits::AiProvider,
-    types::endpoint::http_url,
+    types::endpoint::endpoint_url,
     types::settings::AiProviderId,
     types::{
         CompletionRequest, CompletionResponse, Message, MessageContent, ModelInfo,
@@ -70,6 +70,7 @@ struct Destination {
     lan: Option<String>,
     tailscale: Option<String>,
     port: u16,
+    tls_fingerprint: Option<String>,
 }
 
 impl Destination {
@@ -78,6 +79,7 @@ impl Destination {
             lan: endpoint.lan.clone(),
             tailscale: endpoint.tailscale.clone(),
             port: endpoint.port,
+            tls_fingerprint: endpoint.tls_fingerprint.clone(),
         }
     }
 }
@@ -132,15 +134,20 @@ impl UrlCache {
         let resolved = match ep.resolve_base_url().await {
             Ok(url) => url,
             Err(probe) => {
+                let use_tls = ep.use_tls();
                 let endpoint = probe
                     .host
                     .as_deref()
-                    .map(|h| http_url(h, ep.port))
+                    .map(|h| endpoint_url(h, ep.port, use_tls))
                     .or_else(|| {
                         ep.lan
                             .as_deref()
-                            .map(|h| http_url(h, ep.port))
-                            .or_else(|| ep.tailscale.as_deref().map(|h| http_url(h, ep.port)))
+                            .map(|h| endpoint_url(h, ep.port, use_tls))
+                            .or_else(|| {
+                                ep.tailscale
+                                    .as_deref()
+                                    .map(|h| endpoint_url(h, ep.port, use_tls))
+                            })
                     })
                     .unwrap_or_else(|| "(unresolved)".into());
                 return Err(AppError::EndpointOffline {
@@ -205,6 +212,9 @@ pub struct AiRoute {
     /// When `true`, suppresses the reasoning/"thinking" phase per
     /// [`ProviderMeta::thinking`].
     pub thinking_disabled: bool,
+    /// HTTP client matching this route's TLS policy (pinned HTTPS when
+    /// `endpoint.tls_fingerprint` is set; shared plaintext client otherwise).
+    http: Client,
 }
 
 /// The bearer credential never reaches `Debug` output — only `has_bearer: bool`.
@@ -422,6 +432,10 @@ impl LocalOpenAiProvider {
         }
         let base_url = format!("{base}/v1");
         let http = build_http_client(meta.display)?;
+        let route_http = match ep.as_ref().and_then(|e| e.tls_fingerprint.as_deref()) {
+            Some(fp) => build_pinned_http_client(meta.display, fp)?,
+            None => http.clone(),
+        };
         let effective_bearer = bearer.or_else(|| ep.as_ref().and_then(|e| e.bearer.clone()));
         Ok(Self {
             meta,
@@ -433,6 +447,7 @@ impl LocalOpenAiProvider {
                 endpoint: ep,
                 bearer: effective_bearer,
                 thinking_disabled: false,
+                http: route_http,
             }),
         })
     }
@@ -459,7 +474,7 @@ impl LocalOpenAiProvider {
         let route = self.route.read().unwrap_or_else(|e| e.into_inner()).clone();
         BoundAiProvider {
             meta: self.meta,
-            http: self.http.clone(),
+            http: route.http.clone(),
             static_base_url: self.static_base_url.clone(),
             policy: self.policy.clone(),
             url_cache: Arc::clone(&self.url_cache),
@@ -514,11 +529,16 @@ impl LocalOpenAiProvider {
             )
             .map_err(|err| AppError::invalid_endpoint_for(err, self.meta.err_field))?;
         }
+        let new_http = match ep.as_ref().and_then(|e| e.tls_fingerprint.as_deref()) {
+            Some(fp) => build_pinned_http_client(self.meta.display, fp)?,
+            None => self.http.clone(),
+        };
         let new_bearer = ep.as_ref().and_then(|e| e.bearer.clone());
         {
             let mut route = self.route.write().unwrap_or_else(|e| e.into_inner());
             route.endpoint = ep;
             route.bearer = new_bearer;
+            route.http = new_http;
         }
         self.url_cache.clear().await;
         Ok(())
@@ -691,6 +711,22 @@ fn build_http_client(display: &str) -> AppResult<Client> {
         .read_timeout(std::time::Duration::from_secs(900))
         .build()
         .map_err(|e| AppError::ai_provider(format!("Failed to build {display} HTTP client: {e}")))
+}
+
+fn build_pinned_http_client(display: &str, tls_fingerprint: &str) -> AppResult<Client> {
+    let tls_cfg = medical_core::tls_pin::build_pinned_client_config(tls_fingerprint)
+        .map_err(|e| AppError::ai_provider(format!("Invalid TLS pin for {display}: {e}")))?;
+    Client::builder()
+        .redirect(reqwest::redirect::Policy::none())
+        .pool_max_idle_per_host(5)
+        .connect_timeout(std::time::Duration::from_secs(10))
+        .timeout(std::time::Duration::from_secs(900))
+        .read_timeout(std::time::Duration::from_secs(900))
+        .tls_backend_preconfigured(tls_cfg)
+        .build()
+        .map_err(|e| {
+            AppError::ai_provider(format!("Failed to build pinned {display} HTTP client: {e}"))
+        })
 }
 
 #[async_trait]
@@ -1092,6 +1128,7 @@ mod tests {
                 tailscale: None,
                 port: 9999,
                 bearer: None,
+                tls_fingerprint: None,
             };
             let err = LocalOpenAiProvider::new_with_endpoint(
                 m,
@@ -1108,6 +1145,7 @@ mod tests {
                 tailscale: Some("8.8.8.8".into()),
                 port: 9999,
                 bearer: None,
+                tls_fingerprint: None,
             };
             let err = LocalOpenAiProvider::new_with_endpoint(
                 m,
@@ -1124,6 +1162,7 @@ mod tests {
                 tailscale: Some("mac.tail161478.ts.net".into()),
                 port: 9999,
                 bearer: None,
+                tls_fingerprint: None,
             };
             assert!(
                 LocalOpenAiProvider::new_with_endpoint(
@@ -1181,6 +1220,7 @@ mod tests {
                 lan: Some("127.0.0.1".into()),
                 tailscale: None,
                 port: 9999,
+                tls_fingerprint: None,
             },
             ResolvedCache {
                 url: "http://stale:9999/v1".to_string(),
@@ -1225,6 +1265,7 @@ mod tests {
                 tailscale: None,
                 port,
                 bearer: None,
+                tls_fingerprint: None,
             }),
             false,
         )
@@ -1310,6 +1351,7 @@ mod tests {
                 tailscale: None,
                 port: 9999,
                 bearer: None,
+                tls_fingerprint: None,
             };
             let r = p.set_endpoint(Some(bad), false).await;
             assert!(
@@ -1333,6 +1375,7 @@ mod tests {
                 tailscale: Some("100.64.0.1".into()),
                 port: 9999,
                 bearer: None,
+                tls_fingerprint: None,
             };
             assert!(p.set_endpoint(Some(good), false).await.is_ok());
         }
@@ -1554,6 +1597,7 @@ mod tests {
                 tailscale: None,
                 port,
                 bearer: None,
+                tls_fingerprint: None,
             }),
             false,
         )
@@ -1790,6 +1834,7 @@ mod tests {
             tailscale: None,
             port: 11435,
             bearer: Some(secret.into()),
+            tls_fingerprint: None,
         };
         let p = LocalOpenAiProvider::new_with_endpoint(
             &ollama::META,
@@ -1869,6 +1914,7 @@ mod tests {
             tailscale: None,
             port: server_a.address().port(),
             bearer: Some("tok_alpha".into()),
+            tls_fingerprint: None,
         };
         let p = LocalOpenAiProvider::new_with_endpoint(
             &ollama::META,
@@ -1891,6 +1937,7 @@ mod tests {
             tailscale: None,
             port: server_b.address().port(),
             bearer: Some("tok_beta".into()),
+            tls_fingerprint: None,
         };
         p.set_endpoint(Some(ep_b), false).await.expect("rewire");
         p.set_thinking_disabled(true);
@@ -1943,12 +1990,14 @@ mod tests {
             tailscale: None,
             port: port_a,
             bearer: None,
+            tls_fingerprint: None,
         };
         let ep_b = RemoteEndpoint {
             lan: Some("127.0.0.1".into()),
             tailscale: None,
             port: port_b,
             bearer: None,
+            tls_fingerprint: None,
         };
 
         p.set_endpoint(Some(ep_a), false).await.unwrap();
@@ -2112,6 +2161,7 @@ mod offline_tests {
                     tailscale: None,
                     port,
                     bearer: None,
+                    tls_fingerprint: None,
                 }),
                 false,
             )

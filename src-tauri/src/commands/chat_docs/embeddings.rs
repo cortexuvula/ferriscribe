@@ -97,11 +97,9 @@ pub(crate) async fn embeddings_for_paired_endpoint(
                 reason: failure.reason,
                 provider_name: cfg.ai_provider.clone(),
             })?;
-    Ok(EmbeddingGenerator::new_openai_compatible(
-        Some(&origin),
-        Some(resolve_embedding_model(cfg)),
-    )?
-    .with_bearer_token(endpoint.bearer.clone()))
+    EmbeddingGenerator::new_openai_compatible(Some(&origin), Some(resolve_embedding_model(cfg)))?
+        .with_bearer_token(endpoint.bearer.clone())
+        .with_tls_fingerprint(endpoint.tls_fingerprint.as_deref())
 }
 
 /// Resolve the embedding generator from a frozen [`BoundAiProvider`] captured
@@ -117,11 +115,12 @@ pub(crate) async fn embeddings_for_bound(
     } else {
         bound.static_origin_url().to_string()
     };
-    Ok(EmbeddingGenerator::new_openai_compatible(
-        Some(&origin),
-        Some(resolve_embedding_model(cfg)),
-    )?
-    .with_bearer_token(bound.bearer().map(str::to_owned)))
+    let tls_fp = bound
+        .target_endpoint()
+        .and_then(|ep| ep.tls_fingerprint.as_deref());
+    EmbeddingGenerator::new_openai_compatible(Some(&origin), Some(resolve_embedding_model(cfg)))?
+        .with_bearer_token(bound.bearer().map(str::to_owned))
+        .with_tls_fingerprint(tls_fp)
 }
 
 /// Resolve the embedding generator for an active chat dispatch:
@@ -269,6 +268,7 @@ mod tests {
             tailscale: None,
             port: addr.port(),
             bearer: Some("office-pair-token".into()),
+            tls_fingerprint: None,
         };
         let mut cfg = AppConfig::default();
         cfg.ai_provider = "ollama".into();
@@ -365,6 +365,7 @@ mod tests {
                 tailscale: None,
                 port: paired_addr.port(),
                 bearer: Some(pair_token),
+                tls_fingerprint: None,
             };
             let (o_ep, l_ep, x_ep) = match provider_id {
                 "ollama" => (Some(ep), None, None),

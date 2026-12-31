@@ -662,6 +662,10 @@ pub(crate) async fn apply_generated_draft_inner(
     .await
     .map_err(crate::commands::join_err)??;
 
+    if matches!(result, ApplyDraftResult::Applied { .. }) {
+        state.notify_content_changed(&request.expected_recording_id);
+    }
+
     Ok(result)
 }
 

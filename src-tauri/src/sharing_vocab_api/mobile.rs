@@ -129,6 +129,16 @@ fn max_doc_chars(doc: DocType) -> usize {
 }
 /// Character cap for a recording filename on create.
 const MAX_FILENAME_CHARS: usize = 255;
+/// Character cap for `patient_name` on mobile recording creation.
+const MAX_PATIENT_NAME_CHARS: usize = 256;
+/// Character cap for `GenerateRequest.context` (matches `MAX_CONTEXT_CHARS`).
+const MAX_GENERATE_CONTEXT_CHARS: usize = 50_000;
+/// Serialized byte cap for `GenerateRequest.patient_context`.
+const MAX_GENERATE_PATIENT_CONTEXT_BYTES: usize = 50_000;
+/// Character cap for short text fields on `GenerateRequest`
+/// (`physician_name`, `specialty`, `reason`, `template`, `recipient_type`,
+/// `urgency`, `letter_type`).
+const MAX_GENERATE_SHORT_FIELD_CHARS: usize = 1_000;
 
 /// Read the stored synopsis off a recording's metadata — the
 /// medical-export crate's own reader (the synopsis has no dedicated column;
@@ -356,6 +366,42 @@ impl JobRegistry {
         drop(guard);
         // Best-effort: no SSE subscribers is not an error.
         let _ = self.changed.send(recording_id.to_string());
+    }
+
+    /// Atomically claim a `QUEUED` slot for `recording_id` only when no
+    /// non-terminal job is currently active for that recording. Returns
+    /// `Some(seq)` if claimed, or `None` if an active job is already in flight.
+    pub(super) fn try_claim_queued(&self, recording_id: &str) -> Option<u64> {
+        let mut guard = match self.inner.lock() {
+            Ok(g) => g,
+            Err(poisoned) => poisoned.into_inner(),
+        };
+        if let Some((_, snap)) = guard.get(recording_id)
+            && !stage_is_terminal(&snap.stage)
+        {
+            return None;
+        }
+        let seq = self
+            .next_seq
+            .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        if seq.is_multiple_of(64) {
+            let _ = prune_terminal(&mut guard, chrono::Duration::hours(24));
+        }
+        guard.insert(
+            recording_id.to_string(),
+            (
+                seq,
+                JobSnapshot {
+                    recording_id: recording_id.to_string(),
+                    stage: crate::job_stages::QUEUED.to_string(),
+                    error: None,
+                    updated_at: Utc::now().to_rfc3339(),
+                },
+            ),
+        );
+        drop(guard);
+        let _ = self.changed.send(recording_id.to_string());
+        Some(seq)
     }
 
     pub(super) fn get(&self, recording_id: &str) -> Option<JobSnapshot> {
@@ -732,10 +778,29 @@ pub(super) async fn create_recording_handler<R: tauri::Runtime>(
         })?,
     };
     let duration_seconds = req.duration_seconds;
-    let patient_name = req.patient_name;
+    let patient_name = match req.patient_name {
+        Some(raw) => {
+            let trimmed = raw.trim().to_string();
+            if trimmed.chars().count() > MAX_PATIENT_NAME_CHARS {
+                warn!("mobile: create recording rejected, patient_name exceeds cap");
+                return Err(StatusCode::BAD_REQUEST);
+            }
+            if trimmed.is_empty() {
+                None
+            } else {
+                Some(trimmed)
+            }
+        }
+        None => None,
+    };
 
     let db_check = with_conn(&state, move |db, conn| -> Result<Recording, StatusCode> {
-        let existing: i64 = conn
+        // Stage02 B1a (MobileReceive): acquire an IMMEDIATE transaction up
+        // front so duplicate-id check, row insert, and `mobile_receive`
+        // reservation serialize cleanly without deferred-upgrade busy races.
+        let tx = medical_db::unchecked_transaction_immediate(&conn)
+            .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?;
+        let existing: i64 = tx
             .query_row(
                 "SELECT COUNT(*) FROM recordings WHERE id = ?1",
                 [&id.to_string()],
@@ -749,42 +814,19 @@ pub(super) async fn create_recording_handler<R: tauri::Runtime>(
         rec.id = id;
         rec.duration_seconds = duration_seconds;
         rec.patient_name = patient_name;
-        // Stage02 B1a (MobileReceive): the created row is PARTIAL work —
-        // audio is still to arrive via PUT /v1/content/audio/{id}. The
-        // durable `mobile_receive` reservation is committed ATOMICALLY
-        // with the row insert, so a sidecar can enumerate the obligation
-        // (row exists, audio not yet landed / never landed) at a coherent
-        // boundary. It is drained when a binding publication finalizes
-        // verified local audio for this recording (see the audio PUT
-        // handler); a mobile client that never uploads leaves it honestly
-        // pending forever.
-        conn.execute_batch("BEGIN")
-            .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?;
-        let result: Result<Recording, StatusCode> = (|| {
-            RecordingsRepo::insert(&conn, &rec).map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?;
-            AudioArtifactsRepo::reserve(
-                &conn,
-                &id,
-                AudioObligation::Required,
-                AudioPlacement::RequiredHere,
-                EvidenceCategory::MobileReceive,
-                None,
-            )
-            .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?;
-            Ok(rec.clone())
-        })();
-        match result {
-            Ok(rec) => {
-                conn.execute_batch("COMMIT")
-                    .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?;
-                let _ = db; // insert needs only the connection
-                Ok(rec)
-            }
-            Err(e) => {
-                let _ = conn.execute_batch("ROLLBACK");
-                Err(e)
-            }
-        }
+        RecordingsRepo::insert(&tx, &rec).map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?;
+        AudioArtifactsRepo::reserve(
+            &tx,
+            &id,
+            AudioObligation::Required,
+            AudioPlacement::RequiredHere,
+            EvidenceCategory::MobileReceive,
+            None,
+        )
+        .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?;
+        tx.commit().map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?;
+        let _ = db; // insert needs only the connection
+        Ok(rec)
     })
     .await?;
 
@@ -830,8 +872,16 @@ pub(super) async fn job_status_handler<R: tauri::Runtime>(
 /// client doesn't wait a round-trip for state.
 pub(super) async fn job_events_handler<R: tauri::Runtime>(
     AxumState(state): AxumState<ApiState<R>>,
+    axum::Extension(super::AuthenticatedClient(client_id)): axum::Extension<
+        super::AuthenticatedClient,
+    >,
     Path(recording_id): Path<String>,
 ) -> Result<Sse<impl Stream<Item = Result<Event, Infallible>>>, StatusCode> {
+    let mut revoked_rx = state.tokens.subscribe_revocations();
+    if !state.tokens.is_client_active(client_id) {
+        return Err(StatusCode::UNAUTHORIZED);
+    }
+    let tokens = Arc::clone(&state.tokens);
     let mut rx = state.jobs.subscribe();
     let jobs = Arc::clone(&state.jobs);
     let rid = recording_id.clone();
@@ -848,31 +898,44 @@ pub(super) async fn job_events_handler<R: tauri::Runtime>(
             )),
         }
         loop {
-            match rx.recv().await {
-                Ok(id) if id == rid => {
-                    if let Some(snap) = jobs.get(&rid) {
-                        let key = (snap.stage.clone(), snap.updated_at.clone());
-                        if last_emitted.as_ref() != Some(&key) {
-                            last_emitted = Some(key);
-                            yield Ok(job_event(&snap));
+            tokio::select! {
+                biased;
+                rev = revoked_rx.recv() => match rev {
+                    Ok(revoked_id) if revoked_id == client_id => break,
+                    Ok(_) => continue,
+                    Err(tokio::sync::broadcast::error::RecvError::Lagged(_)) => {
+                        if !tokens.is_client_active(client_id) {
+                            break;
                         }
                     }
-                }
-                Ok(_) => continue,
-                Err(tokio::sync::broadcast::error::RecvError::Lagged(_)) => {
-                    // Broadcast channel overflowed; re-read the current snapshot
-                    // so terminal `completed`/`failed` states for this recording
-                    // are never dropped. Dedup by `(stage, updated_at)` so lag
-                    // caused by other recordings doesn't emit duplicates.
-                    if let Some(snap) = jobs.get(&rid) {
-                        let key = (snap.stage.clone(), snap.updated_at.clone());
-                        if last_emitted.as_ref() != Some(&key) {
-                            last_emitted = Some(key);
-                            yield Ok(job_event(&snap));
+                    Err(tokio::sync::broadcast::error::RecvError::Closed) => break,
+                },
+                item = rx.recv() => match item {
+                    Ok(id) if id == rid => {
+                        if let Some(snap) = jobs.get(&rid) {
+                            let key = (snap.stage.clone(), snap.updated_at.clone());
+                            if last_emitted.as_ref() != Some(&key) {
+                                last_emitted = Some(key);
+                                yield Ok(job_event(&snap));
+                            }
                         }
                     }
+                    Ok(_) => continue,
+                    Err(tokio::sync::broadcast::error::RecvError::Lagged(_)) => {
+                        // Broadcast channel overflowed; re-read the current snapshot
+                        // so terminal `completed`/`failed` states for this recording
+                        // are never dropped. Dedup by `(stage, updated_at)` so lag
+                        // caused by other recordings doesn't emit duplicates.
+                        if let Some(snap) = jobs.get(&rid) {
+                            let key = (snap.stage.clone(), snap.updated_at.clone());
+                            if last_emitted.as_ref() != Some(&key) {
+                                last_emitted = Some(key);
+                                yield Ok(job_event(&snap));
+                            }
+                        }
+                    }
+                    Err(tokio::sync::broadcast::error::RecvError::Closed) => break,
                 }
-                Err(tokio::sync::broadcast::error::RecvError::Closed) => break,
             }
         }
     };
@@ -1213,6 +1276,41 @@ pub(super) async fn validate_generate_request<R: tauri::Runtime>(
     req: &GenerateRequest,
 ) -> Result<DocType, StatusCode> {
     let doc = parse_doc_type(doc_type).ok_or(StatusCode::BAD_REQUEST)?;
+    if req
+        .context
+        .as_deref()
+        .is_some_and(|s| s.chars().count() > MAX_GENERATE_CONTEXT_CHARS)
+    {
+        warn!("mobile: generate rejected, context exceeds cap");
+        return Err(StatusCode::BAD_REQUEST);
+    }
+    if let Some(pc) = &req.patient_context {
+        let bytes = serde_json::to_vec(pc).map_err(|_| StatusCode::BAD_REQUEST)?;
+        if bytes.len() > MAX_GENERATE_PATIENT_CONTEXT_BYTES {
+            warn!("mobile: generate rejected, patient_context exceeds cap");
+            return Err(StatusCode::BAD_REQUEST);
+        }
+    }
+    for (name, field) in [
+        ("physician_name", &req.physician_name),
+        ("specialty", &req.specialty),
+        ("reason", &req.reason),
+        ("template", &req.template),
+        ("recipient_type", &req.recipient_type),
+        ("urgency", &req.urgency),
+        ("letter_type", &req.letter_type),
+    ] {
+        if field
+            .as_deref()
+            .is_some_and(|s| s.chars().count() > MAX_GENERATE_SHORT_FIELD_CHARS)
+        {
+            warn!(
+                field = name,
+                "mobile: generate rejected, short field exceeds cap"
+            );
+            return Err(StatusCode::BAD_REQUEST);
+        }
+    }
     if doc == DocType::PeerDiscussion {
         let filled =
             |v: &Option<String>| v.as_deref().map(str::trim).is_some_and(|s| !s.is_empty());
@@ -1244,22 +1342,126 @@ pub(super) async fn validate_generate_request<R: tauri::Runtime>(
     Ok(doc)
 }
 
-/// Register the generate route on the concrete (Wry) runtime.
-///
-/// The generation commands (`process_recording`, `generate_*`) are typed
-/// `AppHandle<Wry>`, so only this handler needs the concrete runtime — it
-/// is merged into the router in `spawn()` and excluded from the
-/// MockRuntime route tests. Its validation core
-/// ([`validate_generate_request`]) is what those tests exercise directly;
-/// the queue/dispatch half below stays covered by the JobRegistry tests
-/// plus the generation commands' own tests.
-pub(super) fn generate_route(state: ApiState<tauri::Wry>) -> axum::Router {
+pub(super) type GenerateDispatchFuture = std::pin::Pin<
+    Box<dyn std::future::Future<Output = medical_core::error::AppResult<String>> + Send>,
+>;
+
+pub(super) type GenerateDispatchFn<R> = Arc<
+    dyn Fn(tauri::AppHandle<R>, String, DocType, GenerateRequest) -> GenerateDispatchFuture
+        + Send
+        + Sync,
+>;
+
+struct GenerateRouteState<R: tauri::Runtime> {
+    api: ApiState<R>,
+    dispatch: GenerateDispatchFn<R>,
+    require_app_state: bool,
+}
+
+impl<R: tauri::Runtime> Clone for GenerateRouteState<R> {
+    fn clone(&self) -> Self {
+        Self {
+            api: self.api.clone(),
+            dispatch: Arc::clone(&self.dispatch),
+            require_app_state: self.require_app_state,
+        }
+    }
+}
+
+/// Register the generate route with an injectable generation-command dispatcher
+/// (generic over `tauri::Runtime`) so `MockRuntime` route tests can mount the
+/// exact production `/v1/recordings/{id}/generate/{doc_type}` route + middleware
+/// stack while faking only the `Wry`-bound command dispatch closure.
+#[cfg(test)]
+pub(super) fn generate_route_with_dispatch<R: tauri::Runtime>(
+    state: ApiState<R>,
+    dispatch: GenerateDispatchFn<R>,
+) -> axum::Router {
+    generate_route_inner(state, dispatch, false)
+}
+
+fn generate_route_inner<R: tauri::Runtime>(
+    state: ApiState<R>,
+    dispatch: GenerateDispatchFn<R>,
+    require_app_state: bool,
+) -> axum::Router {
     axum::Router::new()
         .route(
             "/v1/recordings/{id}/generate/{doc_type}",
-            axum::routing::post(generate_handler),
+            axum::routing::post(generate_handler::<R>),
         )
-        .with_state(state)
+        .with_state(GenerateRouteState {
+            api: state,
+            dispatch,
+            require_app_state,
+        })
+}
+
+/// Register the production generate route on the concrete (`Wry`) runtime.
+pub(super) fn generate_route(state: ApiState<tauri::Wry>) -> axum::Router {
+    let dispatch: GenerateDispatchFn<tauri::Wry> = Arc::new(|app, rid, doc, req| {
+        Box::pin(async move {
+            use tauri::Manager as _;
+            let st = app.state::<crate::state::AppState>();
+            match doc {
+                DocType::Soap => crate::commands::pipeline::process_recording(
+                    app.clone(),
+                    st,
+                    rid,
+                    req.context,
+                    req.template,
+                    req.patient_context,
+                )
+                .await
+                .map(|r| r.outcome),
+                DocType::Referral => crate::commands::generation::referral::generate_referral(
+                    app.clone(),
+                    st,
+                    rid,
+                    req.recipient_type,
+                    req.urgency,
+                    req.context,
+                    req.patient_context,
+                )
+                .await
+                .map(|r| r.outcome),
+                DocType::Letter => crate::commands::generation::letter::generate_letter(
+                    app.clone(),
+                    st,
+                    rid,
+                    req.letter_type,
+                    req.audience_id,
+                    req.context,
+                    req.patient_context,
+                )
+                .await
+                .map(|r| r.outcome),
+                DocType::Synopsis => {
+                    crate::commands::generation::synopsis::generate_synopsis(app.clone(), st, rid)
+                        .await
+                        .map(|r| r.outcome)
+                }
+                DocType::PeerDiscussion => {
+                    let physician = req.physician_name.unwrap_or_default();
+                    let specialty = req.specialty.unwrap_or_default();
+                    let reason = req.reason.unwrap_or_default();
+                    crate::commands::generation::peer_discussion::generate_peer_discussion(
+                        app.clone(),
+                        st,
+                        rid,
+                        physician,
+                        specialty,
+                        reason,
+                        req.context,
+                        req.patient_context,
+                    )
+                    .await
+                    .map(|r| r.outcome)
+                }
+            }
+        })
+    });
+    generate_route_inner(state, dispatch, true)
 }
 
 /// Queue a generation. 202 immediately; progress via `/v1/jobs`.
@@ -1267,95 +1469,44 @@ pub(super) fn generate_route(state: ApiState<tauri::Wry>) -> axum::Router {
 /// soap runs the full transcribe→SOAP pipeline (`process_recording`); the
 /// other four call their generation commands directly. All of them report
 /// through the same event-driven job registry.
-async fn generate_handler(
-    AxumState(state): AxumState<ApiState<tauri::Wry>>,
+async fn generate_handler<R: tauri::Runtime>(
+    AxumState(route_state): AxumState<GenerateRouteState<R>>,
     Path((recording_id, doc_type)): Path<(String, String)>,
     Json(req): Json<GenerateRequest>,
 ) -> Result<StatusCode, StatusCode> {
     use tauri::Manager as _;
 
-    let doc = validate_generate_request(&state, &recording_id, &doc_type, &req).await?;
+    let state = &route_state.api;
+    let doc = validate_generate_request(state, &recording_id, &doc_type, &req).await?;
 
     // AppState is managed whenever the sharing lifecycle (which owns this
     // API) could have started it; guard anyway so a misordered startup
     // degrades to 503 instead of panicking inside `state()`.
-    if state
-        .app_handle
-        .try_state::<crate::state::AppState>()
-        .is_none()
+    if route_state.require_app_state
+        && state
+            .app_handle
+            .try_state::<crate::state::AppState>()
+            .is_none()
     {
         warn!("mobile: generate rejected, AppState not managed (503)");
         return Err(StatusCode::SERVICE_UNAVAILABLE);
     }
 
-    let seq = state
-        .jobs
-        .mark(&recording_id, crate::job_stages::QUEUED, None);
+    let Some(seq) = state.jobs.try_claim_queued(&recording_id) else {
+        warn!(
+            recording_id = %recording_id,
+            doc_type = doc.as_str(),
+            "mobile: generate rejected, job already in flight (409)"
+        );
+        return Err(StatusCode::CONFLICT);
+    };
     let app = state.app_handle.clone();
     let jobs = Arc::clone(&state.jobs);
+    let dispatch = Arc::clone(&route_state.dispatch);
     let rid = recording_id.clone();
 
     tokio::spawn(async move {
-        // State borrowed from the owned handle keeps the future 'static.
-        let st = app.state::<crate::state::AppState>();
-        let result = match doc {
-            DocType::Soap => crate::commands::pipeline::process_recording(
-                app.clone(),
-                st,
-                rid.clone(),
-                req.context.clone(),
-                req.template.clone(),
-                req.patient_context.clone(),
-            )
-            .await
-            .map(|r| r.outcome),
-            DocType::Referral => crate::commands::generation::referral::generate_referral(
-                app.clone(),
-                st,
-                rid.clone(),
-                req.recipient_type.clone(),
-                req.urgency.clone(),
-                req.context.clone(),
-                req.patient_context.clone(),
-            )
-            .await
-            .map(|r| r.outcome),
-            DocType::Letter => crate::commands::generation::letter::generate_letter(
-                app.clone(),
-                st,
-                rid.clone(),
-                req.letter_type.clone(),
-                req.audience_id,
-                req.context.clone(),
-                req.patient_context.clone(),
-            )
-            .await
-            .map(|r| r.outcome),
-            DocType::Synopsis => crate::commands::generation::synopsis::generate_synopsis(
-                app.clone(),
-                st,
-                rid.clone(),
-            )
-            .await
-            .map(|r| r.outcome),
-            DocType::PeerDiscussion => {
-                let physician = req.physician_name.clone().unwrap_or_default();
-                let specialty = req.specialty.clone().unwrap_or_default();
-                let reason = req.reason.clone().unwrap_or_default();
-                crate::commands::generation::peer_discussion::generate_peer_discussion(
-                    app.clone(),
-                    st,
-                    rid.clone(),
-                    physician,
-                    specialty,
-                    reason,
-                    req.context.clone(),
-                    req.patient_context.clone(),
-                )
-                .await
-                .map(|r| r.outcome)
-            }
-        };
+        let result = dispatch(app, rid.clone(), doc, req).await;
         // Safety net: the in-command events normally set the terminal stage
         // (advancing the sequence, which suppresses this). This only lands
         // when no event fired since queue time — e.g. the generation lock
@@ -1378,9 +1529,12 @@ async fn generate_handler(
                 crate::commands::generation::STATUS_CANCELLED,
                 None,
             ),
-            Err(e) => {
-                jobs.mark_if_current(&rid, seq, crate::job_stages::FAILED, Some(e.to_string()))
-            }
+            Err(e) => jobs.mark_if_current(
+                &rid,
+                seq,
+                crate::job_stages::FAILED,
+                sanitize_job_error(Some(e.to_string())),
+            ),
         }
     });
 

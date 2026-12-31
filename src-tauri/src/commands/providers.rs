@@ -38,6 +38,55 @@ async fn validate_probe_host(state: &AppState, host: &str) -> AppResult<()> {
     Ok(())
 }
 
+/// Check whether `(host, port)` matches the currently paired Office Server's
+/// advertised host and service port, and if so return its pinned TLS
+/// fingerprint (`Some("sha256:...")`). Returns `None` for custom/local
+/// servers or legacy plaintext pairings.
+async fn resolve_paired_tls_for_target(state: &AppState, host: &str, port: u16) -> Option<String> {
+    let paired = state.pairing_cache.load_paired_connection().await?;
+    let fp = paired.tls_fingerprint.as_deref()?;
+    let norm_host = host
+        .trim()
+        .strip_prefix('[')
+        .and_then(|s| s.strip_suffix(']'))
+        .unwrap_or(host.trim());
+    let host_matches = [paired.lan.as_deref(), paired.tailscale.as_deref()]
+        .into_iter()
+        .flatten()
+        .any(|h| {
+            let bare = h
+                .trim()
+                .strip_prefix('[')
+                .and_then(|s| s.strip_suffix(']'))
+                .unwrap_or(h.trim());
+            bare.eq_ignore_ascii_case(norm_host)
+        });
+    if !host_matches {
+        return None;
+    }
+    let port_matches = port == paired.ports.ollama
+        || port == paired.ports.whisper
+        || port == paired.ports.pairing
+        || paired.ports.lmstudio == Some(port)
+        || paired.ports.omlx == Some(port)
+        || paired.ports.vocab == Some(port);
+    port_matches.then(|| fp.to_string())
+}
+
+fn build_probe_client_for_tls(
+    fallback: &reqwest::Client,
+    tls_fingerprint: Option<&str>,
+    timeout: Duration,
+) -> AppResult<(reqwest::Client, bool)> {
+    if let Some(fp) = tls_fingerprint {
+        let client = medical_core::tls_pin::build_pinned_reqwest_client(fp, Some(timeout))
+            .map_err(|e| AppError::Config(format!("Invalid paired Office Server TLS pin: {e}")))?;
+        Ok((client, true))
+    } else {
+        Ok((fallback.clone(), false))
+    }
+}
+
 /// Inner reachability check — exposed as a pure async fn so unit tests can
 /// call it without constructing `tauri::State`. The Tauri command is a thin
 /// wrapper around this.
@@ -45,6 +94,7 @@ async fn validate_probe_host(state: &AppState, host: &str) -> AppResult<()> {
 /// Returns Ok(()) for any HTTP response *except* 401/403 — auth failures
 /// surface as EndpointOffline so the polling pill reflects them. Network
 /// errors (connect/timeout/DNS/TLS) flow through classify_reqwest_error.
+#[cfg(test)]
 async fn probe_endpoint_reachable_inner(
     client: &reqwest::Client,
     service: ServiceKind,
@@ -54,14 +104,36 @@ async fn probe_endpoint_reachable_inner(
     probe_path: String,
     api_key: Option<String>,
 ) -> AppResult<()> {
+    probe_endpoint_reachable_inner_with_tls(
+        client,
+        service,
+        provider_name,
+        host,
+        port,
+        probe_path,
+        api_key,
+        false,
+    )
+    .await
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn probe_endpoint_reachable_inner_with_tls(
+    client: &reqwest::Client,
+    service: ServiceKind,
+    provider_name: String,
+    host: String,
+    port: u16,
+    probe_path: String,
+    api_key: Option<String>,
+    use_tls: bool,
+) -> AppResult<()> {
     let effective_host = if host.is_empty() {
         "localhost".to_string()
     } else {
         host
     };
-    // http_url brackets IPv6 literals — a raw format! would make reqwest
-    // fail URL parsing with an opaque "Builder error".
-    let base_url = medical_core::types::http_url(&effective_host, port);
+    let base_url = medical_core::types::endpoint_url(&effective_host, port, use_tls);
     let url = format!(
         "{}/{}",
         base_url.trim_end_matches('/'),
@@ -117,14 +189,21 @@ pub async fn probe_endpoint_reachable(
     api_key: Option<String>,
 ) -> AppResult<()> {
     validate_probe_host(&state, &host).await?;
-    probe_endpoint_reachable_inner(
+    let tls_fp = resolve_paired_tls_for_target(&state, &host, port).await;
+    let (client, use_tls) = build_probe_client_for_tls(
         &state.http_client,
+        tls_fp.as_deref(),
+        Duration::from_secs(3),
+    )?;
+    probe_endpoint_reachable_inner_with_tls(
+        &client,
         service,
         provider_name,
         host,
         port,
         probe_path,
         api_key,
+        use_tls,
     )
     .await
 }
@@ -406,6 +485,7 @@ struct ProbeSpec {
 /// Shared body of the test-connection commands: GET the service's model
 /// listing (with a Bearer key when supplied), classify transport failures
 /// into actionable messages, and count the advertised models.
+#[cfg(test)]
 async fn test_models_endpoint(
     http_client: &reqwest::Client,
     host: &str,
@@ -413,11 +493,21 @@ async fn test_models_endpoint(
     api_key: Option<&str>,
     spec: &ProbeSpec,
 ) -> AppResult<String> {
+    test_models_endpoint_with_tls(http_client, host, port, api_key, false, spec).await
+}
+
+async fn test_models_endpoint_with_tls(
+    http_client: &reqwest::Client,
+    host: &str,
+    port: u16,
+    api_key: Option<&str>,
+    use_tls: bool,
+    spec: &ProbeSpec,
+) -> AppResult<String> {
     let effective_host = if host.is_empty() { "localhost" } else { host };
-    // http_url brackets IPv6 literals (see probe_endpoint_reachable_inner).
     let url = format!(
         "{}{}",
-        medical_core::types::http_url(effective_host, port),
+        medical_core::types::endpoint_url(effective_host, port, use_tls),
         spec.path
     );
 
@@ -500,11 +590,18 @@ pub async fn test_lmstudio_connection(
     api_key: Option<String>,
 ) -> AppResult<String> {
     validate_probe_host(&state, &host).await?;
-    test_models_endpoint(
+    let tls_fp = resolve_paired_tls_for_target(&state, &host, port).await;
+    let (client, use_tls) = build_probe_client_for_tls(
         &state.http_client,
+        tls_fp.as_deref(),
+        Duration::from_secs(5),
+    )?;
+    test_models_endpoint_with_tls(
+        &client,
         &host,
         port,
         api_key.as_deref(),
+        use_tls,
         &ProbeSpec {
             service: "LM Studio",
             path: "/v1/models",
@@ -531,11 +628,18 @@ pub async fn test_omlx_connection(
     api_key: Option<String>,
 ) -> AppResult<String> {
     validate_probe_host(&state, &host).await?;
-    test_models_endpoint(
+    let tls_fp = resolve_paired_tls_for_target(&state, &host, port).await;
+    let (client, use_tls) = build_probe_client_for_tls(
         &state.http_client,
+        tls_fp.as_deref(),
+        Duration::from_secs(5),
+    )?;
+    test_models_endpoint_with_tls(
+        &client,
         &host,
         port,
         api_key.as_deref(),
+        use_tls,
         &ProbeSpec {
             service: "oMLX",
             path: "/v1/models",
@@ -561,11 +665,18 @@ pub async fn test_stt_remote_connection(
     api_key: Option<String>,
 ) -> AppResult<String> {
     validate_probe_host(&state, &host).await?;
-    test_models_endpoint(
+    let tls_fp = resolve_paired_tls_for_target(&state, &host, port).await;
+    let (client, use_tls) = build_probe_client_for_tls(
         &state.http_client,
+        tls_fp.as_deref(),
+        Duration::from_secs(10),
+    )?;
+    test_models_endpoint_with_tls(
+        &client,
         &host,
         port,
         api_key.as_deref(),
+        use_tls,
         &ProbeSpec {
             service: "the Whisper server",
             path: "/v1/models",
@@ -592,11 +703,18 @@ pub async fn test_ollama_connection(
     api_key: Option<String>,
 ) -> AppResult<String> {
     validate_probe_host(&state, &host).await?;
-    test_models_endpoint(
+    let tls_fp = resolve_paired_tls_for_target(&state, &host, port).await;
+    let (client, use_tls) = build_probe_client_for_tls(
         &state.http_client,
+        tls_fp.as_deref(),
+        Duration::from_secs(5),
+    )?;
+    test_models_endpoint_with_tls(
+        &client,
         &host,
         port,
         api_key.as_deref(),
+        use_tls,
         &ProbeSpec {
             service: "Ollama",
             path: "/api/tags",
@@ -775,6 +893,20 @@ pub(crate) async fn preflight_ai_dispatch(
     if is_loopback_origin_host(&host) {
         return Ok(());
     }
+    if let Some(fp) = bound
+        .target_endpoint()
+        .and_then(|ep| ep.tls_fingerprint.as_deref())
+    {
+        return probe_pinned_endpoint_for_command(
+            ServiceKind::AiProvider,
+            bound.display_name(),
+            &origin,
+            bound.probe_path(),
+            bound.bearer(),
+            fp,
+        )
+        .await;
+    }
     medical_core::preflight::probe_endpoint_for_command(
         ServiceKind::AiProvider,
         bound.display_name(),
@@ -786,6 +918,55 @@ pub(crate) async fn preflight_ai_dispatch(
     .await
 }
 
+/// Command-preflight probe over pinned self-signed HTTPS, preserving the exact
+/// `ProceedOnResponseTimeout` semantics of `probe_endpoint_for_command`.
+async fn probe_pinned_endpoint_for_command(
+    service: ServiceKind,
+    provider_name: &str,
+    base_url: &str,
+    probe_path: &str,
+    bearer: Option<&str>,
+    tls_fingerprint: &str,
+) -> AppResult<()> {
+    let tls_cfg = medical_core::tls_pin::build_pinned_client_config(tls_fingerprint)
+        .map_err(|e| AppError::Config(format!("Invalid paired Office Server TLS pin: {e}")))?;
+    let client = reqwest::Client::builder()
+        .redirect(reqwest::redirect::Policy::none())
+        .connect_timeout(medical_core::preflight::PROBE_CONNECT_TIMEOUT)
+        .timeout(medical_core::preflight::PROBE_TIMEOUT)
+        .tls_backend_preconfigured(tls_cfg)
+        .build()
+        .map_err(|e| AppError::Config(format!("Cannot build pinned preflight client: {e}")))?;
+    let url = format!(
+        "{}/{}",
+        base_url.trim_end_matches('/'),
+        probe_path.trim_start_matches('/'),
+    );
+    let mut req = client.get(&url);
+    if let Some(token) = bearer.filter(|s| !s.is_empty()) {
+        req = req.bearer_auth(token);
+    }
+    match req.send().await {
+        Ok(_) => Ok(()),
+        Err(e) => {
+            if e.is_timeout() && !e.is_connect() {
+                tracing::warn!(
+                    provider = provider_name,
+                    "pinned preflight response timed out after connect; proceeding"
+                );
+                return Ok(());
+            }
+            let reason = classify_reqwest_error(&e).unwrap_or(OfflineReason::ConnectionRefused);
+            Err(AppError::EndpointOffline {
+                service,
+                endpoint: base_url.to_string(),
+                reason,
+                provider_name: provider_name.to_string(),
+            })
+        }
+    }
+}
+
 /// Keep secrets at the application boundary; core probes receive only this call's bearer.
 pub(crate) async fn preflight_for_command(
     state: &AppState,
@@ -795,15 +976,59 @@ pub(crate) async fn preflight_for_command(
     if !medical_core::preflight::remote_probe_needed(kind, config)? {
         return Ok(());
     }
-    let slot = match kind {
-        medical_core::preflight::CommandKind::Transcribe => "stt_remote_api_key".to_string(),
-        _ => format!("{}_api_key", config.ai_provider),
+    let (slot, target_host, target_port, probe_path, service, provider_name) = match kind {
+        medical_core::preflight::CommandKind::Transcribe => (
+            "stt_remote_api_key".to_string(),
+            config.stt_remote_host.clone(),
+            config.stt_remote_port,
+            "/v1/models",
+            ServiceKind::RemoteStt,
+            "Whisper STT",
+        ),
+        _ => match config.ai_provider.as_str() {
+            "lmstudio" => (
+                "lmstudio_api_key".to_string(),
+                config.lmstudio_host.clone(),
+                config.lmstudio_port,
+                "/v1/models",
+                ServiceKind::AiProvider,
+                "LM Studio",
+            ),
+            "omlx" => (
+                "omlx_api_key".to_string(),
+                config.omlx_host.clone(),
+                config.omlx_port,
+                "/v1/models",
+                ServiceKind::AiProvider,
+                "oMLX",
+            ),
+            _ => (
+                "ollama_api_key".to_string(),
+                config.ollama_host.clone(),
+                config.ollama_port,
+                "/api/tags",
+                ServiceKind::AiProvider,
+                "Ollama",
+            ),
+        },
     };
     let keys = Arc::clone(&state.keys);
     let bearer = tokio::task::spawn_blocking(move || keys.get_key(&slot))
         .await
         .map_err(crate::commands::join_err)?
         .map_err(|_| AppError::Config("Cannot read preflight credential".into()))?;
+    if let Some(fp) = resolve_paired_tls_for_target(state, &target_host, target_port).await {
+        let origin = medical_core::types::https_url(&target_host, target_port);
+        return probe_pinned_endpoint_for_command(
+            service,
+            provider_name,
+            &origin,
+            probe_path,
+            bearer.as_deref(),
+            &fp,
+        )
+        .await;
+    }
     medical_core::preflight::preflight_with_bearer(kind, config, bearer.as_deref()).await
 }
 
@@ -1079,6 +1304,7 @@ pub(crate) mod tests {
                 omlx: None,
                 vocab: None,
             },
+            tls_fingerprint: None,
         };
         let path = crate::commands::sharing::test_app_data_dir()
             .unwrap()
@@ -1386,6 +1612,7 @@ pub(crate) mod tests {
                 omlx: None,
                 vocab: None,
             },
+            tls_fingerprint: None,
         };
         let path = sharing::test_app_data_dir()
             .unwrap()
@@ -1706,6 +1933,7 @@ pub(crate) mod tests {
             tailscale: None,
             port: server_a.address().port(),
             bearer: Some("token-a".into()),
+            tls_fingerprint: None,
         };
         let mut handles =
             crate::state::init_ai_providers(&config, Some(&state.keys), None, None, Some(ep_a));
@@ -1727,6 +1955,7 @@ pub(crate) mod tests {
             tailscale: None,
             port: server_b.address().port(),
             bearer: Some("token-b".into()),
+            tls_fingerprint: None,
         };
         state
             .omlx_provider

@@ -1235,6 +1235,8 @@ async fn finalize_stopped_recording_after_drop(
         .map_err(crate::commands::join_err)??;
     }
 
+    state.notify_content_changed(&recording_uuid.to_string());
+
     // Spawn background encryption — don't block stop_recording.
     // The reader handles both plaintext and encrypted files (checks FE1 magic),
     // so transcription works regardless. The atomic rename guarantees the reader

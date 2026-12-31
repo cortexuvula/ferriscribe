@@ -1360,6 +1360,9 @@ pub(crate) async fn publish_transcript_output(
                 },
             }
         };
+        if matches!(&outcome, ProducerPublishOutcome::Applied { .. }) {
+            coordinator.notify_content_committed(&start_snapshot_for_task.recording_id.to_string());
+        }
         // PreservationFailed → bounded process-owned retry memory ONLY for
         // retryable failures (#9.1). Terminal lifecycle refusals ("not_active",
         // "incarnation") MUST NOT enter retry_drafts.
@@ -2669,6 +2672,7 @@ mod dispatch_guard_tests {
             tailscale: None,
             port: server.address().port(),
             bearer: None,
+            tls_fingerprint: None,
         }
     }
 
@@ -2691,6 +2695,7 @@ mod dispatch_guard_tests {
             tailscale: None,
             port,
             bearer: bearer.map(str::to_owned),
+            tls_fingerprint: None,
         });
         let (state, data) = state_with_remote(cfg, endpoint).await;
         Rig {

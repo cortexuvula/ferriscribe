@@ -198,6 +198,7 @@ async fn wire_upstream_endpoints(state: &AppState, config: &SharingConfig) -> Ap
             tailscale: None,
             port,
             bearer: None,
+            tls_fingerprint: None,
         })
     };
     let local_ollama = endpoint(11434);
@@ -259,6 +260,7 @@ pub(crate) async fn point_remote_stt_at_local_upstream(
         tailscale: None,
         port,
         bearer: None,
+        tls_fingerprint: None,
     });
     let provider = { state.remote_stt_provider.read().await.clone() };
     match provider {
@@ -623,20 +625,20 @@ async fn build_sharing_config(
     })
 }
 
-/// Opt-in environment variable enabling pinned self-signed TLS on live Office
-/// Server listeners (`1` / `true`). Defaults to disabled (`None`) until
-/// client-side HTTPS/pinning is wired across all desktop/mobile clients so
-/// existing plaintext clients keep connecting without disruption.
+/// Environment variable controlling pinned self-signed TLS on live Office
+/// Server listeners. Pinned TLS is enabled by default (`app_data/tls`); set
+/// `FERRISCRIBE_OFFICE_TLS=0` or `false` (case-insensitive) only as an
+/// emergency plaintext opt-out for legacy clients.
 const OFFICE_TLS_ENV: &str = "FERRISCRIBE_OFFICE_TLS";
 
 fn resolve_office_tls_dir(
     app_data: &std::path::Path,
     env_val: Option<&str>,
 ) -> Option<std::path::PathBuf> {
-    let enabled = env_val
+    let disabled = env_val
         .map(str::trim)
-        .is_some_and(|v| v == "1" || v.eq_ignore_ascii_case("true"));
-    enabled.then(|| app_data.join("tls"))
+        .is_some_and(|v| v == "0" || v.eq_ignore_ascii_case("false"));
+    (!disabled).then(|| app_data.join("tls"))
 }
 
 /// The engine the host has installed BESIDES its own, when both are set up.
@@ -2084,18 +2086,30 @@ int main(int argc, char **argv) {
     #[test]
     fn build_sharing_config_gates_office_tls_opt_in_and_wires_vocab_api_acceptor() {
         let base = std::path::Path::new("/tmp/ferriscribe-test-data");
-        assert_eq!(super::resolve_office_tls_dir(base, None), None);
-        assert_eq!(super::resolve_office_tls_dir(base, Some("")), None);
-        assert_eq!(super::resolve_office_tls_dir(base, Some("0")), None);
-        assert_eq!(super::resolve_office_tls_dir(base, Some("false")), None);
+        assert_eq!(
+            super::resolve_office_tls_dir(base, None),
+            Some(base.join("tls"))
+        );
+        assert_eq!(
+            super::resolve_office_tls_dir(base, Some("")),
+            Some(base.join("tls"))
+        );
         assert_eq!(
             super::resolve_office_tls_dir(base, Some("1")),
+            Some(base.join("tls"))
+        );
+        assert_eq!(
+            super::resolve_office_tls_dir(base, Some("true")),
             Some(base.join("tls"))
         );
         assert_eq!(
             super::resolve_office_tls_dir(base, Some("TRUE")),
             Some(base.join("tls"))
         );
+        assert_eq!(super::resolve_office_tls_dir(base, Some("0")), None);
+        assert_eq!(super::resolve_office_tls_dir(base, Some("false")), None);
+        assert_eq!(super::resolve_office_tls_dir(base, Some("FALSE")), None);
+        assert_eq!(super::resolve_office_tls_dir(base, Some("  0  ")), None);
 
         let code: String = include_str!("lifecycle.rs")
             .lines()
@@ -2113,8 +2127,8 @@ int main(int argc, char **argv) {
         assert!(
             build.contains("resolve_office_tls_dir(&app_data")
                 && build.contains("OFFICE_TLS_ENV")
-                && !build.contains("tls_dir: Some("),
-            "live Office Server TLS must stay behind the FERRISCRIBE_OFFICE_TLS opt-in gate until clients speak HTTPS"
+                && !build.contains("tls_dir: None"),
+            "live Office Server TLS must resolve via resolve_office_tls_dir + OFFICE_TLS_ENV"
         );
         let start = code
             .split("async fn start_sharing_locked(")
@@ -2125,6 +2139,263 @@ int main(int argc, char **argv) {
             start.contains("spawn_with_tls(") && start.contains("service.tls_acceptor()"),
             "vocab API must inherit the Office Server's TLS acceptor"
         );
+    }
+
+    #[tokio::test]
+    async fn resolve_office_tls_dir_drives_real_sharing_service_default_on_https_and_opt_out_http()
+    {
+        use axum::routing::get;
+        use medical_core::types::RemoteEndpoint;
+        use std::time::Duration;
+
+        // Fake upstream LM Studio backend answering /v1/models so
+        // SharingService's readiness gate binds the LM Studio auth proxy.
+        let upstream_listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let upstream_port = upstream_listener.local_addr().unwrap().port();
+        let upstream_task = tokio::spawn(async move {
+            let app = axum::Router::new().route(
+                "/v1/models",
+                get(|| async {
+                    axum::Json(serde_json::json!({
+                        "data": [{ "id": "clinical-llm-8b" }]
+                    }))
+                }),
+            );
+            let _ = axum::serve(upstream_listener, app).await;
+        });
+
+        let alloc_free_port = || async {
+            let l = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+            l.local_addr().unwrap().port()
+        };
+
+        // 1. Default-on production config (`FERRISCRIBE_OFFICE_TLS` unset -> None).
+        {
+            let dir = tempfile::tempdir().unwrap();
+            let pairing_port = alloc_free_port().await;
+            let ollama_proxy_port = alloc_free_port().await;
+            let whisper_proxy_port = alloc_free_port().await;
+            let lm_proxy_port = alloc_free_port().await;
+            let vocab_port = alloc_free_port().await;
+            let whisper_internal_port = alloc_free_port().await;
+
+            let cfg = medical_sharing::SharingConfig {
+                friendly_name: "Default-On TLS Server".into(),
+                ollama_proxy_port,
+                whisper_proxy_port,
+                pairing_port,
+                whisper_internal_port,
+                lmstudio_internal_port: Some(upstream_port),
+                lmstudio_proxy_port: Some(lm_proxy_port),
+                omlx_internal_port: None,
+                omlx_proxy_port: None,
+                vocab_port,
+                token_store_path: dir.path().join("tokens.db"),
+                token_store_key: [0x42u8; 32],
+                binary_dir: dir.path().join("bin"),
+                whisper_model_path: std::path::PathBuf::from("never"),
+                whisper_internal_api_key: "k".into(),
+                tls_dir: super::resolve_office_tls_dir(dir.path(), None),
+                ..Default::default()
+            };
+            assert!(
+                cfg.tls_dir.is_some(),
+                "default-on resolve_office_tls_dir(None) must yield Some(tls_dir)"
+            );
+            let svc = medical_sharing::SharingService::new(cfg).expect("init default-on TLS svc");
+            let fp = svc
+                .tls_fingerprint()
+                .expect("default-on TLS service must expose fingerprint")
+                .to_string();
+            svc.start_with_gate(Duration::from_secs(2))
+                .await
+                .expect("start default-on TLS service");
+
+            // Probe /info over HTTPS with leaf-cert verification.
+            let info_url = format!(
+                "{}/info",
+                medical_core::types::https_url("127.0.0.1", pairing_port)
+            );
+            let (leaf_fp, resp) = medical_core::tls_pin::probe_tls_leaf_fingerprint_and_get(
+                &info_url,
+                Duration::from_secs(3),
+                Duration::from_secs(5),
+            )
+            .await
+            .expect("default-on HTTPS /info probe must succeed");
+            assert_eq!(leaf_fp, fp);
+            let info_json: serde_json::Value = resp.json().await.unwrap();
+            assert_eq!(info_json["tls_fingerprint"].as_str(), Some(fp.as_str()));
+            assert_eq!(
+                info_json["ports"]["lmstudio"].as_u64(),
+                Some(lm_proxy_port as u64)
+            );
+
+            // Enroll via pinned RemoteEndpoint over HTTPS.
+            let code = svc.pairing_state().issue_code().await;
+            let pairing_ep = RemoteEndpoint {
+                lan: Some("127.0.0.1".into()),
+                tailscale: None,
+                port: pairing_port,
+                bearer: None,
+                tls_fingerprint: Some(fp.clone()),
+            };
+            let pairing_base = pairing_ep.resolve_base_url().await.unwrap();
+            assert!(pairing_base.starts_with("https://"));
+            let enroll_json: serde_json::Value = pairing_ep
+                .build_http_client(Some(Duration::from_secs(5)))
+                .unwrap()
+                .post(format!("{pairing_base}/pair/enroll"))
+                .json(&serde_json::json!({ "code": code, "label": "u8-tls-client" }))
+                .send()
+                .await
+                .expect("HTTPS enroll must succeed")
+                .error_for_status()
+                .unwrap()
+                .json()
+                .await
+                .unwrap();
+            let token = enroll_json["token"].as_str().unwrap().to_string();
+
+            // Matching pin succeeds against the live TLS auth proxy.
+            let proxy_ep = RemoteEndpoint {
+                lan: Some("127.0.0.1".into()),
+                tailscale: None,
+                port: lm_proxy_port,
+                bearer: Some(token.clone()),
+                tls_fingerprint: Some(fp),
+            };
+            let proxy_base = proxy_ep.resolve_base_url().await.unwrap();
+            let models: serde_json::Value = proxy_ep
+                .build_http_client(Some(Duration::from_secs(5)))
+                .unwrap()
+                .get(format!("{proxy_base}/v1/models"))
+                .bearer_auth(&token)
+                .send()
+                .await
+                .expect("pinned HTTPS proxy request must succeed")
+                .error_for_status()
+                .unwrap()
+                .json()
+                .await
+                .unwrap();
+            assert_eq!(models["data"][0]["id"].as_str(), Some("clinical-llm-8b"));
+
+            // Mismatched pin fails closed.
+            let bad_ep = RemoteEndpoint {
+                lan: Some("127.0.0.1".into()),
+                tailscale: None,
+                port: lm_proxy_port,
+                bearer: Some(token),
+                tls_fingerprint: Some(format!("sha256:{}", "00".repeat(32))),
+            };
+            let err = bad_ep
+                .build_http_client(Some(Duration::from_secs(5)))
+                .unwrap()
+                .get(format!("{proxy_base}/v1/models"))
+                .send()
+                .await
+                .expect_err("wrong TLS pin must fail closed");
+            assert!(err.is_connect() || err.is_request());
+
+            svc.stop().await.expect("stop sharing service");
+        }
+
+        // 2. Explicit opt-out (`FERRISCRIBE_OFFICE_TLS=0` -> plaintext HTTP).
+        {
+            let dir = tempfile::tempdir().unwrap();
+            let pairing_port = alloc_free_port().await;
+            let ollama_proxy_port = alloc_free_port().await;
+            let whisper_proxy_port = alloc_free_port().await;
+            let lm_proxy_port = alloc_free_port().await;
+            let vocab_port = alloc_free_port().await;
+            let whisper_internal_port = alloc_free_port().await;
+
+            let cfg = medical_sharing::SharingConfig {
+                friendly_name: "Opt-Out HTTP Server".into(),
+                ollama_proxy_port,
+                whisper_proxy_port,
+                pairing_port,
+                whisper_internal_port,
+                lmstudio_internal_port: Some(upstream_port),
+                lmstudio_proxy_port: Some(lm_proxy_port),
+                omlx_internal_port: None,
+                omlx_proxy_port: None,
+                vocab_port,
+                token_store_path: dir.path().join("tokens.db"),
+                token_store_key: [0x43u8; 32],
+                binary_dir: dir.path().join("bin"),
+                whisper_model_path: std::path::PathBuf::from("never"),
+                whisper_internal_api_key: "k".into(),
+                tls_dir: super::resolve_office_tls_dir(dir.path(), Some("0")),
+                ..Default::default()
+            };
+            assert!(
+                cfg.tls_dir.is_none(),
+                "FERRISCRIBE_OFFICE_TLS=0 must yield None"
+            );
+            let svc = medical_sharing::SharingService::new(cfg).expect("init opt-out HTTP svc");
+            assert_eq!(svc.tls_fingerprint(), None);
+            assert!(svc.tls_acceptor().is_none());
+            svc.start_with_gate(Duration::from_secs(2))
+                .await
+                .expect("start opt-out HTTP service");
+
+            let pairing_ep = RemoteEndpoint {
+                lan: Some("127.0.0.1".into()),
+                tailscale: None,
+                port: pairing_port,
+                bearer: None,
+                tls_fingerprint: None,
+            };
+            let pairing_base = pairing_ep.resolve_base_url().await.unwrap();
+            assert!(pairing_base.starts_with("http://"));
+            let client = pairing_ep
+                .build_http_client(Some(Duration::from_secs(5)))
+                .unwrap();
+            let info_json: serde_json::Value = client
+                .get(format!("{pairing_base}/info"))
+                .send()
+                .await
+                .expect("opt-out plaintext HTTP /info must succeed")
+                .error_for_status()
+                .unwrap()
+                .json()
+                .await
+                .unwrap();
+            assert!(info_json["tls_fingerprint"].is_null());
+
+            let code = svc.pairing_state().issue_code().await;
+            let enroll_json: serde_json::Value = client
+                .post(format!("{pairing_base}/pair/enroll"))
+                .json(&serde_json::json!({ "code": code, "label": "u8-http-client" }))
+                .send()
+                .await
+                .expect("plaintext HTTP enroll must succeed")
+                .error_for_status()
+                .unwrap()
+                .json()
+                .await
+                .unwrap();
+            let token = enroll_json["token"].as_str().unwrap().to_string();
+
+            let models: serde_json::Value = client
+                .get(format!("http://127.0.0.1:{lm_proxy_port}/v1/models"))
+                .bearer_auth(&token)
+                .send()
+                .await
+                .expect("plaintext HTTP proxy request must succeed")
+                .error_for_status()
+                .unwrap()
+                .json()
+                .await
+                .unwrap();
+            assert_eq!(models["data"][0]["id"].as_str(), Some("clinical-llm-8b"));
+
+            svc.stop().await.expect("stop sharing service");
+        }
+
+        upstream_task.abort();
     }
 
     #[tokio::test]

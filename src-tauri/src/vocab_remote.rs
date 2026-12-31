@@ -266,6 +266,7 @@ mod tests {
                 vocab: Some(port),
             },
             label: "office".into(),
+            tls_fingerprint: None,
         };
         let remote = VocabRemote::from(&conn, Some("tok".into()), Arc::new(reqwest::Client::new()))
             .expect("remote");
@@ -338,6 +339,7 @@ mod tests {
                 vocab: Some(port),
             },
             label: "office".into(),
+            tls_fingerprint: None,
         };
         let remote = VocabRemote::from(&conn, Some("tok".into()), Arc::new(reqwest::Client::new()))
             .expect("remote");

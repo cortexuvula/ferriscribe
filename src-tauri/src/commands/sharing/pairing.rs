@@ -194,14 +194,14 @@ pub async fn pair_with_server(
     ports: PairPorts,
     code: String,
     label: String,
+    tls_fingerprint: Option<String>,
 ) -> AppResult<()> {
-    pair_with_server_inner(&state, lan, tailscale, ports, code, label).await
+    pair_with_server_inner_with_tls(&state, lan, tailscale, ports, code, label, tls_fingerprint)
+        .await
 }
 
-/// Testable core of [`pair_with_server`]: takes `&AppState` directly so the
-/// command-level tests can drive the full flow (handshake, endpoint wiring,
-/// STT switch, provider selection, model refresh, persistence) against a
-/// wiremock office server.
+/// Testable core of [`pair_with_server`] for legacy plaintext pairings.
+#[cfg(test)]
 pub(super) async fn pair_with_server_inner(
     state: &AppState,
     lan: Option<String>,
@@ -210,6 +210,54 @@ pub(super) async fn pair_with_server_inner(
     code: String,
     label: String,
 ) -> AppResult<()> {
+    pair_with_server_inner_with_tls(state, lan, tailscale, ports, code, label, None).await
+}
+
+/// Build an HTTP client matching the pair flow's TLS policy (pinned HTTPS when
+/// `tls_fingerprint` is `Some`, shared `state.http_client` when `None`).
+fn build_pair_http_client(
+    state: &AppState,
+    tls_fingerprint: Option<&str>,
+    timeout: std::time::Duration,
+) -> AppResult<reqwest::Client> {
+    if let Some(fp) = tls_fingerprint {
+        medical_core::tls_pin::build_pinned_reqwest_client(fp, Some(timeout))
+            .map_err(|e| AppError::Other(format!("invalid Office Server TLS fingerprint: {e}")))
+    } else {
+        Ok(state.http_client.as_ref().clone())
+    }
+}
+
+/// Testable core of [`pair_with_server`] supporting optional pinned self-signed
+/// HTTPS (`tls_fingerprint = Some("sha256:...")`).
+#[allow(clippy::too_many_arguments)]
+pub(super) async fn pair_with_server_inner_with_tls(
+    state: &AppState,
+    lan: Option<String>,
+    tailscale: Option<String>,
+    ports: PairPorts,
+    code: String,
+    label: String,
+    tls_fingerprint: Option<String>,
+) -> AppResult<()> {
+    let tls_fingerprint = match tls_fingerprint
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    {
+        Some(raw) => Some(
+            medical_core::tls_pin::normalize_fingerprint(raw)
+                .map_err(|e| AppError::InvalidInput(format!("invalid TLS fingerprint: {e}")))?,
+        ),
+        None => None,
+    };
+    let use_tls = tls_fingerprint.is_some();
+    let pair_http = build_pair_http_client(
+        state,
+        tls_fingerprint.as_deref(),
+        std::time::Duration::from_secs(10),
+    )?;
+
     // ── Pre-Phase 1: enforce local-only endpoint policy BEFORE handshake ──
     // Never transmit pairing codes or hostnames to a public/unknown endpoint
     // unless the user has explicitly enabled `allow_public_endpoint`.
@@ -231,10 +279,11 @@ pub(super) async fn pair_with_server_inner(
     // ── Phase 1: handshake ──
     let body = serde_json::json!({ "code": code, "label": label });
     let (winning_host, v) = pair_handshake(
-        &state.http_client,
+        &pair_http,
         lan.as_deref(),
         tailscale.as_deref(),
         ports.pairing,
+        use_tls,
         &body,
     )
     .await?;
@@ -281,6 +330,7 @@ pub(super) async fn pair_with_server_inner(
         tailscale,
         ports: ports.clone(),
         label,
+        tls_fingerprint: tls_fingerprint.clone(),
     };
     {
         let worker_mutation = std::sync::Arc::clone(&mutation);
@@ -345,11 +395,12 @@ pub(super) async fn pair_with_server_inner(
 
     // ── Phase 5: availability-aware provider + model selection ──
     let (current_answers, chosen_provider) = select_served_provider(
-        state,
+        &pair_http,
         &pair_cfg.ai_provider,
         &ports,
         &winning_host,
         &token,
+        use_tls,
         server_defaults.default_ai_provider.as_deref(),
     )
     .await;
@@ -576,12 +627,13 @@ async fn pair_handshake(
     lan: Option<&str>,
     tailscale: Option<&str>,
     pairing_port: u16,
+    use_tls: bool,
     body: &serde_json::Value,
 ) -> AppResult<(String, serde_json::Value)> {
     match (lan, tailscale) {
         (Some(l), ts_opt) => {
-            let lan_base = medical_core::types::http_url(l, pairing_port);
-            tracing::info!(host = %l, port = pairing_port, "pair: trying LAN");
+            let lan_base = medical_core::types::endpoint_url(l, pairing_port, use_tls);
+            tracing::info!(host = %l, port = pairing_port, tls = use_tls, "pair: trying LAN");
             match try_pair_at_base(http, &lan_base, body).await {
                 Ok(v) => Ok((l.to_string(), v)),
                 Err(PairAttemptError::Connect(_)) => {
@@ -589,9 +641,10 @@ async fn pair_handshake(
                         tracing::info!(
                             host = %ts,
                             port = pairing_port,
+                            tls = use_tls,
                             "pair: LAN unreachable, falling back to Tailscale"
                         );
-                        let ts_base = medical_core::types::http_url(ts, pairing_port);
+                        let ts_base = medical_core::types::endpoint_url(ts, pairing_port, use_tls);
                         match try_pair_at_base(http, &ts_base, body).await {
                             Ok(v) => Ok((ts.to_string(), v)),
                             Err(PairAttemptError::Connect(e)) => {
@@ -612,8 +665,8 @@ async fn pair_handshake(
             }
         }
         (None, Some(ts)) => {
-            let ts_base = medical_core::types::http_url(ts, pairing_port);
-            tracing::info!(host = %ts, port = pairing_port, "pair: trying Tailscale");
+            let ts_base = medical_core::types::endpoint_url(ts, pairing_port, use_tls);
+            tracing::info!(host = %ts, port = pairing_port, tls = use_tls, "pair: trying Tailscale");
             match try_pair_at_base(http, &ts_base, body).await {
                 Ok(v) => Ok((ts.to_string(), v)),
                 Err(PairAttemptError::Connect(e)) => Err(AppError::Other(e.to_string())),
@@ -810,16 +863,17 @@ async fn switch_stt_to_remote_locked(
 ///
 /// Returns `(current_answers, chosen_switch)`.
 async fn select_served_provider(
-    state: &AppState,
+    http: &reqwest::Client,
     current: &str,
     ports: &PairPorts,
     winning_host: &str,
     token: &str,
+    use_tls: bool,
     server_default_provider: Option<&str>,
 ) -> (bool, Option<String>) {
     let current_answers = match provider_proxy_port(ports, current) {
         Some(port) => {
-            probe_provider_proxy(&state.http_client, winning_host, port, current, token).await
+            probe_provider_proxy_with_tls(http, winning_host, port, current, token, use_tls).await
         }
         None => false,
     };
@@ -836,7 +890,9 @@ async fn select_served_provider(
         let Some(proxy_port) = provider_proxy_port(ports, cand) else {
             continue;
         };
-        if !probe_provider_proxy(&state.http_client, winning_host, proxy_port, cand, token).await {
+        if !probe_provider_proxy_with_tls(http, winning_host, proxy_port, cand, token, use_tls)
+            .await
+        {
             tracing::info!(
                 provider = cand,
                 "pair: provider proxy not answering; skipping"
@@ -1082,13 +1138,21 @@ fn provider_proxy_port(ports: &PairPorts, provider: &str) -> Option<u16> {
 /// bracketed — a raw `http://{host}:{port}` format makes reqwest fail URL
 /// parsing with an opaque "Builder error" (the same trap the pair handshake
 /// above documents).
-fn provider_probe_url(host: &str, port: u16, provider: &str) -> String {
+fn provider_probe_url_with_tls(host: &str, port: u16, provider: &str, use_tls: bool) -> String {
     let path = if provider == "ollama" {
         "/api/tags"
     } else {
         "/v1/models"
     };
-    format!("{}{path}", medical_core::types::http_url(host, port))
+    format!(
+        "{}{path}",
+        medical_core::types::endpoint_url(host, port, use_tls)
+    )
+}
+
+#[cfg(test)]
+fn provider_probe_url(host: &str, port: u16, provider: &str) -> String {
+    provider_probe_url_with_tls(host, port, provider, false)
 }
 
 /// Probe one of the server's provider auth-proxies with the freshly issued
@@ -1096,6 +1160,7 @@ fn provider_probe_url(host: &str, port: u16, provider: &str) -> String {
 /// and reachable through the exact path generation will use. Probes hit the
 /// user-configured office server only (the host that just answered the pair
 /// handshake) and carry no PHI.
+#[cfg(test)]
 async fn probe_provider_proxy(
     http: &reqwest::Client,
     host: &str,
@@ -1103,7 +1168,18 @@ async fn probe_provider_proxy(
     provider: &str,
     token: &str,
 ) -> bool {
-    let url = provider_probe_url(host, port, provider);
+    probe_provider_proxy_with_tls(http, host, port, provider, token, false).await
+}
+
+async fn probe_provider_proxy_with_tls(
+    http: &reqwest::Client,
+    host: &str,
+    port: u16,
+    provider: &str,
+    token: &str,
+    use_tls: bool,
+) -> bool {
+    let url = provider_probe_url_with_tls(host, port, provider, use_tls);
     match http
         .get(&url)
         .timeout(std::time::Duration::from_secs(3))
@@ -1395,11 +1471,20 @@ async fn refresh_paired_ports_impl(
         let config = crate::commands::load_app_config(&state.db, "refresh paired ports").await?;
         (original, token, config)
     };
-    let client = reqwest::Client::builder()
-        .redirect(reqwest::redirect::Policy::none())
-        .timeout(std::time::Duration::from_secs(3))
-        .build()
-        .map_err(|_| AppError::Other("Cannot build sharing client".into()))?;
+    let use_tls = original.tls_fingerprint.is_some();
+    let client = if let Some(fp) = original.tls_fingerprint.as_deref() {
+        medical_core::tls_pin::build_pinned_reqwest_client(
+            fp,
+            Some(std::time::Duration::from_secs(3)),
+        )
+        .map_err(|_| AppError::Other("Cannot build pinned sharing client".into()))?
+    } else {
+        reqwest::Client::builder()
+            .redirect(reqwest::redirect::Policy::none())
+            .timeout(std::time::Duration::from_secs(3))
+            .build()
+            .map_err(|_| AppError::Other("Cannot build sharing client".into()))?
+    };
     let mut discovered = None;
     for host in [original.lan.as_deref(), original.tailscale.as_deref()]
         .into_iter()
@@ -1409,7 +1494,7 @@ async fn refresh_paired_ports_impl(
             .map_err(|e| AppError::invalid_endpoint_for(e, "sharing host"))?;
         let url = format!(
             "{}/ports",
-            medical_core::types::http_url(host, original.ports.pairing)
+            medical_core::types::endpoint_url(host, original.ports.pairing, use_tls)
         );
         if let Ok(response) = client.get(url).bearer_auth(&token).send().await
             && response.status().is_success()
@@ -1777,6 +1862,12 @@ pub async fn unpair(state: State<'_, AppState>) -> AppResult<()> {
 pub(crate) async fn unpair_inner(state: &AppState) -> AppResult<()> {
     let mutation = std::sync::Arc::new(medical_stt_providers::models::cohere_settings_lock().await);
     clear_pending_port_refresh(&state.db)?;
+    // Immediately cancel all live office-server SSE subscribers so none stay
+    // parked on server keep-alives after unpair.
+    let _ = crate::commands::swap_sse_cancel_token(&state.content_sse_cancel, "content SSE", None);
+    let _ =
+        crate::commands::swap_sse_cancel_token(&state.condition_sse_cancel, "condition SSE", None);
+    let _ = crate::commands::swap_sse_cancel_token(&state.dict_sse_cancel, "dict SSE", None);
     state
         .stt_generation
         .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
@@ -1943,21 +2034,42 @@ pub async fn backfill_tailscale() -> AppResult<()> {
 
     // Short-timeout probe with redirects disabled: a LAN attacker or DHCP
     // reassignment must never redirect our bearer token or spoof the response.
-    let client = match reqwest::Client::builder()
-        .redirect(reqwest::redirect::Policy::none())
-        .connect_timeout(std::time::Duration::from_secs(3))
-        .timeout(std::time::Duration::from_secs(5))
-        .build()
-    {
-        Ok(c) => c,
-        Err(e) => {
-            tracing::warn!(error = %e, "backfill: failed to build HTTP client");
-            return Ok(());
+    // When paired with a pinned TLS certificate, enforce pinned HTTPS so the
+    // bearer token never travels in cleartext on clinic LAN.
+    let use_tls = conn.tls_fingerprint.is_some();
+    let client = if let Some(fp) = conn.tls_fingerprint.as_deref() {
+        match medical_core::tls_pin::build_pinned_client_config(fp).and_then(|tls_cfg| {
+            reqwest::Client::builder()
+                .redirect(reqwest::redirect::Policy::none())
+                .connect_timeout(std::time::Duration::from_secs(3))
+                .timeout(std::time::Duration::from_secs(5))
+                .tls_backend_preconfigured(tls_cfg)
+                .build()
+                .map_err(|e| medical_core::tls_pin::TlsPinError::ClientBuilder(e.to_string()))
+        }) {
+            Ok(c) => c,
+            Err(e) => {
+                tracing::warn!(error = %e, "backfill: failed to build pinned HTTPS client");
+                return Ok(());
+            }
+        }
+    } else {
+        match reqwest::Client::builder()
+            .redirect(reqwest::redirect::Policy::none())
+            .connect_timeout(std::time::Duration::from_secs(3))
+            .timeout(std::time::Duration::from_secs(5))
+            .build()
+        {
+            Ok(c) => c,
+            Err(e) => {
+                tracing::warn!(error = %e, "backfill: failed to build HTTP client");
+                return Ok(());
+            }
         }
     };
 
     let pairing_port = conn.ports.pairing; // 11436 (required field, not Option)
-    let base = medical_core::types::endpoint::http_url(lan, pairing_port);
+    let base = medical_core::types::endpoint_url(lan, pairing_port, use_tls);
     let url = format!("{base}/v1/info");
 
     let resp = match client.get(&url).bearer_auth(&bearer).send().await {
@@ -2104,6 +2216,7 @@ mod tests {
                 whisper: 8081,
                 ..Default::default()
             },
+            tls_fingerprint: None,
         };
         super::persist_connection_metadata(&original).unwrap();
         state
@@ -2180,6 +2293,7 @@ mod tests {
                 ollama: 11435,
                 ..Default::default()
             },
+            tls_fingerprint: None,
         };
         super::persist_connection_metadata(&paired).unwrap();
         state
@@ -2279,6 +2393,7 @@ mod tests {
                 ollama: 11435,
                 ..Default::default()
             },
+            tls_fingerprint: None,
         };
         super::persist_connection_metadata(&original).unwrap();
         state
@@ -2523,6 +2638,7 @@ mod tests {
                 ollama: 11435,
                 ..Default::default()
             },
+            tls_fingerprint: None,
         };
         super::persist_connection_metadata(&original).unwrap();
         let advertised_response = advertised.clone();
@@ -2961,6 +3077,7 @@ mod tests {
                 ollama: 11435,
                 ..Default::default()
             },
+            tls_fingerprint: None,
         })
         .unwrap();
         Mock::given(method("GET"))
@@ -3748,6 +3865,7 @@ mod command_tests {
                 tailscale: None,
                 port,
                 bearer: Some("synthetic-token".into()),
+                tls_fingerprint: None,
             }),
         )
         .await
@@ -4034,6 +4152,7 @@ mod command_tests {
             tailscale: None,
             port: srv_port,
             bearer: Some(FIXTURE_TOKEN.into()),
+            tls_fingerprint: None,
         };
         let cfg = load_cfg(&state).await;
         let mut handles = crate::state::init_ai_providers(
@@ -4404,6 +4523,7 @@ mod command_tests {
             tailscale: None,
             ports: ports(9999, None, None),
             label: "Old-Server".into(),
+            tls_fingerprint: None,
         };
         store_sharing_bearer("prior-bearer-token").unwrap();
         persist_connection_metadata(&prior_conn).unwrap();
@@ -4483,6 +4603,7 @@ mod command_tests {
                 vocab: Some(11437),
             },
             label: "Office".into(),
+            tls_fingerprint: None,
         };
 
         // 1. Redirect response must NOT be followed.
@@ -4856,6 +4977,7 @@ mod command_tests {
                 vocab: None,
             },
             label: "Server-A".into(),
+            tls_fingerprint: None,
         };
 
         let mutation =
@@ -5008,5 +5130,226 @@ mod command_tests {
         let decoded_plain =
             medical_sharing::qr::decode_with_tls(&qr_plain).expect("decode plain QR");
         assert_eq!(decoded_plain.tls_fingerprint, None);
+    }
+
+    #[tokio::test]
+    async fn pair_with_server_inner_with_tls_wires_pinned_https_providers_and_backfill() {
+        use axum::routing::{get, post};
+        use axum::serve::ListenerExt as _;
+        use medical_core::traits::AiProvider;
+        use medical_sharing::tls::{TlsIdentity, TlsListener, build_tls_acceptor};
+
+        let _guard = test_app_data_guard().await;
+        let _strings = crate::testutil::StringSecretMockGuard::empty();
+        if let Ok(path) = paired_connection_path() {
+            let _ = std::fs::remove_file(path);
+        }
+
+        let identity = TlsIdentity::generate_ephemeral().expect("ephemeral tls identity");
+        let fp = identity.fingerprint().to_string();
+        let acceptor = build_tls_acceptor(&identity).expect("tls acceptor");
+
+        let app = axum::Router::new()
+            .route(
+                "/pair/enroll",
+                post(|| async {
+                    axum::Json(serde_json::json!({
+                        "token": "tls-tok-123",
+                        "default_ai_provider": "ollama",
+                        "default_ai_model": "llama3.1:8b"
+                    }))
+                }),
+            )
+            .route(
+                "/v1/info",
+                get(|| async {
+                    axum::Json(serde_json::json!({
+                        "host": "office-tls",
+                        "version": "0.97.0",
+                        "ports": {},
+                        "tailscale": "office-tls.tailnet.ts.net"
+                    }))
+                }),
+            )
+            .route(
+                "/api/tags",
+                get(|headers: axum::http::HeaderMap| async move {
+                    let ok = headers
+                        .get(axum::http::header::AUTHORIZATION)
+                        .and_then(|v| v.to_str().ok())
+                        == Some("Bearer tls-tok-123");
+                    if ok {
+                        (
+                            axum::http::StatusCode::OK,
+                            axum::Json(
+                                serde_json::json!({ "models": [{ "name": "llama3.1:8b" }] }),
+                            ),
+                        )
+                    } else {
+                        (
+                            axum::http::StatusCode::UNAUTHORIZED,
+                            axum::Json(serde_json::json!({})),
+                        )
+                    }
+                }),
+            )
+            .route(
+                "/v1/models",
+                get(|headers: axum::http::HeaderMap| async move {
+                    let ok = headers
+                        .get(axum::http::header::AUTHORIZATION)
+                        .and_then(|v| v.to_str().ok())
+                        == Some("Bearer tls-tok-123");
+                    if ok {
+                        (
+                            axum::http::StatusCode::OK,
+                            axum::Json(serde_json::json!({ "data": [{ "id": "llama3.1:8b" }] })),
+                        )
+                    } else {
+                        (
+                            axum::http::StatusCode::UNAUTHORIZED,
+                            axum::Json(serde_json::json!({})),
+                        )
+                    }
+                }),
+            );
+
+        let tcp = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = tcp.local_addr().unwrap().port();
+        let tls_listener = TlsListener::new(tcp, acceptor).unwrap().tap_io(|_| {});
+        let server_task = tokio::spawn(async move {
+            let _ = axum::serve(tls_listener, app).await;
+        });
+
+        let state = client_state(port, "ollama", "llama3.1:8b").await;
+        // Seed a real live OllamaProvider (matching AppState::initialize) so
+        // Phase 3 rewires it onto the pinned HTTPS RemoteEndpoint.
+        let ollama_live = std::sync::Arc::new(
+            medical_ai_providers::ollama::OllamaProvider::new(
+                Some("http://127.0.0.1:11434"),
+                false,
+                None,
+                Default::default(),
+            )
+            .expect("seed ollama provider"),
+        );
+        *state.ollama_provider.write().await = Some(std::sync::Arc::clone(&ollama_live));
+        state.ai_providers.lock().await.register(ollama_live);
+        let ports = medical_sharing::qr::PairPorts {
+            ollama: port,
+            whisper: port,
+            pairing: port,
+            lmstudio: None,
+            omlx: None,
+            vocab: Some(port),
+        };
+
+        // Mismatched pin must fail closed before storing credentials.
+        let bad_fp = format!("sha256:{}", "ff".repeat(32));
+        let err = pair_with_server_inner_with_tls(
+            &state,
+            Some("127.0.0.1".into()),
+            None,
+            ports.clone(),
+            "123456".into(),
+            "laptop".into(),
+            Some(bad_fp),
+        )
+        .await
+        .expect_err("mismatched TLS pin must fail pairing");
+        assert!(!err.to_string().is_empty());
+
+        // Matching pin succeeds end-to-end.
+        pair_with_server_inner_with_tls(
+            &state,
+            Some("127.0.0.1".into()),
+            None,
+            ports,
+            "123456".into(),
+            "laptop".into(),
+            Some(fp.clone()),
+        )
+        .await
+        .expect("pinned HTTPS pair must succeed");
+
+        let persisted = crate::state::load_paired_connection().expect("paired connection saved");
+        assert_eq!(persisted.tls_fingerprint.as_deref(), Some(fp.as_str()));
+
+        // Live Ollama provider uses pinned HTTPS and lists models.
+        let ollama = state
+            .ollama_provider
+            .read()
+            .await
+            .clone()
+            .expect("ollama provider wired");
+        let models = ollama
+            .available_models()
+            .await
+            .expect("pinned HTTPS available_models must succeed");
+        assert_eq!(models[0].id, "llama3.1:8b");
+
+        // probe_provider_proxy_with_tls succeeds over pinned HTTPS.
+        let pinned_http = medical_core::tls_pin::build_pinned_reqwest_client(
+            &fp,
+            Some(std::time::Duration::from_secs(5)),
+        )
+        .unwrap();
+        assert!(
+            probe_provider_proxy_with_tls(
+                &pinned_http,
+                "127.0.0.1",
+                port,
+                "ollama",
+                "tls-tok-123",
+                true
+            )
+            .await
+        );
+
+        // backfill_tailscale authenticates over pinned HTTPS and persists tailscale DNS.
+        backfill_tailscale()
+            .await
+            .expect("backfill_tailscale over pinned HTTPS must succeed");
+        let backfilled = crate::state::load_paired_connection().expect("backfilled connection");
+        assert_eq!(
+            backfilled.tailscale.as_deref(),
+            Some("office-tls.tailnet.ts.net")
+        );
+        assert_eq!(backfilled.tls_fingerprint.as_deref(), Some(fp.as_str()));
+
+        server_task.abort();
+        if let Ok(path) = paired_connection_path() {
+            let _ = std::fs::remove_file(path);
+        }
+    }
+
+    #[tokio::test]
+    async fn unpair_inner_cancels_all_sse_subscribers() {
+        let _guard = test_app_data_guard().await;
+        let _strings = crate::testutil::StringSecretMockGuard::empty();
+        let state = client_state(11436, "ollama", "llama3.1:8b").await;
+
+        let content_tok = tokio_util::sync::CancellationToken::new();
+        let condition_tok = tokio_util::sync::CancellationToken::new();
+        let dict_tok = tokio_util::sync::CancellationToken::new();
+
+        *state.content_sse_cancel.lock().unwrap() = Some(content_tok.clone());
+        *state.condition_sse_cancel.lock().unwrap() = Some(condition_tok.clone());
+        *state.dict_sse_cancel.lock().unwrap() = Some(dict_tok.clone());
+
+        unpair_inner(&state).await.expect("unpair succeeds");
+
+        assert!(
+            content_tok.is_cancelled(),
+            "unpair must cancel content SSE token"
+        );
+        assert!(
+            condition_tok.is_cancelled(),
+            "unpair must cancel condition SSE token"
+        );
+        assert!(dict_tok.is_cancelled(), "unpair must cancel dict SSE token");
+        assert!(state.content_sse_cancel.lock().unwrap().is_none());
+        assert!(state.condition_sse_cancel.lock().unwrap().is_none());
+        assert!(state.dict_sse_cancel.lock().unwrap().is_none());
     }
 }

@@ -134,6 +134,7 @@ mod tests {
                 vocab: Some(port),
             },
             label: "office".into(),
+            tls_fingerprint: None,
         };
         let remote =
             ConditionsRemote::from(&conn, Some("tok".into()), Arc::new(reqwest::Client::new()))
@@ -193,6 +194,7 @@ mod tests {
                     vocab: Some(port),
                 },
                 label: "office".into(),
+                tls_fingerprint: None,
             };
             let remote = ConditionsRemote::from(
                 &conn,
@@ -276,6 +278,7 @@ mod tests {
                 vocab: Some(port),
             },
             label: "office".into(),
+            tls_fingerprint: None,
         };
         let remote =
             ConditionsRemote::from(&conn, Some("tok".into()), Arc::new(reqwest::Client::new()))

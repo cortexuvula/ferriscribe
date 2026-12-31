@@ -143,14 +143,38 @@ pub async fn add_condition_chip(
     .await
     .map_err(crate::commands::join_err)??;
 
-    // 2. Best-effort background sync push (non-blocking). The owned
-    //    `PairedConnection` is moved into the task and the `ConditionsRemote`
-    //    borrows it from within the task's scope (it cannot borrow from this
-    //    frame because `tokio::spawn` requires `'static`).
+    state.notify_chips_changed();
+
+    // 2. Best-effort background sync push (non-blocking) — push ALL chips
+    //    (including tombstones) so offline deletions are not stranded behind
+    //    an add on this machine.
     if let Some((conn, bearer)) = paired_conditions_target(&state.db, &state.pairing_cache).await {
         let http_client = state.http_client.clone();
-        let chips_to_push = local_list.clone();
+        let db2 = Arc::clone(&state.db);
         tokio::spawn(async move {
+            let all_chips = match tokio::task::spawn_blocking(move || {
+                let conn = db2.conn()?;
+                medical_db::condition_chips::ConditionChipsRepo::list_all(&conn)
+                    .map_err(AppError::from)
+            })
+            .await
+            {
+                Ok(Ok(chips)) => chips,
+                Ok(Err(e)) => {
+                    tracing::warn!(
+                        error_kind = crate::phi_safe_log::app_error_kind(&e),
+                        "failed to load chips for sync push (add)"
+                    );
+                    return;
+                }
+                Err(e) => {
+                    tracing::warn!(
+                        error_kind = crate::phi_safe_log::join_error_kind(&e),
+                        "task join error loading chips for sync push (add)"
+                    );
+                    return;
+                }
+            };
             let remote = match crate::conditions_remote::ConditionsRemote::from(
                 &conn,
                 Some(bearer),
@@ -162,7 +186,7 @@ pub async fn add_condition_chip(
                     return;
                 }
             };
-            match remote.sync(chips_to_push).await {
+            match remote.sync(all_chips).await {
                 Ok(_) => tracing::debug!("condition chip sync push succeeded"),
                 Err(e) => tracing::warn!(
                     error_kind = crate::phi_safe_log::app_error_kind(&e),
@@ -198,6 +222,8 @@ pub async fn remove_condition_chip(
     })
     .await
     .map_err(crate::commands::join_err)??;
+
+    state.notify_chips_changed();
 
     // 2. Best-effort background sync — push ALL chips (including tombstones)
     //    so the server records the deletion. The owned `PairedConnection` is
@@ -333,12 +359,37 @@ pub async fn increment_condition_chip_use(
     .await
     .map_err(crate::commands::join_err)??;
 
-    // 2. Best-effort background sync push (non-blocking). The increment only
-    //    touches an active chip, so pushing the active list is sufficient.
+    state.notify_chips_changed();
+
+    // 2. Best-effort background sync push (non-blocking) — push ALL chips
+    //    (including tombstones) so offline deletions are not stranded.
     if let Some((conn, bearer)) = paired_conditions_target(&state.db, &state.pairing_cache).await {
         let http_client = state.http_client.clone();
-        let chips_to_push = local_list.clone();
+        let db2 = Arc::clone(&state.db);
         tokio::spawn(async move {
+            let all_chips = match tokio::task::spawn_blocking(move || {
+                let conn = db2.conn()?;
+                medical_db::condition_chips::ConditionChipsRepo::list_all(&conn)
+                    .map_err(AppError::from)
+            })
+            .await
+            {
+                Ok(Ok(chips)) => chips,
+                Ok(Err(e)) => {
+                    tracing::warn!(
+                        error_kind = crate::phi_safe_log::app_error_kind(&e),
+                        "failed to load chips for sync push (increment_use)"
+                    );
+                    return;
+                }
+                Err(e) => {
+                    tracing::warn!(
+                        error_kind = crate::phi_safe_log::join_error_kind(&e),
+                        "task join error loading chips for sync push (increment_use)"
+                    );
+                    return;
+                }
+            };
             let remote = match crate::conditions_remote::ConditionsRemote::from(
                 &conn,
                 Some(bearer),
@@ -350,7 +401,7 @@ pub async fn increment_condition_chip_use(
                     return;
                 }
             };
-            match remote.sync(chips_to_push).await {
+            match remote.sync(all_chips).await {
                 Ok(_) => tracing::debug!("condition chip sync push (increment_use) succeeded"),
                 Err(e) => tracing::warn!(
                     error_kind = crate::phi_safe_log::app_error_kind(&e),
@@ -431,6 +482,7 @@ mod tests {
                 vocab,
             },
             label: "office".into(),
+            tls_fingerprint: None,
         }
     }
 

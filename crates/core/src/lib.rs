@@ -32,6 +32,7 @@ pub mod icd;
 pub mod icd9;
 pub mod net;
 pub mod preflight;
+pub mod tls_pin;
 pub mod traits;
 pub mod types;
 

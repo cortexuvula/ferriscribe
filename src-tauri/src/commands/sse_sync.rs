@@ -241,6 +241,7 @@ mod tests {
                 vocab,
             },
             label: "office".into(),
+            tls_fingerprint: None,
         }
     }
 

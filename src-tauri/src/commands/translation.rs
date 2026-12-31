@@ -2460,6 +2460,7 @@ mod tests {
             tailscale: None,
             port,
             bearer: None,
+            tls_fingerprint: None,
         });
         let handles = crate::state::init_stt_providers_with_config(data.path(), &cfg, endpoint);
         let mutation =

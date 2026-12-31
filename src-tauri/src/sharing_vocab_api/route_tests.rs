@@ -3077,3 +3077,837 @@ mod post_scope_probe {
         );
     }
 }
+
+mod sse_revocation_tests {
+    use super::*;
+    use futures_util::StreamExt;
+    use std::time::Duration;
+
+    async fn open_sse(app: &TestApp, uri: &str, bearer: &str) -> axum::body::BodyDataStream {
+        let mut request = Request::builder()
+            .method("GET")
+            .uri(uri)
+            .header("authorization", format!("Bearer {bearer}"))
+            .body(Body::empty())
+            .expect("sse request");
+        request
+            .extensions_mut()
+            .insert(ConnectInfo(loopback_peer()));
+        let resp = app
+            .router
+            .clone()
+            .oneshot(request)
+            .await
+            .expect("sse response");
+        assert_eq!(resp.status(), StatusCode::OK, "SSE open failed for {uri}");
+        resp.into_body().into_data_stream()
+    }
+
+    async fn next_chunk_str(stream: &mut axum::body::BodyDataStream) -> Option<String> {
+        let frame = tokio::time::timeout(Duration::from_secs(2), stream.next())
+            .await
+            .expect("SSE stream chunk must arrive within 2s")?;
+        let bytes = frame.expect("SSE frame bytes");
+        Some(String::from_utf8_lossy(&bytes).into_owned())
+    }
+
+    #[tokio::test]
+    async fn admin_revoke_immediately_closes_all_four_sse_streams_without_disrupting_peer() {
+        let app = test_app().await;
+        let client_a = app.tokens.issue("laptop-a").expect("issue A");
+        let client_b = app.tokens.issue("laptop-b").expect("issue B");
+
+        let mut a_content = open_sse(&app, "/v1/content/events", &client_a.token).await;
+        let mut a_chips = open_sse(&app, "/v1/condition-chips/events", &client_a.token).await;
+        let mut a_dict = open_sse(&app, "/v1/user-dictionary/events", &client_a.token).await;
+        let mut a_job = open_sse(&app, "/v1/jobs/rec-rev/events", &client_a.token).await;
+        let mut b_content = open_sse(&app, "/v1/content/events", &client_b.token).await;
+
+        // Drain initial handshake events on all streams.
+        assert!(
+            next_chunk_str(&mut a_content)
+                .await
+                .unwrap()
+                .contains("connected")
+        );
+        assert!(
+            next_chunk_str(&mut a_chips)
+                .await
+                .unwrap()
+                .contains("connected")
+        );
+        assert!(
+            next_chunk_str(&mut a_dict)
+                .await
+                .unwrap()
+                .contains("connected")
+        );
+        assert!(
+            next_chunk_str(&mut a_job)
+                .await
+                .unwrap()
+                .contains("unknown")
+        );
+        assert!(
+            next_chunk_str(&mut b_content)
+                .await
+                .unwrap()
+                .contains("connected")
+        );
+
+        // Revoke Client A -> all 4 of A's open streams must close promptly.
+        app.tokens.revoke(client_a.id).expect("revoke client A");
+
+        assert_eq!(
+            next_chunk_str(&mut a_content).await,
+            None,
+            "content SSE must close on revoke"
+        );
+        assert_eq!(
+            next_chunk_str(&mut a_chips).await,
+            None,
+            "chips SSE must close on revoke"
+        );
+        assert_eq!(
+            next_chunk_str(&mut a_dict).await,
+            None,
+            "dict SSE must close on revoke"
+        );
+        assert_eq!(
+            next_chunk_str(&mut a_job).await,
+            None,
+            "job SSE must close on revoke"
+        );
+
+        // Unrevoked Client B stays live and receives subsequent broadcasts.
+        let _ = app.state.content_changed_tx.send("rec-1".into());
+        let b_msg = next_chunk_str(&mut b_content)
+            .await
+            .expect("peer B stream must remain open");
+        assert!(b_msg.contains("changed"));
+    }
+
+    #[tokio::test]
+    async fn self_revoke_endpoint_immediately_closes_open_sse_stream() {
+        let app = test_app().await;
+        let mobile = app.tokens.issue("iphone").expect("issue mobile");
+
+        let mut job_stream = open_sse(&app, "/v1/jobs/rec-self/events", &mobile.token).await;
+        assert!(
+            next_chunk_str(&mut job_stream)
+                .await
+                .unwrap()
+                .contains("unknown")
+        );
+
+        let (status, _) = req(&app, "POST", "/v1/devices/self", Some(&mobile.token), None).await;
+        assert_eq!(status, StatusCode::NO_CONTENT);
+
+        assert_eq!(
+            next_chunk_str(&mut job_stream).await,
+            None,
+            "POST /v1/devices/self must immediately close the device's open SSE stream"
+        );
+    }
+}
+
+mod realtime_sse_and_sync_tests {
+    use super::*;
+    use futures_util::StreamExt;
+    use std::time::Duration;
+
+    async fn open_sse(app: &TestApp, uri: &str, bearer: &str) -> axum::body::BodyDataStream {
+        let mut request = Request::builder()
+            .method("GET")
+            .uri(uri)
+            .header("authorization", format!("Bearer {bearer}"))
+            .body(Body::empty())
+            .expect("sse request");
+        request
+            .extensions_mut()
+            .insert(ConnectInfo(loopback_peer()));
+        let resp = app
+            .router
+            .clone()
+            .oneshot(request)
+            .await
+            .expect("sse response");
+        assert_eq!(resp.status(), StatusCode::OK, "SSE open failed for {uri}");
+        resp.into_body().into_data_stream()
+    }
+
+    async fn next_chunk_str(stream: &mut axum::body::BodyDataStream) -> Option<String> {
+        let frame = tokio::time::timeout(Duration::from_secs(2), stream.next())
+            .await
+            .expect("SSE stream chunk must arrive within 2s")?;
+        let bytes = frame.expect("SSE frame bytes");
+        Some(String::from_utf8_lossy(&bytes).into_owned())
+    }
+
+    #[tokio::test]
+    async fn edit_coordinator_post_commit_hook_drives_live_content_sse_and_suppresses_replay() {
+        use crate::edit_coordinator::{RegisterRequest, SaveOutcome, TrustedContext};
+        use medical_core::types::recording::Recording;
+        use medical_db::content_identity::{ContentField, ContentIdentityRepo};
+        use medical_db::recordings::RecordingsRepo;
+        use uuid::Uuid;
+
+        let app = test_app().await;
+        let rec = Recording::new("visit.wav", std::path::PathBuf::new());
+        let rec_id = rec.id;
+        {
+            let conn = app.db.conn().unwrap();
+            RecordingsRepo::insert(&conn, &rec).unwrap();
+        }
+        let snap = {
+            let conn = app.db.conn().unwrap();
+            ContentIdentityRepo::snapshot(&conn, &rec_id).unwrap()
+        };
+
+        // Wire the same post-commit callback that `spawn_with_tls` installs.
+        let content_tx = app.state.content_changed_tx.clone();
+        app.state
+            .edit_coordinator
+            .set_on_commit(Some(Arc::new(move |id: &str| {
+                let _ = content_tx.send(id.to_string());
+            })));
+
+        let mut content_sse = open_sse(&app, "/v1/content/events", &app.token).await;
+        assert!(
+            next_chunk_str(&mut content_sse)
+                .await
+                .unwrap()
+                .contains("connected")
+        );
+
+        let ctx = TrustedContext {
+            webview_label: "main".into(),
+        };
+        let session = app
+            .state
+            .edit_coordinator
+            .begin_session(&ctx)
+            .await
+            .unwrap();
+
+        // 1. Ordinary commit -> emits SSE `changed`.
+        let op1 = Uuid::new_v4();
+        app.state
+            .edit_coordinator
+            .register_operation(
+                &ctx,
+                RegisterRequest {
+                    operation_id: op1,
+                    app_epoch: session.app_epoch,
+                    session_id: session.session_id,
+                    recording_id: rec_id,
+                    incarnation: snap.incarnation,
+                    field: ContentField::SoapNote,
+                    sequence: "1".into(),
+                    expected_generation: "0".into(),
+                    value: "Updated SOAP body".into(),
+                },
+            )
+            .await
+            .unwrap();
+        let save1 = app
+            .state
+            .edit_coordinator
+            .save_operation(&ctx, &op1)
+            .await
+            .unwrap();
+        assert!(matches!(save1, SaveOutcome::Applied(_)));
+        let msg1 = next_chunk_str(&mut content_sse)
+            .await
+            .expect("commit must broadcast SSE changed");
+        assert!(msg1.contains("changed"));
+
+        // 2. Exact replay of already-committed op1 -> must NOT broadcast a second time.
+        let replay = app
+            .state
+            .edit_coordinator
+            .save_operation(&ctx, &op1)
+            .await
+            .unwrap();
+        assert!(matches!(replay, SaveOutcome::Replayed(_)));
+        let no_replay_ev =
+            tokio::time::timeout(Duration::from_millis(120), content_sse.next()).await;
+        assert!(
+            no_replay_ev.is_err(),
+            "replayed edit must not emit a duplicate SSE broadcast"
+        );
+
+        // 3. Backend-owned flush of a newly registered pending op -> commits and broadcasts SSE `changed`.
+        let op2 = Uuid::new_v4();
+        app.state
+            .edit_coordinator
+            .register_operation(
+                &ctx,
+                RegisterRequest {
+                    operation_id: op2,
+                    app_epoch: session.app_epoch,
+                    session_id: session.session_id,
+                    recording_id: rec_id,
+                    incarnation: snap.incarnation,
+                    field: ContentField::SoapNote,
+                    sequence: "2".into(),
+                    expected_generation: "1".into(),
+                    value: "Flushed SOAP body".into(),
+                },
+            )
+            .await
+            .unwrap();
+        let report = app
+            .state
+            .edit_coordinator
+            .flush(&ctx, Some(session.session_id))
+            .await;
+        assert!(report.all_settled());
+        let msg2 = next_chunk_str(&mut content_sse)
+            .await
+            .expect("backend flush commit must broadcast SSE changed");
+        assert!(msg2.contains("changed"));
+    }
+
+    #[tokio::test]
+    async fn lagged_content_and_condition_chip_sse_streams_emit_coalesced_changed() {
+        let app = test_app().await;
+        let mut content_sse = open_sse(&app, "/v1/content/events", &app.token).await;
+        let mut chips_sse = open_sse(&app, "/v1/condition-chips/events", &app.token).await;
+
+        assert!(
+            next_chunk_str(&mut content_sse)
+                .await
+                .unwrap()
+                .contains("connected")
+        );
+        assert!(
+            next_chunk_str(&mut chips_sse)
+                .await
+                .unwrap()
+                .contains("connected")
+        );
+
+        // Overflow both ring buffers (32 for content, 16 for chips) before polling.
+        for i in 0..80 {
+            let _ = app.state.content_changed_tx.send(format!("rec-{i}"));
+            let _ = app.state.chips_changed_tx.send(());
+        }
+
+        let content_msg = next_chunk_str(&mut content_sse)
+            .await
+            .expect("lagged content stream must emit coalesced changed");
+        assert!(content_msg.contains("changed"));
+
+        let chips_msg = next_chunk_str(&mut chips_sse)
+            .await
+            .expect("lagged chips stream must emit coalesced changed");
+        assert!(chips_msg.contains("changed"));
+    }
+
+    #[tokio::test]
+    async fn condition_chips_sync_suppresses_noop_broadcast_and_filters_expired_tombstones() {
+        let app = test_app().await;
+        let mut chips_sse = open_sse(&app, "/v1/condition-chips/events", &app.token).await;
+        assert!(
+            next_chunk_str(&mut chips_sse)
+                .await
+                .unwrap()
+                .contains("connected")
+        );
+
+        let now = chrono::Utc::now()
+            .format("%Y-%m-%dT%H:%M:%S%.3fZ")
+            .to_string();
+        let chip = medical_core::types::condition_chip::ConditionChip {
+            id: medical_core::types::condition_chip::deterministic_id("Hypertension"),
+            text: "Hypertension".into(),
+            sort_order: 0,
+            use_count: 1,
+            updated_at: now.clone(),
+            deleted_at: None,
+        };
+        let expired_tombstone = medical_core::types::condition_chip::ConditionChip {
+            id: medical_core::types::condition_chip::deterministic_id("AncientDeleted"),
+            text: "AncientDeleted".into(),
+            sort_order: 1,
+            use_count: 0,
+            updated_at: "2020-01-01T00:00:00.000Z".into(),
+            deleted_at: Some("2020-01-01T00:00:00.000Z".into()),
+        };
+
+        // 1. First push with new active chip + expired tombstone -> inserts active chip,
+        //    drops expired tombstone, and emits ONE SSE `changed`.
+        let (status, body) = req(
+            &app,
+            "POST",
+            "/v1/condition-chips/sync",
+            Some(&app.token),
+            Some(serde_json::to_value(vec![chip.clone(), expired_tombstone.clone()]).unwrap()),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK);
+        let returned: Vec<medical_core::types::condition_chip::ConditionChip> =
+            serde_json::from_value(body).unwrap();
+        assert!(returned.iter().any(|c| c.text == "Hypertension"));
+        assert!(
+            !returned.iter().any(|c| c.text == "AncientDeleted"),
+            "expired (>365d) incoming tombstone must be ignored before merging"
+        );
+        assert!(
+            next_chunk_str(&mut chips_sse)
+                .await
+                .expect("first changing sync must broadcast")
+                .contains("changed")
+        );
+
+        // 2. Identical re-push -> no-op merge must NOT broadcast SSE `changed`.
+        let (status2, _) = req(
+            &app,
+            "POST",
+            "/v1/condition-chips/sync",
+            Some(&app.token),
+            Some(serde_json::to_value(vec![chip, expired_tombstone]).unwrap()),
+        )
+        .await;
+        assert_eq!(status2, StatusCode::OK);
+        let noop_ev = tokio::time::timeout(Duration::from_millis(120), chips_sse.next()).await;
+        assert!(
+            noop_ev.is_err(),
+            "no-op condition-chips sync must suppress SSE broadcast"
+        );
+    }
+}
+
+// ---------------------------------------------------------------------------
+// U5: Production generate route hardening (sanitized errors, 409 dedup, caps)
+// ---------------------------------------------------------------------------
+
+mod mobile_generate_route_hardening_tests {
+    use super::*;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    use std::time::Duration;
+
+    async fn test_app_with_generate(
+        dispatch: super::super::mobile::GenerateDispatchFn<tauri::test::MockRuntime>,
+    ) -> TestApp {
+        let mut app = test_app().await;
+        let gen_router =
+            super::super::mobile::generate_route_with_dispatch(app.state.clone(), dispatch);
+        app.router = super::super::attach_generate_route(app.router, app.state.clone(), gen_router);
+        app
+    }
+
+    #[tokio::test]
+    async fn generate_route_sanitizes_dispatch_failure_and_rejects_duplicate_inflight_with_409() {
+        let gate = Arc::new(tokio::sync::Notify::new());
+        let gate_for_dispatch = Arc::clone(&gate);
+        let calls = Arc::new(AtomicUsize::new(0));
+        let calls_for_dispatch = Arc::clone(&calls);
+
+        let dispatch: super::super::mobile::GenerateDispatchFn<tauri::test::MockRuntime> = Arc::new(
+            move |_app, _rid, _doc, _req| {
+                let gate = Arc::clone(&gate_for_dispatch);
+                let call_no = calls_for_dispatch.fetch_add(1, Ordering::SeqCst);
+                Box::pin(async move {
+                    if call_no == 0 {
+                        gate.notified().await;
+                        Err(medical_core::error::AppError::Other(
+                            "SQLITE_BUSY: SELECT transcript FROM /Users/alice/Patient_Jane_Doe.wav SSN: 123-45-6789"
+                                .into(),
+                        ))
+                    } else {
+                        Ok("applied".into())
+                    }
+                })
+            },
+        );
+
+        let app = test_app_with_generate(dispatch).await;
+        let (status, body) = req(
+            &app,
+            "POST",
+            "/v1/recordings",
+            authed(&app),
+            Some(json!({ "filename": "visit.wav" })),
+        )
+        .await;
+        assert_eq!(status, StatusCode::CREATED);
+        let rec_id = body["id"].as_str().unwrap().to_string();
+        let gen_uri = format!("/v1/recordings/{rec_id}/generate/synopsis");
+
+        // Middleware parity: LAN peer rejected with 403, missing bearer rejected with 401.
+        let lan_peer: SocketAddr = "192.168.1.55:44000".parse().unwrap();
+        let (lan_status, _) = req_with_peer(
+            &app,
+            "POST",
+            &gen_uri,
+            authed(&app),
+            Some(json!({})),
+            Some(lan_peer),
+        )
+        .await;
+        assert_eq!(lan_status, StatusCode::FORBIDDEN);
+        let (unauth_status, _) = req(&app, "POST", &gen_uri, None, Some(json!({}))).await;
+        assert_eq!(unauth_status, StatusCode::UNAUTHORIZED);
+
+        // 1. First generate claim succeeds with 202 Accepted.
+        let (s1, _) = req(&app, "POST", &gen_uri, authed(&app), Some(json!({}))).await;
+        assert_eq!(s1, StatusCode::ACCEPTED);
+
+        // 2. Concurrent duplicate generate while in flight returns 409 Conflict
+        //    and does not spawn a second dispatch.
+        let (s2, _) = req(&app, "POST", &gen_uri, authed(&app), Some(json!({}))).await;
+        assert_eq!(
+            s2,
+            StatusCode::CONFLICT,
+            "duplicate in-flight mobile generation must be rejected with 409"
+        );
+        tokio::task::yield_now().await;
+        assert_eq!(calls.load(Ordering::SeqCst), 1);
+
+        // 3. Release first dispatch -> returns raw SQL/path/SSN error; JobRegistry
+        //    must store a sanitized message with none of those fragments.
+        gate.notify_one();
+        let mut final_snap = Value::Null;
+        for _ in 0..40 {
+            let (st, snap) = req(
+                &app,
+                "GET",
+                &format!("/v1/jobs/{rec_id}"),
+                authed(&app),
+                None,
+            )
+            .await;
+            assert_eq!(st, StatusCode::OK);
+            if snap["stage"].as_str() == Some("failed") {
+                final_snap = snap;
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(15)).await;
+        }
+        assert_eq!(
+            final_snap["stage"].as_str(),
+            Some("failed"),
+            "job should reach failed stage: {final_snap}"
+        );
+        let err_msg = final_snap["error"].as_str().unwrap_or("");
+        assert!(!err_msg.is_empty(), "sanitized failure label should exist");
+        for forbidden in [
+            "SQLITE_BUSY",
+            "SELECT",
+            "/Users/",
+            "Jane_Doe",
+            "123-45-6789",
+        ] {
+            assert!(
+                !err_msg.contains(forbidden),
+                "raw error fragment `{forbidden}` leaked into JobRegistry: {err_msg}"
+            );
+        }
+
+        // 4. Once terminal, a fresh generate request can claim the recording again.
+        let (s3, _) = req(&app, "POST", &gen_uri, authed(&app), Some(json!({}))).await;
+        assert_eq!(s3, StatusCode::ACCEPTED);
+        let mut completed = false;
+        for _ in 0..40 {
+            let (_, snap) = req(
+                &app,
+                "GET",
+                &format!("/v1/jobs/{rec_id}"),
+                authed(&app),
+                None,
+            )
+            .await;
+            if snap["stage"].as_str() == Some("completed") {
+                completed = true;
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(15)).await;
+        }
+        assert!(
+            completed,
+            "second generation after terminal failure should complete"
+        );
+    }
+
+    #[tokio::test]
+    async fn create_recording_and_generate_request_enforce_field_caps() {
+        let dispatch: super::super::mobile::GenerateDispatchFn<tauri::test::MockRuntime> =
+            Arc::new(|_app, _rid, _doc, _req| Box::pin(async { Ok("applied".into()) }));
+        let app = test_app_with_generate(dispatch).await;
+
+        // Oversized patient_name (>256 chars) -> 400.
+        let (status, _) = req(
+            &app,
+            "POST",
+            "/v1/recordings",
+            authed(&app),
+            Some(json!({
+                "filename": "visit.wav",
+                "patient_name": "A".repeat(257),
+            })),
+        )
+        .await;
+        assert_eq!(status, StatusCode::BAD_REQUEST);
+
+        // Exact 256-char patient_name -> 201.
+        let (status, body) = req(
+            &app,
+            "POST",
+            "/v1/recordings",
+            authed(&app),
+            Some(json!({
+                "filename": "visit.wav",
+                "patient_name": "B".repeat(256),
+            })),
+        )
+        .await;
+        assert_eq!(status, StatusCode::CREATED);
+        let rec_id = body["id"].as_str().unwrap().to_string();
+
+        // Oversized GenerateRequest.context (>50_000 chars) -> 400.
+        let (status, _) = req(
+            &app,
+            "POST",
+            &format!("/v1/recordings/{rec_id}/generate/synopsis"),
+            authed(&app),
+            Some(json!({ "context": "x".repeat(50_001) })),
+        )
+        .await;
+        assert_eq!(status, StatusCode::BAD_REQUEST);
+
+        // Oversized short text field (>1_000 chars) -> 400.
+        let (status, _) = req(
+            &app,
+            "POST",
+            &format!("/v1/recordings/{rec_id}/generate/referral"),
+            authed(&app),
+            Some(json!({ "specialty": "s".repeat(1_001) })),
+        )
+        .await;
+        assert_eq!(status, StatusCode::BAD_REQUEST);
+
+        // Oversized patient_context (>50_000 serialized bytes) -> 400.
+        let (status, _) = req(
+            &app,
+            "POST",
+            &format!("/v1/recordings/{rec_id}/generate/synopsis"),
+            authed(&app),
+            Some(json!({
+                "patient_context": {
+                    "prior_soap_notes": ["n".repeat(50_001)]
+                }
+            })),
+        )
+        .await;
+        assert_eq!(status, StatusCode::BAD_REQUEST);
+    }
+}
+
+// ---------------------------------------------------------------------------
+// U6: Single-tx merge+purge atomicity, purge-ledger SSE, null clear round-trip
+// ---------------------------------------------------------------------------
+
+mod content_sync_atomicity_and_clear_tests {
+    use super::*;
+    use futures_util::StreamExt;
+    use std::time::Duration;
+
+    async fn open_content_sse(app: &TestApp) -> axum::body::BodyDataStream {
+        let mut request = Request::builder()
+            .method("GET")
+            .uri("/v1/content/events")
+            .header("authorization", format!("Bearer {}", app.token))
+            .body(Body::empty())
+            .expect("request");
+        request
+            .extensions_mut()
+            .insert(ConnectInfo(loopback_peer()));
+        let resp = app.router.clone().oneshot(request).await.expect("resp");
+        assert_eq!(resp.status(), StatusCode::OK);
+        resp.into_body().into_data_stream()
+    }
+
+    async fn next_chunk(stream: &mut axum::body::BodyDataStream) -> Option<String> {
+        let frame = tokio::time::timeout(Duration::from_secs(2), stream.next())
+            .await
+            .expect("SSE chunk within 2s")?;
+        Some(String::from_utf8_lossy(&frame.expect("frame")).into_owned())
+    }
+
+    #[tokio::test]
+    async fn content_sync_push_atomic_rollback_ledger_sse_and_null_clear_roundtrip() {
+        let app = test_app().await;
+        let mut sse = open_content_sse(&app).await;
+        assert!(next_chunk(&mut sse).await.unwrap().contains("connected"));
+
+        // 1. Atomic rollback: install trigger failing purge-ledger insert AFTER
+        //    recording merge runs inside the single IMMEDIATE transaction.
+        let rolled_back_id = uuid::Uuid::new_v4();
+        let purge_id = uuid::Uuid::new_v4();
+        {
+            let conn = app.db.conn().unwrap();
+            conn.execute_batch(
+                "CREATE TRIGGER fail_purge_push
+                 BEFORE INSERT ON purged_recordings
+                 BEGIN
+                     SELECT RAISE(ABORT, 'simulated purge failure');
+                 END;",
+            )
+            .unwrap();
+        }
+        let (status, _) = req(
+            &app,
+            "POST",
+            "/v1/content/sync",
+            authed(&app),
+            Some(json!({
+                "recordings": [{
+                    "id": rolled_back_id.to_string(),
+                    "filename": "rollback.wav",
+                    "duration_seconds": 12.0,
+                    "created_at": "2026-08-01T10:00:00Z",
+                    "updated_at": "2026-08-01T10:00:00Z",
+                    "deleted_at": null,
+                    "patient_name": null,
+                    "file_size_bytes": null,
+                    "stt_provider": null,
+                    "ai_provider": null,
+                    "fields": {
+                        "soap_note": {
+                            "value": "Should Roll Back",
+                            "updated_at": "2026-08-01T10:00:00Z",
+                            "origin_device": "client-1"
+                        }
+                    }
+                }],
+                "purged": [{
+                    "id": purge_id.to_string(),
+                    "purged_at": "2026-08-01T10:05:00Z"
+                }]
+            })),
+        )
+        .await;
+        assert_eq!(status, StatusCode::INTERNAL_SERVER_ERROR);
+        {
+            let conn = app.db.conn().unwrap();
+            assert!(
+                medical_db::recordings::RecordingsRepo::get_by_id(&conn, &rolled_back_id).is_err(),
+                "recording merge must roll back when purge fails in the same tx"
+            );
+            conn.execute_batch("DROP TRIGGER fail_purge_push").unwrap();
+        }
+
+        // 2. First purge-ledger delivery for an unseen recording broadcasts SSE `changed`.
+        let purge_payload = json!({
+            "recordings": [],
+            "purged": [{
+                "id": purge_id.to_string(),
+                "purged_at": "2026-08-01T10:05:00Z"
+            }]
+        });
+        let (s_first, _) = req(
+            &app,
+            "POST",
+            "/v1/content/sync",
+            authed(&app),
+            Some(purge_payload.clone()),
+        )
+        .await;
+        assert_eq!(s_first, StatusCode::OK);
+        assert!(
+            next_chunk(&mut sse)
+                .await
+                .expect("first purge-ledger change must broadcast SSE")
+                .contains("changed")
+        );
+
+        // 3. Identical replay of the same purge-ledger ref suppresses SSE broadcast.
+        let (s_replay, _) = req(
+            &app,
+            "POST",
+            "/v1/content/sync",
+            authed(&app),
+            Some(purge_payload),
+        )
+        .await;
+        assert_eq!(s_replay, StatusCode::OK);
+        let replay_ev = tokio::time::timeout(Duration::from_millis(120), sse.next()).await;
+        assert!(
+            replay_ev.is_err(),
+            "identical purge replay must not emit spurious SSE event"
+        );
+
+        // 4. Null clear round-trip: push non-empty soap_note at T1, then null at T2 > T1.
+        let rec_id = uuid::Uuid::new_v4();
+        let (s_init, _) = req(
+            &app,
+            "POST",
+            "/v1/content/sync",
+            authed(&app),
+            Some(json!({
+                "recordings": [{
+                    "id": rec_id.to_string(),
+                    "filename": "clear.wav",
+                    "duration_seconds": 5.0,
+                    "created_at": "2026-08-01T10:00:00Z",
+                    "updated_at": "2026-08-01T10:00:00Z",
+                    "deleted_at": null,
+                    "patient_name": null,
+                    "file_size_bytes": null,
+                    "stt_provider": null,
+                    "ai_provider": null,
+                    "fields": {
+                        "soap_note": {
+                            "value": "Draft SOAP",
+                            "updated_at": "2026-08-01T10:00:00Z",
+                            "origin_device": "client-1"
+                        }
+                    }
+                }],
+                "purged": []
+            })),
+        )
+        .await;
+        assert_eq!(s_init, StatusCode::OK);
+        assert!(next_chunk(&mut sse).await.unwrap().contains("changed"));
+
+        let (s_clear, _) = req(
+            &app,
+            "POST",
+            "/v1/content/sync",
+            authed(&app),
+            Some(json!({
+                "recordings": [{
+                    "id": rec_id.to_string(),
+                    "filename": "clear.wav",
+                    "duration_seconds": 5.0,
+                    "created_at": "2026-08-01T10:00:00Z",
+                    "updated_at": "2026-08-01T11:00:00Z",
+                    "deleted_at": null,
+                    "patient_name": null,
+                    "file_size_bytes": null,
+                    "stt_provider": null,
+                    "ai_provider": null,
+                    "fields": {
+                        "soap_note": {
+                            "value": null,
+                            "updated_at": "2026-08-01T11:00:00Z",
+                            "origin_device": "client-2"
+                        }
+                    }
+                }],
+                "purged": []
+            })),
+        )
+        .await;
+        assert_eq!(s_clear, StatusCode::OK);
+        assert!(next_chunk(&mut sse).await.unwrap().contains("changed"));
+        {
+            let conn = app.db.conn().unwrap();
+            let rec = medical_db::recordings::RecordingsRepo::get_by_id(&conn, &rec_id).unwrap();
+            assert_eq!(rec.soap_note, None, "null field clear must apply via LWW");
+        }
+    }
+}

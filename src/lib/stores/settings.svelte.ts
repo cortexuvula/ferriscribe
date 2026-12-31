@@ -81,6 +81,7 @@ const defaults: AppConfig = {
   auto_update_check: true,
   custom_conditions: [],
   sync_condition_chips: false,
+  sync_user_dictionary: false,
   sync_content: false,
   retention_days: null,
   trash_retention_days: 30,

@@ -69,21 +69,18 @@ pub(super) async fn condition_chips_sync_handler<R: tauri::Runtime>(
     let cutoff = chrono::Utc::now() - chrono::Duration::days(365);
     let cutoff_iso = cutoff.format("%Y-%m-%dT%H:%M:%S%.3fZ").to_string();
 
-    let merged = with_conn(&state, move |_, conn| {
-        let res = (|| -> Result<Vec<medical_core::types::condition_chip::ConditionChip>, medical_core::error::AppError> {
-            // Merge the client's list in (LWW; ties break toward the
-            // tombstone). The merge's return value is the ACTIVE list —
-            // discard it and serve the FULL list so tombstones travel.
-            medical_db::condition_chips::ConditionChipsRepo::merge_incoming(&conn, &incoming)
-                .map_err(medical_core::error::AppError::from)?;
-            // Best-effort prune — don't fail the sync if pruning errors.
-            let _ =
-                medical_db::condition_chips::ConditionChipsRepo::prune_tombstones(&conn, &cutoff_iso);
-            medical_db::condition_chips::ConditionChipsRepo::list_all(&conn)
-                .map_err(medical_core::error::AppError::from)
-        })();
-        res.map_err(|e| {
-            warn!("condition_chips_api sync failed: {e}");
+    let (merged, changed) = with_conn(&state, move |_, conn| {
+        medical_db::condition_chips::ConditionChipsRepo::merge_incoming_and_prune_full(
+            &conn,
+            &incoming,
+            &cutoff_iso,
+        )
+        .map_err(|e| {
+            let app_err = medical_core::error::AppError::from(e);
+            warn!(
+                error_kind = crate::phi_safe_log::app_error_kind(&app_err),
+                "condition_chips_api sync failed"
+            );
             StatusCode::INTERNAL_SERVER_ERROR
         })
     })
@@ -92,23 +89,18 @@ pub(super) async fn condition_chips_sync_handler<R: tauri::Runtime>(
     // Release the merge lock before the SSE fan-out.
     drop(merge_guard);
 
-    // Notify SSE subscribers that chips changed. Best-effort: no receivers is
-    // not an error (send returns Err only when there are no active receivers,
-    // which is the normal idle case).
-    let _ = state.chips_changed_tx.send(());
-
-    // Also notify THIS server's own webview so its chip tray refreshes when a
-    // remote client pushed a change (add/remove/increment). The SSE broadcast
-    // above only reaches *other* client machines; without this emit the server
-    // UI would stay stale until restart — the bug behind chip reorder/use_count
-    // not reflecting on the Mac when Windows pushed changes. The frontend's
-    // ConditionChips.svelte already listens for `condition-chips-changed`.
-    // Mirrors content_sync's `recording-updated` self-emit pattern.
-    let _ = state.app_handle.emit("condition-chips-changed", ());
+    // Notify SSE subscribers and this server's own webview ONLY when the merge
+    // actually inserted or modified at least one row (suppressing feedback
+    // storms on identical/no-op syncs).
+    if changed {
+        let _ = state.chips_changed_tx.send(());
+        let _ = state.app_handle.emit("condition-chips-changed", ());
+    }
 
     info!(
         incoming_count,
         result_count = merged.len(),
+        changed,
         "condition_chips_api: sync"
     );
     Ok(Json(merged))
@@ -123,15 +115,38 @@ pub(super) async fn condition_chips_sync_handler<R: tauri::Runtime>(
 /// disconnects or the server shuts down.
 pub(super) async fn condition_chips_events_handler<R: tauri::Runtime>(
     AxumState(state): AxumState<ApiState<R>>,
+    axum::Extension(super::AuthenticatedClient(client_id)): axum::Extension<
+        super::AuthenticatedClient,
+    >,
 ) -> Result<Sse<impl Stream<Item = Result<Event, std::convert::Infallible>>>, StatusCode> {
+    let mut revoked_rx = state.tokens.subscribe_revocations();
+    if !state.tokens.is_client_active(client_id) {
+        return Err(StatusCode::UNAUTHORIZED);
+    }
+    let tokens = std::sync::Arc::clone(&state.tokens);
     let mut rx = state.chips_changed_tx.subscribe();
     let stream = async_stream::stream! {
         yield Ok(Event::default().data("connected"));
         loop {
-            match rx.recv().await {
-                Ok(()) => yield Ok(Event::default().data("changed")),
-                Err(broadcast::error::RecvError::Lagged(_)) => continue,
-                Err(broadcast::error::RecvError::Closed) => break,
+            tokio::select! {
+                biased;
+                rev = revoked_rx.recv() => match rev {
+                    Ok(revoked_id) if revoked_id == client_id => break,
+                    Ok(_) => continue,
+                    Err(broadcast::error::RecvError::Lagged(_)) => {
+                        if !tokens.is_client_active(client_id) {
+                            break;
+                        }
+                    }
+                    Err(broadcast::error::RecvError::Closed) => break,
+                },
+                item = rx.recv() => match item {
+                    Ok(()) => yield Ok(Event::default().data("changed")),
+                    Err(broadcast::error::RecvError::Lagged(_)) => {
+                        yield Ok(Event::default().data("changed"));
+                    }
+                    Err(broadcast::error::RecvError::Closed) => break,
+                }
             }
         }
     };

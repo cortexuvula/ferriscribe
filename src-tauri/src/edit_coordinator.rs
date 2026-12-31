@@ -653,11 +653,18 @@ struct Inner {
     /// E2/C1: live frontend answers to producer publication rendezvous
     /// nonces (removed on completion or timeout).
     rendezvous_collectors: StdMutex<HashMap<Uuid, Arc<StdMutex<RendezvousCollector>>>>,
+    /// Optional post-commit callback invoked strictly after a real first-commit
+    /// edit transaction succeeds (never on replay, conflict, or rollback).
+    /// Used by the Office Server vocab API to notify paired SSE clients.
+    on_commit: StdMutex<Option<CommitCallback>>,
     #[cfg(test)]
     publication_transport: StdMutex<Option<PublicationTransport>>,
     #[cfg(test)]
     publication_pause: StdMutex<Option<TestPublicationPause>>,
 }
+
+/// Callback invoked strictly after a real first-commit edit transaction commits.
+pub type CommitCallback = Arc<dyn Fn(&str) + Send + Sync>;
 
 /// The backend edit coordinator. One instance lives in `AppState` for
 /// the whole process; `app_epoch` is minted at construction (memory
@@ -686,6 +693,7 @@ impl EditCoordinator {
                 clock: live_clock(),
                 retry_state: StdMutex::new(RetryState::default()),
                 rendezvous_collectors: StdMutex::new(HashMap::new()),
+                on_commit: StdMutex::new(None),
                 #[cfg(test)]
                 publication_transport: StdMutex::new(None),
                 #[cfg(test)]
@@ -712,6 +720,7 @@ impl EditCoordinator {
                 clock,
                 retry_state: StdMutex::new(RetryState::default()),
                 rendezvous_collectors: StdMutex::new(HashMap::new()),
+                on_commit: StdMutex::new(None),
                 #[cfg(test)]
                 publication_transport: StdMutex::new(None),
                 #[cfg(test)]
@@ -723,6 +732,30 @@ impl EditCoordinator {
     #[allow(dead_code)]
     pub fn app_epoch(&self) -> Uuid {
         self.inner.app_epoch
+    }
+
+    /// Install or clear the post-commit callback invoked strictly after a real
+    /// edit transaction commits (ordinary saves and backend-owned flushes).
+    pub fn set_on_commit(&self, cb: Option<CommitCallback>) {
+        *self
+            .inner
+            .on_commit
+            .lock()
+            .unwrap_or_else(|e| e.into_inner()) = cb;
+    }
+
+    /// Notify the installed post-commit callback (if any) after a producer
+    /// commit applied cleanly to `recording_id`. Safe no-op when unset.
+    pub fn notify_content_committed(&self, recording_id: &str) {
+        let cb = self
+            .inner
+            .on_commit
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .clone();
+        if let Some(cb) = cb {
+            cb(recording_id);
+        }
     }
 
     /// Install a boundary hook (test seam; production keeps this empty).
@@ -1311,6 +1344,12 @@ impl EditCoordinator {
         // (E15-3 seam — the persist arms never read a clock themselves).
         let now_rfc3339 = (self.inner.clock)();
         let db = Arc::clone(&self.inner.db);
+        let on_commit = self
+            .inner
+            .on_commit
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .clone();
         let op = operation;
         let mut value_for_db = value.take();
         let sha_for_db = value_sha256;
@@ -1322,6 +1361,7 @@ impl EditCoordinator {
                 &sha_for_db,
                 committed_in_epoch,
                 &now_rfc3339,
+                on_commit.as_deref(),
             );
             if let Some(mut v) = value_for_db.take() {
                 v.zeroize();
@@ -1405,6 +1445,7 @@ impl EditCoordinator {
         value_sha256: &str,
         committed_in_epoch: bool,
         now_rfc3339: &str,
+        on_commit: Option<&(dyn Fn(&str) + Send + Sync)>,
     ) -> Result<OpState, Box<OpState>> {
         let conn = match db.conn() {
             Ok(c) => c,
@@ -1610,6 +1651,13 @@ impl EditCoordinator {
             return Err(Box::new(OpState::Failed {
                 reason: format!("commit: {e}"),
             }));
+        }
+
+        // 5b. Post-commit SSE broadcast for paired Office Server clients.
+        //     Fires strictly after tx.commit() succeeds and ONLY on real first
+        //     commits (replays returned at step 1, conflicts/refusals earlier).
+        if let Some(cb) = on_commit {
+            cb(&operation.recording_id.to_string());
         }
 
         // 6. First-commit-only training capture (opt-in/best-effort,

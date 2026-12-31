@@ -146,4 +146,70 @@ describe('ClientPair.svelte', () => {
     expect(mockInvoke).not.toHaveBeenCalledWith('pair_with_server', expect.anything());
     expect(mockInvoke).not.toHaveBeenCalledWith('discover_servers', expect.anything());
   });
+
+  it('shows TLS fingerprint snippet during discovered PIN pairing and invokes onStatusChange on pair/unpair', async () => {
+    const fp = `sha256:${'1122334455667788'.repeat(4)}`;
+    let paired = false;
+    const onStatusChange = vi.fn();
+
+    mockInvoke.mockImplementation((cmd: string) => {
+      if (cmd === 'paired_endpoint') {
+        return Promise.resolve(
+          paired
+            ? {
+                lan: '192.168.1.50',
+                tailscale: null,
+                ports: { ollama: 11435, whisper: 8081, pairing: 11436, lmstudio: null, omlx: null, vocab: null },
+                label: 'Exam Room 2',
+                tls_fingerprint: fp,
+              }
+            : null,
+        );
+      }
+      if (cmd === 'discover_servers') {
+        return Promise.resolve([
+          {
+            instance_name: 'Secure Office._ferriscribe._tcp.local.',
+            host: 'secure-mac.local',
+            addresses: ['192.168.1.50'],
+            tailscale_addresses: [],
+            ports: { ollama: 11435, whisper: 8081, pairing: 11436, lmstudio: null, omlx: null, vocab: null },
+            version: '1',
+            tls_fingerprint: fp,
+          },
+        ]);
+      }
+      if (cmd === 'discover_via_tailscale') return Promise.resolve([]);
+      if (cmd === 'pair_with_server') {
+        paired = true;
+        return Promise.resolve(undefined);
+      }
+      if (cmd === 'unpair') {
+        paired = false;
+        return Promise.resolve(undefined);
+      }
+      return Promise.resolve(null);
+    });
+
+    render(ClientPair, { onStatusChange });
+    await waitFor(() => screen.getByText('Secure Office'));
+    await fireEvent.click(screen.getByRole('button', { name: 'Connect' }));
+
+    const snippet = screen.getByTestId('tls-fingerprint-snippet');
+    expect(snippet.textContent).toContain('1122:3344:5566:7788');
+
+    const pinInput = screen.getByPlaceholderText('123456') as HTMLInputElement;
+    await fireEvent.input(pinInput, { target: { value: '123456' } });
+    await fireEvent.click(screen.getAllByRole('button', { name: 'Pair' })[0]);
+
+    await waitFor(() => screen.getByText('Paired'));
+    expect(mockInvoke).toHaveBeenCalledWith(
+      'pair_with_server',
+      expect.objectContaining({ tlsFingerprint: fp }),
+    );
+    expect(onStatusChange).toHaveBeenCalledTimes(1);
+
+    await fireEvent.click(screen.getByRole('button', { name: 'Unpair' }));
+    await waitFor(() => expect(onStatusChange).toHaveBeenCalledTimes(2));
+  });
 });

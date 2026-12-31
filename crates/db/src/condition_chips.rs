@@ -225,6 +225,82 @@ impl ConditionChipsRepo {
         Self::list_active(conn)
     }
 
+    /// Full-fidelity two-way merge + expired-tombstone prune for the Office
+    /// Server `/v1/condition-chips/sync` handler.
+    ///
+    /// Mirrors `UserDictionaryRepo::merge_incoming_and_prune_full`:
+    /// - Ignores incoming tombstones whose `deleted_at < cutoff_iso` BEFORE
+    ///   merging so unpruned clients cannot re-insert already-pruned tombstones
+    ///   and trigger SSE broadcast storms.
+    /// - Tracks `changed: bool`, returning `true` only when the merge actually
+    ///   inserted or mutated at least one local row (identical/older re-pushes
+    ///   report `false`).
+    /// - Prunes local expired tombstones (`deleted_at < cutoff_iso`) inside the
+    ///   same IMMEDIATE transaction and returns `(list_all, changed)`.
+    pub fn merge_incoming_and_prune_full(
+        conn: &Connection,
+        remote_chips: &[ConditionChip],
+        cutoff_iso: &str,
+    ) -> DbResult<(Vec<ConditionChip>, bool)> {
+        let tx = crate::unchecked_transaction_immediate(conn)?;
+        let local_all = Self::list_all(&tx)?;
+        let mut local_map: std::collections::HashMap<String, ConditionChip> =
+            local_all.into_iter().map(|c| (c.id.clone(), c)).collect();
+        let mut changed = false;
+
+        for remote in remote_chips {
+            // Drop expired incoming tombstones before merging.
+            if let Some(del_at) = remote.deleted_at.as_deref()
+                && del_at < cutoff_iso
+            {
+                continue;
+            }
+            match local_map.get(&remote.id).cloned() {
+                None => {
+                    Self::upsert(&tx, remote)?;
+                    local_map.insert(remote.id.clone(), remote.clone());
+                    changed = true;
+                }
+                Some(mut local) => match remote.updated_at.cmp(&local.updated_at) {
+                    std::cmp::Ordering::Greater => {
+                        Self::upsert_with_max_count(&tx, remote, local.use_count)?;
+                        let mut merged = remote.clone();
+                        merged.use_count = merged.use_count.max(local.use_count);
+                        local_map.insert(merged.id.clone(), merged);
+                        changed = true;
+                    }
+                    std::cmp::Ordering::Less => {
+                        if remote.use_count > local.use_count {
+                            Self::adopt_use_count(&tx, &local.id, remote.use_count)?;
+                            local.use_count = remote.use_count;
+                            local_map.insert(local.id.clone(), local);
+                            changed = true;
+                        }
+                    }
+                    std::cmp::Ordering::Equal => {
+                        if remote.deleted_at.is_some() && local.deleted_at.is_none() {
+                            Self::upsert_with_max_count(&tx, remote, local.use_count)?;
+                            let mut merged = remote.clone();
+                            merged.use_count = merged.use_count.max(local.use_count);
+                            local_map.insert(merged.id.clone(), merged);
+                            changed = true;
+                        } else if remote.use_count > local.use_count {
+                            Self::adopt_use_count(&tx, &local.id, remote.use_count)?;
+                            local.use_count = remote.use_count;
+                            local_map.insert(local.id.clone(), local);
+                            changed = true;
+                        }
+                    }
+                },
+            }
+        }
+
+        let _ = Self::prune_tombstones(&tx, cutoff_iso);
+        let full = Self::list_all(&tx)?;
+        tx.commit()?;
+        Ok((full, changed))
+    }
+
     /// Permanently delete tombstones whose `deleted_at` is older than
     /// `cutoff_iso`. Returns the number of rows removed.
     ///
@@ -831,5 +907,47 @@ mod tests {
             htn_after.sort_order, htn_before.sort_order,
             "sort_order must be preserved"
         );
+    }
+
+    #[test]
+    fn merge_incoming_and_prune_full_filters_expired_tombstones_and_tracks_changed() {
+        let conn = fresh();
+        let cutoff = "2025-01-01T00:00:00.000Z";
+        let active = ConditionChip {
+            id: deterministic_id("Asthma"),
+            text: "Asthma".into(),
+            sort_order: 0,
+            use_count: 2,
+            updated_at: "2026-06-01T00:00:00.000Z".into(),
+            deleted_at: None,
+        };
+        let expired_tombstone = ConditionChip {
+            id: deterministic_id("OldChip"),
+            text: "OldChip".into(),
+            sort_order: 1,
+            use_count: 0,
+            updated_at: "2024-01-01T00:00:00.000Z".into(),
+            deleted_at: Some("2024-01-01T00:00:00.000Z".into()),
+        };
+
+        let (full1, changed1) = ConditionChipsRepo::merge_incoming_and_prune_full(
+            &conn,
+            &[active.clone(), expired_tombstone.clone()],
+            cutoff,
+        )
+        .unwrap();
+        assert!(changed1, "first insert must report changed=true");
+        assert_eq!(full1.len(), 1, "expired tombstone must be ignored");
+        assert_eq!(full1[0].text, "Asthma");
+
+        // Identical replay -> changed=false.
+        let (full2, changed2) = ConditionChipsRepo::merge_incoming_and_prune_full(
+            &conn,
+            &[active, expired_tombstone],
+            cutoff,
+        )
+        .unwrap();
+        assert!(!changed2, "identical re-push must report changed=false");
+        assert_eq!(full2.len(), 1);
     }
 }

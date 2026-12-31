@@ -95,6 +95,7 @@ struct Route {
     endpoint: Option<RemoteEndpoint>,
     api_key: Option<String>,
     engine: Option<LocalSttEngine>,
+    client: Client,
 }
 
 /// The credential never reaches `Debug` output.
@@ -123,6 +124,7 @@ struct Destination {
     lan: Option<String>,
     tailscale: Option<String>,
     port: u16,
+    tls_fingerprint: Option<String>,
 }
 
 impl Destination {
@@ -131,6 +133,7 @@ impl Destination {
             lan: endpoint.lan.clone(),
             tailscale: endpoint.tailscale.clone(),
             port: endpoint.port,
+            tls_fingerprint: endpoint.tls_fingerprint.clone(),
         }
     }
 }
@@ -227,6 +230,19 @@ fn build_http_client() -> AppResult<Client> {
         .map_err(|e| AppError::stt_provider(format!("Failed to build HTTP client: {e}")))
 }
 
+fn build_pinned_http_client(tls_fingerprint: &str) -> AppResult<Client> {
+    let tls_cfg = medical_core::tls_pin::build_pinned_client_config(tls_fingerprint)
+        .map_err(|e| AppError::stt_provider(format!("Invalid remote STT TLS pin: {e}")))?;
+    Client::builder()
+        .pool_max_idle_per_host(4)
+        .connect_timeout(Duration::from_secs(10))
+        .timeout(TRANSCRIBE_TIMEOUT)
+        .redirect(reqwest::redirect::Policy::none())
+        .tls_backend_preconfigured(tls_cfg)
+        .build()
+        .map_err(|e| AppError::stt_provider(format!("Failed to build pinned HTTP client: {e}")))
+}
+
 fn validate_remote_host(host: &str, allow_public: bool) -> AppResult<()> {
     medical_core::endpoint_policy::validate_local_endpoint(host, allow_public)
         .map_err(|e| AppError::invalid_endpoint_for(e, "stt_remote_host"))?;
@@ -310,6 +326,7 @@ impl RemoteSttProvider {
         let host = if host.is_empty() { "localhost" } else { host };
         let base_url = http_url(host, port);
         let client = build_http_client()?;
+        let route_client = client.clone();
 
         Ok(Self {
             client,
@@ -328,6 +345,7 @@ impl RemoteSttProvider {
                 endpoint: None,
                 api_key,
                 engine: None,
+                client: route_client,
             }),
             retry_policy: client::SttRetryConfig::default(),
         })
@@ -359,6 +377,10 @@ impl RemoteSttProvider {
         let host = if host.is_empty() { "localhost" } else { host };
         let base_url = http_url(host, port);
         let client = build_http_client()?;
+        let route_client = match ep.as_ref().and_then(|e| e.tls_fingerprint.as_deref()) {
+            Some(fp) => build_pinned_http_client(fp)?,
+            None => client.clone(),
+        };
         // Match `set_endpoint` and the `static_api_key` invariant: when a
         // `RemoteEndpoint` is configured, use its own `bearer` exclusively
         // (never leak a custom server's `static_api_key` to an unrelated
@@ -385,6 +407,7 @@ impl RemoteSttProvider {
                 endpoint: ep,
                 api_key: effective_api_key,
                 engine: None,
+                client: route_client,
             }),
             retry_policy: client::SttRetryConfig::default(),
         })
@@ -417,7 +440,7 @@ impl RemoteSttProvider {
     pub async fn bound(&self) -> BoundRemote {
         let route = self.route.read().await.clone();
         BoundRemote {
-            client: self.client.clone(),
+            client: route.client.clone(),
             base_url: self.base_url.clone(),
             model: self.model.clone(),
             segmentation_model_path: self.segmentation_model_path.clone(),
@@ -462,6 +485,10 @@ impl RemoteSttProvider {
         // leak a custom server's static API key to an unrelated paired/local
         // endpoint). When clearing back to None (static `base_url`), restore
         // the static API key captured at construction.
+        let route_client = match ep.as_ref().and_then(|e| e.tls_fingerprint.as_deref()) {
+            Some(fp) => build_pinned_http_client(fp)?,
+            None => self.client.clone(),
+        };
         let api_key = match ep.as_ref() {
             Some(e) => e.bearer.clone(),
             None => self.static_api_key.clone(),
@@ -471,6 +498,7 @@ impl RemoteSttProvider {
             endpoint: ep,
             api_key,
             engine,
+            client: route_client,
         };
         Ok(())
     }
@@ -1119,6 +1147,7 @@ mod tests {
             tailscale: None,
             port: 9000,
             bearer: None,
+            tls_fingerprint: None,
         };
         let err = RemoteSttProvider::new_with_endpoint(
             "localhost",
@@ -1626,6 +1655,7 @@ mod tests {
                 tailscale: None,
                 port,
                 bearer: None,
+                tls_fingerprint: None,
             }
         }
         // A live server for the old destination, so its URL resolves.
@@ -1691,6 +1721,7 @@ mod tests {
                 tailscale: None,
                 port,
                 bearer: bearer.map(str::to_owned),
+                tls_fingerprint: None,
             }
         }
         let remote = Arc::new(
@@ -1813,6 +1844,7 @@ mod tests {
             tailscale: None,
             port: 8080,
             bearer: None,
+            tls_fingerprint: None,
         };
         let r = p.set_endpoint(Some(bad), None, false).await;
         assert!(matches!(
@@ -1838,6 +1870,7 @@ mod tests {
             tailscale: Some("100.64.0.1".into()),
             port: 8080,
             bearer: None,
+            tls_fingerprint: None,
         };
         assert!(p.set_endpoint(Some(good), None, false).await.is_ok());
     }
@@ -1860,6 +1893,7 @@ mod tests {
                 tailscale: Some("100.64.0.9".into()),
                 port: 8081,
                 bearer: Some("pairing-token".into()),
+                tls_fingerprint: None,
             }),
         )
         .expect("provider")
@@ -1977,6 +2011,7 @@ mod tests {
                 tailscale: None,
                 port,
                 bearer: bearer.map(str::to_owned),
+                tls_fingerprint: None,
             }
         }
         let checked = MockServer::start().await;
@@ -2156,6 +2191,7 @@ mod offline_tests {
             tailscale: None,
             port: dead_port,
             bearer: None,
+            tls_fingerprint: None,
         };
         let provider = RemoteSttProvider::new_with_endpoint(
             "127.0.0.1",
@@ -2198,6 +2234,7 @@ mod offline_tests {
             tailscale: None,
             port: 9999,
             bearer: None,
+            tls_fingerprint: None,
         };
         let provider = Arc::new(
             RemoteSttProvider::new_with_endpoint(
@@ -2481,6 +2518,7 @@ mod offline_tests {
             tailscale: None,
             port: paired_server.address().port(),
             bearer: Some("pair-token".into()),
+            tls_fingerprint: None,
         };
         let p = RemoteSttProvider::new_with_endpoint(
             "127.0.0.1",
@@ -2536,6 +2574,7 @@ mod offline_tests {
                     tailscale: None,
                     port: local_upstream.address().port(),
                     bearer: None,
+                    tls_fingerprint: None,
                 }),
                 None,
                 false,
@@ -2573,6 +2612,7 @@ mod offline_tests {
             tailscale: None,
             port,
             bearer: None,
+            tls_fingerprint: None,
         };
         let provider = RemoteSttProvider::new_with_endpoint(
             "127.0.0.1",
@@ -2906,6 +2946,7 @@ mod offline_tests {
                 tailscale: None,
                 port: ep_port,
                 bearer: None,
+                tls_fingerprint: None,
             }),
         )
         .expect("build provider");
