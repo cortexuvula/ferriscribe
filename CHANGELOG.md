@@ -9,6 +9,31 @@ library crates version independently and are not bumped with app releases.
 Releases before 0.86.0 were recorded only as version-bump commits (e.g.
 `chore(release): vX.Y.Z`) — see `git log --oneline --grep='release' --grep='bump version'`.
 
+## [0.97.0] — 2026-12-30 — Local model concurrency resilience & busy-state UX
+
+Improves FerriScribe's resilience and user feedback when local AI or STT
+inference servers are busy — both when another application on the same machine
+is using the model and when multiple paired FerriScribe clients submit requests
+concurrently through Office Sharing (#223):
+
+### Added
+- **Cancellable busy-wait retries & absolute per-feature deadlines (`crates/ai-providers/src/{http_client,openai_compat/methods}.rs`, `crates/stt-providers/src/{client,remote_provider}.rs`, `src-tauri/src/state.rs`):**
+  Added a dedicated 90 s cancellable retry budget for HTTP `429`/`503` responses (jittered `2s → 4s → 8s → 10s` cap, honoring `Retry-After` up to 30 s) across AI providers and Remote STT, disabled when `auto_retry_failed=false` across both stacks. Non-streaming calls enforce a single absolute feature deadline (`request.timeout`) across retries, sends, and response-body reads, while `500`/`502`/`504` keep short retries and timeouts remain non-retryable.
+- **Office Sharing `auth_proxy` bounded FIFO queueing & incremental `POST` streaming (`crates/sharing/src/{auth_proxy,orchestrator}.rs`):**
+  Bounded concurrent `POST` inference per proxy (`oMLX`=4, `Ollama`=2, `LM Studio`=2, shared `Whisper`/`Cohere` STT=1; FIFO wait queue depth 16 overflowing immediately with `503` + `Retry-After: 5` + `x-proxy-reason: queue-full`), bypassed queueing for `GET`/`HEAD`/`OPTIONS` probes/metadata, and streamed non-idempotent `POST` bodies incrementally directly to upstream while enforcing the 256 MiB cap (`413`) without full-body RAM buffering.
+- **PHI-safe busy/waiting status UI & Settings concurrency hints (`src-tauri/src/commands/*`, `src/lib/stores/{providerBusy,chat,pipeline,letterWriter}.svelte.ts`, `src/lib/pages/{ChatTab,record/PipelineStatus}.svelte`, `src/lib/components/settings/{AiRemoteSection,sharing/ServerStatus}.svelte`, `src/lib/utils/providerHints.ts`):**
+  Emitted PHI-safe waiting status updates and `"ai-server-busy"` contention signals across Generation, Pipeline (remote STT `waiting` stage + SOAP waiting status), Letter Writer, Chat (resetting Chat's 5-minute safety watchdog on `chat-waiting` heartbeats), Translation, Document OCR, and Screenshot OCR. Added a static Office Sharing host concurrency tip in Settings → Sharing and a conditional, dismissible provider-specific tuning callout in Settings → Models backed by an in-memory session store.
+
+### Changed
+- **Aligned 600 s streaming header & first-chunk deadline (`crates/ai-providers/src/openai_compat/methods.rs`, `src-tauri/src/commands/{generation,chat}/stream.rs`):**
+  Raised `STREAM_HEADER_TIMEOUT` from `120s` to `600s` via an outer timeout around sends/backoff while preserving the 1-hour `STREAM_TOTAL_TIMEOUT` for actively progressing SSE streams, and enforced a single shared first-chunk deadline spanning header wait and first-chunk wait in both stream drivers.
+- **Load-tolerant remote command preflight (`crates/core/src/preflight.rs`, `src-tauri/src/commands/providers.rs`):**
+  Raised `PROBE_TIMEOUT` from `3s` to `5s` with a `3s` TCP `connect_timeout`; command preflight (`preflight_with_bearer`, `preflight_ai_dispatch`) proceeds with a PHI-safe warning on post-connect HTTP response timeouts while keeping `EndpointOffline` on `ConnectionRefused`/`DnsFailure`/`TlsFailure`/connect-timeout and keeping direct health probes strict.
+
+### Security
+- **Resolved `cargo-audit` advisories (`Cargo.toml`, `Cargo.lock`, `crates/ai-providers/Cargo.toml`, `crates/ai-providers/src/sse.rs`):**
+  Updated `zbus` (`5.18.0 → 5.19.2`, fixing `RUSTSEC-2026-0724` and `RUSTSEC-2026-0740`) and `zvariant` (`5.13.1 → 5.15.2`, fixing `RUSTSEC-2026-0741`), and replaced `eventsource-stream 0.2.3` (`RUSTSEC-2026-0733`) with an in-crate WHATWG-compliant, UTF-8-BOM-safe incremental SSE parser.
+
 ## [0.96.7] — 2026-12-25 — Transcript pipeline hardening (end-to-end audit)
 
 Addresses all verified findings from a full end-to-end audit of FerriScribe's
