@@ -226,11 +226,15 @@ describe('RestoreWizard', () => {
 
     mockOpen.mockResolvedValueOnce('/Users/doc/key.escrow');
     await fireEvent.click(screen.getByTestId('pick-key-file-btn'));
+    await waitFor(() => expect(screen.getByText('/Users/doc/key.escrow')).toBeTruthy());
     await fireEvent.click(screen.getByTestId('restore-inspect-btn'));
     await waitFor(() => expect(screen.getByTestId('restore-execute-btn')).toBeTruthy());
 
     await fireEvent.click(screen.getByTestId('restore-execute-btn'));
     await waitFor(() => expect(screen.getByTestId('restore-confirm-replace')).toBeTruthy());
+    const replaceWarning = screen.getByTestId('restore-replace-warning');
+    expect(replaceWarning.textContent).toMatch(/existing data or.*encryption key/i);
+    expect(replaceWarning.textContent).not.toMatch(/unreadable database/i);
     expect((screen.getByTestId('restore-execute-btn') as HTMLButtonElement).disabled).toBe(true);
 
     await fireEvent.click(screen.getByTestId('restore-confirm-replace'));
@@ -281,6 +285,7 @@ describe('RestoreWizard', () => {
 
     mockOpen.mockResolvedValueOnce('/Users/doc/key.escrow');
     await fireEvent.click(screen.getByTestId('pick-key-file-btn'));
+    await waitFor(() => expect(screen.getByText('/Users/doc/key.escrow')).toBeTruthy());
     await fireEvent.click(screen.getByTestId('restore-inspect-btn'));
 
     // Warning banner lists both timestamped and null-timestamp skipped snapshots without blocking restore.
@@ -311,5 +316,259 @@ describe('RestoreWizard', () => {
     expect(ksNotice.textContent).toMatch(/API keys/i);
     const spNotice = screen.getByTestId('restore-storage-path-reset-notice');
     expect(spNotice.textContent).toMatch(/default storage folder/i);
+  });
+
+  it('renders singular skippedSnapshots copy and handles duplicate "unknown" snapshotIds without duplicate-key errors', async () => {
+    mockListen.mockResolvedValue(() => {});
+
+    // Case 1: singular skipped snapshot (length === 1)
+    mockOpen.mockResolvedValueOnce('/Volumes/BackupUSB');
+    mockInvoke.mockImplementation(async (cmd: string) => {
+      if (cmd === 'backup_restore_inspect_folder') {
+        return sampleInspection({
+          liveDataState: 'empty',
+          skippedSnapshots: [
+            {
+              snapshotId: 'snap-single-bad',
+              createdAt: '2026-12-11T09:00:00Z',
+              reason: 'Wrong recovery key',
+            },
+          ],
+        });
+      }
+      return undefined;
+    });
+
+    render(RestoreWizard, { props: { mode: 'standalone' } });
+    await fireEvent.click(screen.getByTestId('restore-source-folder'));
+    await waitFor(() => expect(screen.getByText('/Volumes/BackupUSB')).toBeTruthy());
+    await fireEvent.click(screen.getByTestId('restore-source-continue'));
+
+    mockOpen.mockResolvedValueOnce('/Users/doc/key.escrow');
+    await fireEvent.click(screen.getByTestId('pick-key-file-btn'));
+    await waitFor(() => expect(screen.getByText('/Users/doc/key.escrow')).toBeTruthy());
+    await fireEvent.click(screen.getByTestId('restore-inspect-btn'));
+
+    const singleWarn = await waitFor(() => screen.getByTestId('restore-skipped-snapshots-warning'));
+    expect(singleWarn.textContent).toContain('1 backup snapshot was skipped');
+    expect(singleWarn.textContent).toContain('snap-single-bad');
+
+    // Case 2: duplicate "unknown" snapshotIds render cleanly without Svelte each_key_duplicate error
+    cleanup();
+    mockInvoke.mockReset();
+    mockOpen.mockReset();
+    mockListen.mockResolvedValue(() => {});
+    mockOpen.mockResolvedValueOnce('/Volumes/BackupUSB2');
+    mockInvoke.mockImplementation(async (cmd: string) => {
+      if (cmd === 'backup_restore_inspect_folder') {
+        return sampleInspection({
+          liveDataState: 'locked_or_unreadable',
+          skippedSnapshots: [
+            { snapshotId: 'unknown', createdAt: null, reason: 'Unreadable metadata header A' },
+            { snapshotId: 'unknown', createdAt: null, reason: 'Unreadable metadata header B' },
+          ],
+        });
+      }
+      return undefined;
+    });
+
+    render(RestoreWizard, { props: { mode: 'recovery', onBackToDialog: vi.fn() } });
+    await fireEvent.click(screen.getByTestId('restore-source-folder'));
+    await waitFor(() => expect(screen.getByText('/Volumes/BackupUSB2')).toBeTruthy());
+    await fireEvent.click(screen.getByTestId('restore-source-continue'));
+
+    mockOpen.mockResolvedValueOnce('/Users/doc/key2.escrow');
+    await fireEvent.click(screen.getByTestId('pick-key-file-btn'));
+    await waitFor(() => expect(screen.getByText('/Users/doc/key2.escrow')).toBeTruthy());
+    await fireEvent.click(screen.getByTestId('restore-inspect-btn'));
+
+    const dupWarn = await waitFor(() => screen.getByTestId('restore-skipped-snapshots-warning'));
+    expect(dupWarn.textContent).toContain('2 backup snapshots were skipped');
+    expect(dupWarn.textContent).toContain('Unreadable metadata header A');
+    expect(dupWarn.textContent).toContain('Unreadable metadata header B');
+
+    // Explicit locked_or_unreadable branch still shows the unreadable database copy
+    const replaceWarn = screen.getByTestId('restore-replace-warning');
+    expect(replaceWarn.textContent).toMatch(/Existing unreadable database on this computer/i);
+  });
+
+  it('toggles keystoreSkipped and storagePathReset post-restore notices independently', async () => {
+    for (const { keystoreSkipped, storagePathReset } of [
+      { keystoreSkipped: true, storagePathReset: false },
+      { keystoreSkipped: false, storagePathReset: true },
+    ]) {
+      cleanup();
+      mockInvoke.mockReset();
+      mockOpen.mockReset();
+      mockListen.mockResolvedValue(() => {});
+      mockOpen.mockResolvedValueOnce('/Volumes/BackupUSB');
+      mockInvoke.mockImplementation(async (cmd: string) => {
+        if (cmd === 'backup_restore_inspect_folder') return sampleInspection({ liveDataState: 'empty' });
+        if (cmd === 'backup_restore_execute') {
+          return {
+            snapshotId: 'snap-2026-12-13',
+            filesRestored: 5,
+            recordingFiles: 4,
+            qualification: 'DEVICE',
+            keystoreSkipped,
+            storagePathReset,
+          };
+        }
+        return undefined;
+      });
+
+      render(RestoreWizard, { props: { mode: 'standalone' } });
+      await fireEvent.click(screen.getByTestId('restore-source-folder'));
+      await waitFor(() => expect(screen.getByText('/Volumes/BackupUSB')).toBeTruthy());
+      await fireEvent.click(screen.getByTestId('restore-source-continue'));
+
+      mockOpen.mockResolvedValueOnce('/Users/doc/key.escrow');
+      await fireEvent.click(screen.getByTestId('pick-key-file-btn'));
+      await waitFor(() => expect(screen.getByText('/Users/doc/key.escrow')).toBeTruthy());
+      await fireEvent.click(screen.getByTestId('restore-inspect-btn'));
+      await waitFor(() => expect(screen.getByTestId('restore-execute-btn')).toBeTruthy());
+
+      await fireEvent.click(screen.getByTestId('restore-execute-btn'));
+      await waitFor(() => expect(screen.getByTestId('restore-complete')).toBeTruthy());
+
+      if (keystoreSkipped) {
+        expect(screen.getByTestId('restore-keystore-skipped-notice')).toBeTruthy();
+      } else {
+        expect(screen.queryByTestId('restore-keystore-skipped-notice')).toBeNull();
+      }
+
+      if (storagePathReset) {
+        expect(screen.getByTestId('restore-storage-path-reset-notice')).toBeTruthy();
+      } else {
+        expect(screen.queryByTestId('restore-storage-path-reset-notice')).toBeNull();
+      }
+    }
+  });
+
+  it('routes server mode Back-from-Preview to Step 1 with a security notice when serverToken was cleared, then allows re-inspect', async () => {
+    mockListen.mockResolvedValue(() => {});
+    mockInvoke.mockImplementation(async (cmd: string) => {
+      if (cmd === 'backup_restore_inspect_server') {
+        return sampleInspection({ sourceKind: 'server', liveDataState: 'empty' });
+      }
+      if (cmd === 'backup_restore_cancel') return undefined;
+      return undefined;
+    });
+
+    render(RestoreWizard, { props: { mode: 'standalone' } });
+    await fireEvent.click(screen.getByTestId('restore-source-server'));
+    await fireEvent.input(screen.getByLabelText(/Backup Server URL/i), {
+      target: { value: 'https://backup.clinic.local:8443' },
+    });
+    await fireEvent.input(screen.getByLabelText(/Access token/i), {
+      target: { value: 'tok-first-secret' },
+    });
+    await fireEvent.click(screen.getByTestId('restore-source-continue'));
+
+    mockOpen.mockResolvedValueOnce('/Users/doc/backup-key.escrow');
+    await fireEvent.click(screen.getByTestId('pick-key-file-btn'));
+    await waitFor(() => expect(screen.getByText('/Users/doc/backup-key.escrow')).toBeTruthy());
+    await fireEvent.click(screen.getByTestId('restore-inspect-btn'));
+    await waitFor(() => expect(screen.getByTestId('restore-back-btn')).toBeTruthy());
+
+    // Going Back from Preview in server mode returns to Step 1 (source) because token was cleared
+    await fireEvent.click(screen.getByTestId('restore-back-btn'));
+    const notice = await waitFor(() => screen.getByTestId('restore-source-notice'));
+    expect(notice.getAttribute('role')).toBe('status');
+    expect(notice.textContent).toMatch(/access token was cleared/i);
+
+    const urlInput = screen.getByLabelText(/Backup Server URL/i) as HTMLInputElement;
+    const tokenInput = screen.getByLabelText(/Access token/i) as HTMLInputElement;
+    expect(urlInput.value).toBe('https://backup.clinic.local:8443');
+    expect(tokenInput.value).toBe('');
+
+    // Re-enter token, continue to Step 2, and re-inspect successfully with the new token
+    await fireEvent.input(tokenInput, { target: { value: 'tok-second-secret' } });
+    expect(screen.queryByTestId('restore-source-notice')).toBeNull();
+    await fireEvent.click(screen.getByTestId('restore-source-continue'));
+    await waitFor(() => expect(screen.getByTestId('restore-inspect-btn')).toBeTruthy());
+    await fireEvent.click(screen.getByTestId('restore-inspect-btn'));
+    await waitFor(() => expect(screen.getByTestId('restore-execute-btn')).toBeTruthy());
+
+    expect(mockInvoke).toHaveBeenLastCalledWith('backup_restore_inspect_server', {
+      url: 'https://backup.clinic.local:8443',
+      token: 'tok-second-secret',
+      qualificationJson: null,
+      caPem: null,
+      keyFilePath: '/Users/doc/backup-key.escrow',
+      keyHex: null,
+      checkCode: null,
+    });
+  });
+
+  it('shows restartError when Cancel fails in standalone mode on Steps 1 and 3', async () => {
+    mockListen.mockResolvedValue(() => {});
+    mockInvoke.mockImplementation(async (cmd: string) => {
+      if (cmd === 'restart_app_from_recovery') {
+        throw new Error('Restart IPC unavailable');
+      }
+      if (cmd === 'backup_restore_inspect_folder') {
+        return sampleInspection({ liveDataState: 'empty' });
+      }
+      if (cmd === 'backup_restore_cancel') return undefined;
+      return undefined;
+    });
+
+    // Step 1 Cancel failure
+    render(RestoreWizard, { props: { mode: 'standalone' } });
+    await fireEvent.click(screen.getByTestId('restore-cancel-btn'));
+    const step1Err = await waitFor(() => screen.getByTestId('restore-restart-error'));
+    expect(step1Err.textContent).toContain('Restart IPC unavailable');
+
+    // Proceed to Step 3 and trigger Cancel failure there too
+    mockOpen.mockResolvedValueOnce('/Volumes/BackupUSB');
+    await fireEvent.click(screen.getByTestId('restore-source-folder'));
+    await waitFor(() => expect(screen.getByText('/Volumes/BackupUSB')).toBeTruthy());
+    expect(screen.queryByTestId('restore-restart-error')).toBeNull();
+    await fireEvent.click(screen.getByTestId('restore-source-continue'));
+
+    mockOpen.mockResolvedValueOnce('/Users/doc/key.escrow');
+    await fireEvent.click(screen.getByTestId('pick-key-file-btn'));
+    await waitFor(() => expect(screen.getByText('/Users/doc/key.escrow')).toBeTruthy());
+    await fireEvent.click(screen.getByTestId('restore-inspect-btn'));
+    await waitFor(() => expect(screen.getByTestId('restore-cancel-btn')).toBeTruthy());
+
+    await fireEvent.click(screen.getByTestId('restore-cancel-btn'));
+    const step3Err = await waitFor(() => screen.getByTestId('restore-restart-error'));
+    expect(step3Err.textContent).toContain('Restart IPC unavailable');
+  });
+
+  it('clears stale inspectError after Back (Step 2 -> Step 1) and Continue', async () => {
+    mockListen.mockResolvedValue(() => {});
+    mockOpen.mockResolvedValueOnce('/Volumes/WrongBackupUSB');
+    mockInvoke.mockImplementation(async (cmd: string) => {
+      if (cmd === 'backup_restore_inspect_folder') {
+        throw new Error('Recovery key did not match this backup');
+      }
+      return undefined;
+    });
+
+    render(RestoreWizard, { props: { mode: 'standalone' } });
+    await fireEvent.click(screen.getByTestId('restore-source-folder'));
+    await waitFor(() => expect(screen.getByText('/Volumes/WrongBackupUSB')).toBeTruthy());
+    await fireEvent.click(screen.getByTestId('restore-source-continue'));
+
+    mockOpen.mockResolvedValueOnce('/Users/doc/key.escrow');
+    await fireEvent.click(screen.getByTestId('pick-key-file-btn'));
+    await waitFor(() => expect(screen.getByText('/Users/doc/key.escrow')).toBeTruthy());
+    await fireEvent.click(screen.getByTestId('restore-inspect-btn'));
+
+    const err = await waitFor(() => screen.getByTestId('restore-inspect-error'));
+    expect(err.textContent).toContain('Recovery key did not match this backup');
+
+    // Back to Step 1 -> pick another folder -> Continue -> stale inspectError must be gone
+    await fireEvent.click(screen.getByTestId('unlock-back-btn'));
+    mockOpen.mockResolvedValueOnce('/Volumes/RightBackupUSB');
+    await fireEvent.click(screen.getByTestId('restore-source-folder'));
+    await waitFor(() => expect(screen.getByText('/Volumes/RightBackupUSB')).toBeTruthy());
+    await fireEvent.click(screen.getByTestId('restore-source-continue'));
+
+    await waitFor(() => expect(screen.getByTestId('restore-inspect-btn')).toBeTruthy());
+    expect(screen.queryByTestId('restore-inspect-error')).toBeNull();
   });
 });
