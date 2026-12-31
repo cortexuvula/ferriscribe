@@ -1267,6 +1267,15 @@ async fn cmd_drill(flags: &Flags) -> CmdResult {
     let snapshot_dir = match source {
         DrillSource::SnapshotDir(dir) => dir,
         DrillSource::StoreDir(store) => {
+            // A damaged committed receipt has no trustworthy ordering. Never
+            // let a drill silently certify an older, readable recovery point.
+            let preview = medical_backup::restore_flow::inspect_restore_source(&store, &wrapping)?;
+            if preview.has_unorderable_skipped {
+                return Err(medical_backup::BackupError::Verification(
+                    "committed snapshot receipts are damaged; cannot determine the newest backup for drilling"
+                        .into(),
+                ));
+            }
             let staging = drill_scratch.path().join(format!(
                 "ferriscribe-drill-store-{}",
                 uuid::Uuid::new_v4().simple()
@@ -1391,6 +1400,7 @@ fn cmd_install_schedule(flags: &Flags) -> CmdResult {
             .or_else(|| std::env::var("FERRISCRIBE_BACKUP_APPEND_TOKEN").ok())
             .unwrap_or_default(),
         dest_dir: flags.get("dest").map(PathBuf::from),
+        data_dir: data_dir.clone(),
         snapshots_dir: data_dir.join("backups"),
         recordings_dir: explicit_recordings_dir,
         log_dir: data_dir.join("logs"),
@@ -2133,7 +2143,68 @@ mod tests {
     }
 
     #[test]
-    fn backup_and_push_without_recordings_dir_follows_updated_storage_path() {
+    fn cli_drill_refuses_damaged_committed_receipt_instead_of_passing_an_older_backup() {
+        let _guard = serial_test_lock();
+        let src = tempfile::tempdir().unwrap();
+        let snapshots = tempfile::tempdir().unwrap();
+        let store = tempfile::tempdir().unwrap();
+        let scratch = tempfile::tempdir().unwrap();
+        let db_key = [0x91; 32];
+        let wrapping = [0x92; 32];
+        let db_path = src.path().join("medical.db");
+        let recordings_dir = src.path().join("recordings");
+        std::fs::create_dir(&recordings_dir).unwrap();
+        drop(medical_db::Database::open(&db_path, Some(db_key)).unwrap());
+        let lease = medical_db::ownership::try_acquire_exclusive(
+            src.path(),
+            medical_db::ownership::LeaseMode::AppOwner,
+        )
+        .unwrap();
+        let opts = BuildOptions {
+            db_path,
+            recordings_dir,
+            keystore_path: None,
+            dest_dir: snapshots.path().to_path_buf(),
+            db_key,
+            wrapping_key: wrapping,
+            staging: StagingMode::PrivateCopy,
+            scope: medical_backup::coverage::BackupScope::Device,
+            staging_root: None,
+            capacity_probe: None,
+            capture_observer: None,
+        };
+        let mut newest = String::new();
+        for _ in 0..2 {
+            let receipt = snapshot::build_snapshot(&opts, &lease).unwrap();
+            medical_backup::store::push_to_folder(
+                &snapshots.path().join(&receipt.snapshot_id),
+                store.path(),
+                None,
+                &wrapping,
+            )
+            .unwrap();
+            newest = receipt.snapshot_id;
+        }
+        let args = vec![
+            "drill".into(),
+            "--store-dir".into(),
+            store.path().display().to_string(),
+            "--data-dir".into(),
+            scratch.path().display().to_string(),
+            "--key-hex".into(),
+            hex::encode(wrapping),
+        ];
+        assert_eq!(run_cli(&args), ExitCode::SUCCESS);
+        std::fs::remove_file(store.path().join(newest).join(snapshot::RECEIPT_FILE)).unwrap();
+        assert_eq!(
+            run_cli(&args),
+            ExitCode::FAILURE,
+            "a damaged committed receipt must not produce DRILL PASSED for an older backup"
+        );
+    }
+
+    #[test]
+    fn scheduled_backup_uses_selected_data_dir_and_updated_storage_path() {
         let _guard = serial_test_lock();
         let rt = tokio::runtime::Runtime::new().expect("tokio runtime");
         let base = tempfile::tempdir().unwrap();
@@ -2214,18 +2285,20 @@ mod tests {
                 wrapping,
             ),
         ]));
-        let flags = Flags::parse_for_command(
-            "backup-and-push",
-            &[
-                "--data-dir".into(),
-                data_dir.display().to_string(),
-                "--out".into(),
-                out_dir.display().to_string(),
-                "--dest".into(),
-                dest_dir.display().to_string(),
-            ],
-        )
-        .expect("flags parse");
+        let scheduled_args = schedule::schedule_args(&schedule::ScheduleConfig {
+            binary_path: base.path().join("ferriscribe-backup"),
+            snapshots_dir: out_dir,
+            dest_dir: Some(dest_dir.clone()),
+            data_dir,
+            url: String::new(),
+            token: String::new(),
+            recordings_dir: None,
+            hour: 2,
+            minute: 30,
+            log_dir: base.path().join("logs"),
+        });
+        let flags = Flags::parse_for_command("backup-and-push", &scheduled_args[2..])
+            .expect("generated schedule flags parse");
 
         // No --recordings-dir flag: cmd_backup_and_push must dynamically resolve storage_b.
         with_test_provider(provider, || rt.block_on(cmd_backup_and_push(&flags)))

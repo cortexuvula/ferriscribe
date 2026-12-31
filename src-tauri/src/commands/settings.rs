@@ -1339,6 +1339,7 @@ mod tests {
                 url: String::new(),
                 token: String::new(),
                 dest_dir: Some(canon_dest.clone()),
+                data_dir: data_dir.clone(),
                 snapshots_dir: data_dir.join("backups"),
                 recordings_dir: Some(base.path().join("old-baked-recordings")),
                 log_dir: data_dir.join("logs"),

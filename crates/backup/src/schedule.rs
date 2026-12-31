@@ -30,6 +30,8 @@ pub struct ScheduleConfig {
     /// Folder destination (alternative to url/token): absolute path to a
     /// folder store. When set, url/token are not passed to the job.
     pub dest_dir: Option<PathBuf>,
+    /// Source data directory containing the database used to resolve storage_path.
+    pub data_dir: PathBuf,
     /// Where snapshot staging dirs are written.
     pub snapshots_dir: PathBuf,
     /// Optional explicit recordings-directory override for CLI installs.
@@ -125,6 +127,8 @@ pub fn schedule_args(cfg: &ScheduleConfig) -> Vec<String> {
     let mut args = vec![
         cfg.binary_path.to_string_lossy().into_owned(),
         "backup-and-push".to_string(),
+        "--data-dir".to_string(),
+        cfg.data_dir.to_string_lossy().into_owned(),
         "--out".to_string(),
         cfg.snapshots_dir.to_string_lossy().into_owned(),
     ];
@@ -550,6 +554,7 @@ mod tests {
             url: "http://100.64.0.2:8741".into(),
             token: "tok&<xml>".into(),
             dest_dir: None,
+            data_dir: PathBuf::from("/tmp/custom-data"),
             snapshots_dir: PathBuf::from("/tmp/snaps"),
             recordings_dir: None,
             log_dir: PathBuf::from("/tmp/logs"),
@@ -664,6 +669,8 @@ mod tests {
         let args = schedule_args(&cfg());
         assert_eq!(args[1], "backup-and-push");
         assert!(args.contains(&"--url".to_string()));
+        let data_idx = args.iter().position(|a| a == "--data-dir").unwrap();
+        assert_eq!(args[data_idx + 1], "/tmp/custom-data");
         // By default scheduled plists omit --recordings-dir so the job
         // resolves the live storage_path read-only from medical.db.
         assert!(

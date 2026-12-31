@@ -1404,6 +1404,7 @@ fn build_schedule_config(
             _ => None,
         },
         snapshots_dir: data_dir.join("backups"),
+        data_dir: data_dir.to_path_buf(),
         recordings_dir: None,
         log_dir: data_dir.join("logs"),
     }
@@ -1687,6 +1688,7 @@ pub async fn backup_install_schedule(
                         url: template.url.clone(),
                         token: template.token.clone(),
                         dest_dir: template.dest_dir.clone(),
+                        data_dir: template.data_dir.clone(),
                         snapshots_dir: template.snapshots_dir.clone(),
                         recordings_dir: template.recordings_dir.clone(),
                         log_dir: template.log_dir.clone(),
