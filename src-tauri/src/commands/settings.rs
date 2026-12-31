@@ -1477,6 +1477,138 @@ mod tests {
         assert!(refreshed.contains("<integer>45</integer>"));
         assert!(refreshed.contains(canon_dest.to_string_lossy().as_ref()));
     }
+
+    #[test]
+    fn storage_path_change_succeeds_with_incomplete_backup_config_when_no_plist_and_preserves_cli_schedules()
+     {
+        use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+
+        let db = medical_db::Database::open_in_memory().unwrap();
+        #[cfg(unix)]
+        let base = tempfile::tempdir_in("/tmp").unwrap();
+        #[cfg(not(unix))]
+        let base = tempfile::tempdir().unwrap();
+        let data_dir = base.path().join("data");
+        let storage_a = base.path().join("storage-a");
+        let storage_b = base.path().join("storage-b");
+        let storage_c = base.path().join("storage-c");
+        for d in [&data_dir, &storage_a, &storage_b, &storage_c] {
+            std::fs::create_dir_all(d).unwrap();
+        }
+        let stt_gen = AtomicU64::new(0);
+        let ai_gen = AtomicU64::new(0);
+
+        // 1. Legacy/incomplete SQLite backup config (plaintext http:// URL, no token)
+        //    with NO plist installed must NOT block saving storage_path.
+        {
+            let conn = db.conn().unwrap();
+            let mut initial = AppConfig::default();
+            initial.backup_target_url = Some("http://legacy-incomplete.local:8741".into());
+            SettingsRepo::save_config(&conn, &initial).unwrap();
+        }
+        let missing_plist = base.path().join("absent.plist");
+        let mut cfg_a = SettingsRepo::load_config(&db.conn().unwrap()).unwrap();
+        cfg_a.storage_path = Some(storage_a.to_string_lossy().into_owned());
+        save_settings_inner(
+            &db,
+            &data_dir,
+            cfg_a,
+            None,
+            &stt_gen,
+            &ai_gen,
+            Some(&missing_plist),
+            false,
+            |_| panic!("reload must not run when no plist exists"),
+            || Ok(()),
+        )
+        .expect("storage_path save must succeed when no plist is installed");
+
+        // 2. Fresh CLI-installed off-machine plist (no --recordings-dir, matching
+        //    --data-dir) while SQLite is LocalOnly: save succeeds and plist is untouched.
+        {
+            let conn = db.conn().unwrap();
+            let mut cfg = SettingsRepo::load_config(&conn).unwrap();
+            cfg.backup_target_url = None;
+            cfg.backup_append_token = None;
+            cfg.backup_dest_path = None;
+            SettingsRepo::save_config(&conn, &cfg).unwrap();
+        }
+        let cli_plist = base.path().join("com.cortexuvula.ferriscribe.backup.plist");
+        let fresh_cli_xml =
+            medical_backup::schedule::render_plist(&medical_backup::schedule::ScheduleConfig {
+                binary_path: std::path::PathBuf::from("/usr/local/bin/ferriscribe-backup"),
+                hour: 2,
+                minute: 10,
+                url: String::new(),
+                token: String::new(),
+                dest_dir: Some(std::path::PathBuf::from("/Volumes/ClinicUSB")),
+                data_dir: data_dir.clone(),
+                snapshots_dir: data_dir.join("backups"),
+                recordings_dir: None,
+                log_dir: data_dir.join("logs"),
+            });
+        std::fs::write(&cli_plist, fresh_cli_xml.as_bytes()).unwrap();
+        let reloaded_fresh = AtomicBool::new(false);
+        let mut cfg_b = SettingsRepo::load_config(&db.conn().unwrap()).unwrap();
+        cfg_b.storage_path = Some(storage_b.to_string_lossy().into_owned());
+        save_settings_inner(
+            &db,
+            &data_dir,
+            cfg_b,
+            None,
+            &stt_gen,
+            &ai_gen,
+            Some(&cli_plist),
+            false,
+            |_| {
+                reloaded_fresh.store(true, Ordering::SeqCst);
+                Ok(())
+            },
+            || Ok(()),
+        )
+        .expect("storage_path save succeeds with fresh CLI plist");
+        assert!(!reloaded_fresh.load(Ordering::SeqCst));
+        assert_eq!(std::fs::read_to_string(&cli_plist).unwrap(), fresh_cli_xml);
+
+        // 3. Legacy CLI-installed agent plist (with --recordings-dir + --url +
+        //    FERRISCRIBE_BACKUP_APPEND_TOKEN) while SQLite is LocalOnly: strips
+        //    --recordings-dir while preserving --url, token, and (hour, minute).
+        let legacy_cli_xml =
+            medical_backup::schedule::render_plist(&medical_backup::schedule::ScheduleConfig {
+                binary_path: std::path::PathBuf::from("/usr/local/bin/ferriscribe-backup"),
+                hour: 5,
+                minute: 40,
+                url: "https://backup.clinic.local:8443".into(),
+                token: "cli-append-token".into(),
+                dest_dir: None,
+                data_dir: data_dir.clone(),
+                snapshots_dir: data_dir.join("backups"),
+                recordings_dir: Some(base.path().join("legacy-rec-dir")),
+                log_dir: data_dir.join("logs"),
+            });
+        std::fs::write(&cli_plist, legacy_cli_xml.as_bytes()).unwrap();
+        let mut cfg_c = SettingsRepo::load_config(&db.conn().unwrap()).unwrap();
+        cfg_c.storage_path = Some(storage_c.to_string_lossy().into_owned());
+        save_settings_inner(
+            &db,
+            &data_dir,
+            cfg_c,
+            None,
+            &stt_gen,
+            &ai_gen,
+            Some(&cli_plist),
+            false,
+            |_| Ok(()),
+            || Ok(()),
+        )
+        .expect("storage_path save strips --recordings-dir while preserving CLI agent schedule");
+        let after = std::fs::read_to_string(&cli_plist).unwrap();
+        assert!(!after.contains("--recordings-dir"));
+        assert!(after.contains("https://backup.clinic.local:8443"));
+        assert!(after.contains("cli-append-token"));
+        assert!(after.contains("<integer>5</integer>"));
+        assert!(after.contains("<integer>40</integer>"));
+    }
 }
 
 /// Retrieve a stored API key for the given provider from the OS keychain.
