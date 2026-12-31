@@ -76,7 +76,6 @@ async-trait = "0.1"
 futures-core = "0.3"
 futures-util = { version = "0.3", default-features = false, features = ["alloc"] }
 reqwest = { version = "0.13", features = ["json", "multipart", "stream"] }
-eventsource-stream = "0.2"
 tokio-stream = "0.1"
 bytes = "1"
 bytemuck = { version = "1", features = ["derive"] }
