@@ -652,9 +652,35 @@ mod tests {
         let server_id = TlsIdentity::generate_ephemeral().expect("server identity");
         let acceptor = build_tls_acceptor(&server_id).expect("acceptor");
 
+        // Keep the kernel-chosen port reserved even while no listener owns it.
+        // Otherwise a parallel test can claim it between Axum dropping its
+        // listener and finishing the asynchronous graceful-shutdown drain.
+        // On Unix, SO_REUSEADDR permits a loopback listener alongside a bound
+        // (non-listening) wildcard socket, but never two loopback listeners.
+        #[cfg(unix)]
+        let (_port_reservation, listener) = {
+            let reservation = tokio::net::TcpSocket::new_v4().expect("reservation socket");
+            reservation.set_reuseaddr(true).expect("reuse address");
+            reservation
+                .bind("0.0.0.0:0".parse().unwrap())
+                .expect("reserve port");
+            let port = reservation.local_addr().expect("reserved address").port();
+            let listener = TcpListener::bind((std::net::Ipv4Addr::LOCALHOST, port))
+                .await
+                .expect("bind reserved port");
+            (reservation, listener)
+        };
+        #[cfg(not(unix))]
         let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind");
         let addr = listener.local_addr().expect("local_addr");
         let tls_listener = TlsListener::new(listener, acceptor.clone()).expect("tls listener");
+
+        // The fixture must still detect a live listener; the reservation must
+        // not make a leaked/detached accept task invisible to the rebind check.
+        let occupied = TcpListener::bind(addr)
+            .await
+            .expect_err("cannot rebind while TlsListener owns the listening socket");
+        assert_eq!(occupied.kind(), io::ErrorKind::AddrInUse);
 
         // Dropping TlsListener must close the underlying TcpListener
         // synchronously — no sleep or yield needed before re-binding the port.
@@ -668,11 +694,12 @@ mod tests {
         let (tx, rx) = tokio::sync::oneshot::channel::<()>();
         let app = Router::new().route("/ping", get(|| async { "pong" }));
         let handle = tokio::spawn(async move {
-            let _ = axum::serve(tls_listener, app)
+            axum::serve(tls_listener, app)
                 .with_graceful_shutdown(async move {
                     let _ = rx.await;
                 })
-                .await;
+                .await
+                .expect("serve");
         });
 
         let pinned =
@@ -680,14 +707,19 @@ mod tests {
                 .expect("pinned client");
         let resp = pinned
             .get(format!("https://{addr}/ping"))
+            .header(reqwest::header::CONNECTION, "close")
             .send()
             .await
             .expect("GET /ping");
         assert_eq!(resp.status(), StatusCode::OK);
+        assert_eq!(resp.text().await.expect("response body"), "pong");
         drop(pinned);
 
         let _ = tx.send(());
-        handle.await.expect("graceful shutdown joined");
+        tokio::time::timeout(Duration::from_secs(5), handle)
+            .await
+            .expect("graceful shutdown completed")
+            .expect("graceful shutdown joined");
 
         // Port must be immediately re-bindable once the serve task completes.
         let rebound_again = TcpListener::bind(addr)
