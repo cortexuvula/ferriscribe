@@ -1704,6 +1704,11 @@ pub async fn fetch_audio_from_server(
     state: tauri::State<'_, AppState>,
     recording_id: String,
 ) -> AppResult<String> {
+    // Reject malformed IDs before settings/keychain lookups or directory
+    // resolution (which creates/chmods the recordings directory).
+    let recording_id = uuid::Uuid::parse_str(&recording_id)
+        .map_err(|e| AppError::Other(format!("invalid recording id: {e}")))?
+        .to_string();
     let (conn, bearer, http_client) = content_sync_target(&state)
         .await
         .ok_or_else(|| AppError::Other("content sync target unavailable".into()))?;
@@ -2129,6 +2134,29 @@ mod tests {
         assert_eq!(merged, vec!["old-a", "old-b", "new-c", "new-d"]);
         // Empty inputs stay empty.
         assert!(merge_audio_queue(&[], &[]).is_empty());
+    }
+
+    #[tokio::test]
+    async fn fetch_audio_command_rejects_invalid_id_before_resolving_target_or_directory() {
+        use tauri::Manager as _;
+        let (mut state, _) =
+            crate::commands::generation::test_helpers::build_test_state_with_recording(
+                Default::default(),
+                "Synthetic transcript",
+            )
+            .await;
+        let tmp = tempfile::tempdir().unwrap();
+        state.data_dir = tmp.path().join("not-created");
+        let app = tauri::test::mock_app();
+        app.manage(state);
+        let err = fetch_audio_from_server(app.state(), "../invalid-id".into())
+            .await
+            .unwrap_err();
+        assert!(
+            err.to_string().starts_with("invalid recording id:"),
+            "must validate before consulting the unavailable target: {err}"
+        );
+        assert!(!tmp.path().join("not-created").exists());
     }
 
     /// Happy path of the fetched-audio write: ciphertext on disk, row's

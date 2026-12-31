@@ -82,8 +82,14 @@ pub(crate) struct SseSubscriberConfig {
 ///    previous subscriber task.
 /// 3. Spawns [`run_sse_loop`] emitting `config.event_name` on each change
 ///    notification.
-pub(crate) async fn start_sse_subscriber<ResolveFn, ResolveFut, ConnectFn, ConnectFut>(
-    app: tauri::AppHandle,
+pub(crate) async fn start_sse_subscriber<
+    R: tauri::Runtime,
+    ResolveFn,
+    ResolveFut,
+    ConnectFn,
+    ConnectFut,
+>(
+    app: tauri::AppHandle<R>,
     cancel_slot: &Arc<Mutex<Option<CancellationToken>>>,
     config: SseSubscriberConfig,
     resolve_target: ResolveFn,
@@ -95,6 +101,10 @@ where
     ConnectFn: Fn(PairedConnection, String) -> ConnectFut + Send + Sync + 'static,
     ConnectFut: Future<Output = Option<AppResult<SseEventStream>>> + Send + 'static,
 {
+    // Pair/unpair holds this boundary while clearing credentials and cancelling
+    // subscriber slots. A concurrent mount must not install a fresh live token
+    // using the old pairing after unpair has already cancelled the prior one.
+    let _mutation = medical_stt_providers::models::cohere_settings_lock().await;
     if resolve_target().await.is_none() {
         return crate::commands::swap_sse_cancel_token(cancel_slot, config.cancel_slot_label, None);
     }
@@ -227,6 +237,47 @@ async fn run_sse_loop<ResolveFn, ResolveFut, ConnectFn, ConnectFut, OnChange>(
 mod tests {
     use super::*;
     use std::sync::atomic::{AtomicUsize, Ordering};
+
+    #[tokio::test]
+    async fn subscriber_start_waits_for_unpair_mutation_before_resolving() {
+        let mutation = medical_stt_providers::models::cohere_settings_lock().await;
+        let app = tauri::test::mock_app();
+        let slot = Arc::new(Mutex::new(None));
+        let slot_for_task = Arc::clone(&slot);
+        let resolved = Arc::new(tokio::sync::Notify::new());
+        let resolved_for_task = Arc::clone(&resolved);
+        let handle = app.handle().clone();
+        let start = tokio::spawn(async move {
+            start_sse_subscriber(
+                handle,
+                &slot_for_task,
+                SseSubscriberConfig {
+                    label: "test",
+                    event_name: "test",
+                    cancel_slot_label: "test",
+                },
+                move || {
+                    resolved_for_task.notify_one();
+                    async { None }
+                },
+                |_, _| async { panic!("unpaired subscriber must not connect") },
+            )
+            .await
+        });
+        assert!(
+            tokio::time::timeout(Duration::from_millis(50), resolved.notified())
+                .await
+                .is_err(),
+            "subscriber must not capture credentials while unpair is clearing them"
+        );
+        drop(mutation);
+        tokio::time::timeout(Duration::from_secs(2), start)
+            .await
+            .unwrap()
+            .unwrap()
+            .unwrap();
+        assert!(slot.lock().unwrap().is_none());
+    }
 
     fn paired_fixture(vocab: Option<u16>) -> PairedConnection {
         PairedConnection {

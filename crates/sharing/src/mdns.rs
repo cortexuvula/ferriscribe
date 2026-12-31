@@ -256,6 +256,10 @@ impl Drop for MdnsAdvertiser {
     }
 }
 
+fn discovered_tls_fingerprint(raw: Option<&str>) -> Result<Option<String>, crate::tls::TlsError> {
+    raw.map(crate::tls::normalize_fingerprint).transpose()
+}
+
 /// Browse for FerriScribe servers on the local network.
 ///
 /// Spawns a background task that listens for mDNS `ServiceResolved` events
@@ -299,7 +303,10 @@ pub fn browse(timeout: Duration) -> crate::Result<mpsc::Receiver<DiscoveredServe
                     let tailscale_addresses =
                         prop("tailscale").map(|ts| vec![ts]).unwrap_or_default();
                     let tls_fingerprint =
-                        prop("tf").and_then(|raw| crate::tls::normalize_fingerprint(&raw).ok());
+                        match discovered_tls_fingerprint(props.get_property_val_str("tf")) {
+                            Ok(fingerprint) => fingerprint,
+                            Err(_) => continue, // A present invalid pin is never legacy HTTP.
+                        };
                     let server = DiscoveredServer {
                         instance_name: info.get_fullname().to_string(),
                         host: info.get_hostname().trim_end_matches('.').to_string(),
@@ -500,5 +507,18 @@ mod tests {
         let adv = adv.update_ports(&ports, Some("clinic.ts.net"));
         assert_eq!(adv.tls_fingerprint.as_deref(), Some(fp_norm.as_str()));
         adv.stop();
+    }
+
+    #[test]
+    fn mdns_discovery_distinguishes_absent_from_invalid_tls_pin() {
+        assert_eq!(discovered_tls_fingerprint(None).unwrap(), None);
+        for invalid in ["", "malformed", "sha256:abcd"] {
+            assert!(discovered_tls_fingerprint(Some(invalid)).is_err());
+        }
+        let raw = format!("SHA256:{}", "AB".repeat(32));
+        assert_eq!(
+            discovered_tls_fingerprint(Some(&raw)).unwrap(),
+            Some(format!("sha256:{}", "ab".repeat(32)))
+        );
     }
 }

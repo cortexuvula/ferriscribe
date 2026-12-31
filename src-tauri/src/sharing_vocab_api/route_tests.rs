@@ -767,8 +767,8 @@ mod mobile_api_tests {
         let (status, body) = req(&app, "GET", &format!("/v1/jobs/{rid}"), authed(&app), None).await;
         assert_eq!(status, StatusCode::OK);
         assert_eq!(body["stage"], "failed");
-        // GET (authenticated) carries the error; the registry stores it.
-        assert_eq!(body["error"], "PHI-ADJACENT diagnostic");
+        // Authenticated GET carries only a fixed safe label, never event text.
+        assert_eq!(body["error"], "Processing failed on the host device.");
     }
 
     #[tokio::test]
@@ -3245,6 +3245,119 @@ mod realtime_sse_and_sync_tests {
     }
 
     #[tokio::test]
+    async fn server_local_commands_notify_live_chips_dictionary_and_content_streams() {
+        use tauri::Manager as _;
+        let (state, recording_id) =
+            crate::commands::generation::test_helpers::build_test_state_with_recording(
+                Default::default(),
+                "Synthetic transcript",
+            )
+            .await;
+        let app = test_app_with_db(Arc::clone(&state.db)).await;
+        // Use the same notifier/handle bridge installed by spawn_with_tls.
+        *state.vocab_api.write().await = Some(super::super::VocabApiHandle {
+            server: tokio::spawn(async {}),
+            notifier: super::super::SharingChangeNotifier {
+                content_changed_tx: app.state.content_changed_tx.clone(),
+                chips_changed_tx: app.state.chips_changed_tx.clone(),
+                dict_changed_tx: app.state.dict_changed_tx.clone(),
+            },
+            detach: Box::new(|| {}),
+        });
+        app._app.manage(state);
+        let mut chips = open_sse(&app, "/v1/condition-chips/events", &app.token).await;
+        let mut dict = open_sse(&app, "/v1/user-dictionary/events", &app.token).await;
+        let mut content = open_sse(&app, "/v1/content/events", &app.token).await;
+        for stream in [&mut chips, &mut dict, &mut content] {
+            assert!(next_chunk_str(stream).await.unwrap().contains("connected"));
+        }
+        let added = crate::commands::conditions::add_condition_chip(
+            app._app.state(),
+            "Synthetic condition".into(),
+        )
+        .await
+        .unwrap();
+        assert!(
+            next_chunk_str(&mut chips)
+                .await
+                .unwrap()
+                .contains("changed")
+        );
+        let chip = added
+            .iter()
+            .find(|chip| chip.text == "Synthetic condition")
+            .unwrap();
+        crate::commands::conditions::increment_condition_chip_use(
+            app._app.state(),
+            chip.text.clone(),
+        )
+        .await
+        .unwrap();
+        assert!(
+            next_chunk_str(&mut chips)
+                .await
+                .unwrap()
+                .contains("changed")
+        );
+        crate::commands::conditions::remove_condition_chip(app._app.state(), chip.text.clone())
+            .await
+            .unwrap();
+        assert!(
+            next_chunk_str(&mut chips)
+                .await
+                .unwrap()
+                .contains("changed")
+        );
+        assert!(
+            crate::commands::user_dictionary::user_dict_add(
+                app._app.state(),
+                "syntheticword".into()
+            )
+            .await
+            .unwrap()
+        );
+        assert!(next_chunk_str(&mut dict).await.unwrap().contains("changed"));
+        assert!(
+            !crate::commands::user_dictionary::user_dict_add(
+                app._app.state(),
+                "syntheticword".into()
+            )
+            .await
+            .unwrap()
+        );
+        assert!(
+            tokio::time::timeout(Duration::from_millis(80), dict.next())
+                .await
+                .is_err()
+        );
+        assert!(
+            crate::commands::user_dictionary::user_dict_remove(
+                app._app.state(),
+                "syntheticword".into()
+            )
+            .await
+            .unwrap()
+        );
+        assert!(next_chunk_str(&mut dict).await.unwrap().contains("changed"));
+        let id = uuid::Uuid::parse_str(&recording_id).unwrap();
+        {
+            let conn = app.db.conn().unwrap();
+            medical_db::recordings::RecordingsRepo::soft_delete(&conn, &id).unwrap();
+        }
+        crate::commands::recordings::restore_recording(app._app.state(), recording_id)
+            .await
+            .unwrap();
+        assert!(
+            next_chunk_str(&mut content)
+                .await
+                .unwrap()
+                .contains("changed")
+        );
+        let conn = app.db.conn().unwrap();
+        assert!(medical_db::recordings::RecordingsRepo::get_by_id_active(&conn, &id).is_ok());
+    }
+
+    #[tokio::test]
     async fn edit_coordinator_post_commit_hook_drives_live_content_sse_and_suppresses_replay() {
         use crate::edit_coordinator::{RegisterRequest, SaveOutcome, TrustedContext};
         use medical_core::types::recording::Recording;
@@ -3367,6 +3480,40 @@ mod realtime_sse_and_sync_tests {
             .await
             .expect("backend flush commit must broadcast SSE changed");
         assert!(msg2.contains("changed"));
+
+        // A stale generation conflicts without committing or notifying peers.
+        let conflict = Uuid::new_v4();
+        app.state
+            .edit_coordinator
+            .register_operation(
+                &ctx,
+                RegisterRequest {
+                    operation_id: conflict,
+                    app_epoch: session.app_epoch,
+                    session_id: session.session_id,
+                    recording_id: rec_id,
+                    incarnation: snap.incarnation,
+                    field: ContentField::SoapNote,
+                    sequence: "3".into(),
+                    expected_generation: "0".into(),
+                    value: "Conflicting synthetic body".into(),
+                },
+            )
+            .await
+            .unwrap();
+        assert!(matches!(
+            app.state
+                .edit_coordinator
+                .save_operation(&ctx, &conflict)
+                .await
+                .unwrap(),
+            SaveOutcome::Conflict { .. }
+        ));
+        assert!(
+            tokio::time::timeout(Duration::from_millis(120), content_sse.next())
+                .await
+                .is_err()
+        );
     }
 
     #[tokio::test]
@@ -3496,6 +3643,183 @@ mod mobile_generate_route_hardening_tests {
             super::super::mobile::generate_route_with_dispatch(app.state.clone(), dispatch);
         app.router = super::super::attach_generate_route(app.router, app.state.clone(), gen_router);
         app
+    }
+
+    #[tokio::test]
+    async fn generate_route_deduplicates_uuid_spellings() {
+        let release = Arc::new(tokio::sync::Notify::new());
+        let release_dispatch = Arc::clone(&release);
+        let dispatch: super::super::mobile::GenerateDispatchFn<tauri::test::MockRuntime> =
+            Arc::new(move |_app, _rid, _doc, _req| {
+                let release = Arc::clone(&release_dispatch);
+                Box::pin(async move {
+                    release.notified().await;
+                    Ok("applied".into())
+                })
+            });
+        let app = test_app_with_generate(dispatch).await;
+        let (_, body) = req(
+            &app,
+            "POST",
+            "/v1/recordings",
+            authed(&app),
+            Some(json!({ "filename": "visit.wav" })),
+        )
+        .await;
+        let id = uuid::Uuid::parse_str(body["id"].as_str().unwrap()).unwrap();
+        let uri = format!("/v1/recordings/{id}/generate/synopsis");
+        assert_eq!(
+            req(&app, "POST", &uri, authed(&app), Some(json!({})))
+                .await
+                .0,
+            StatusCode::ACCEPTED
+        );
+        for alias in [id.to_string().to_uppercase(), id.simple().to_string()] {
+            let uri = format!("/v1/recordings/{alias}/generate/synopsis");
+            let status = req(&app, "POST", &uri, authed(&app), Some(json!({})))
+                .await
+                .0;
+            assert_eq!(
+                status,
+                StatusCode::CONFLICT,
+                "alternate spelling of the same recording must share the in-flight claim"
+            );
+        }
+        release.notify_one();
+    }
+
+    #[tokio::test]
+    async fn generate_route_keeps_claim_until_dispatch_returns() {
+        use tauri::Emitter as _;
+        let release = Arc::new(tokio::sync::Notify::new());
+        let release_dispatch = Arc::clone(&release);
+        let started = Arc::new(tokio::sync::Notify::new());
+        let started_dispatch = Arc::clone(&started);
+        let dispatch: super::super::mobile::GenerateDispatchFn<tauri::test::MockRuntime> =
+            Arc::new(move |app, rid, _doc, _req| {
+                let release = Arc::clone(&release_dispatch);
+                let started = Arc::clone(&started_dispatch);
+                Box::pin(async move {
+                    // SOAP emits generation completion before the enclosing
+                    // pipeline finishes its awaited post-processing.
+                    app.emit(
+                        "generation-progress",
+                        crate::commands::generation::GenerationProgress {
+                            recording_id: rid,
+                            doc_type: "soap".into(),
+                            status: crate::job_stages::COMPLETED.into(),
+                            progress: None,
+                        },
+                    )
+                    .unwrap();
+                    started.notify_one();
+                    release.notified().await;
+                    Ok("applied".into())
+                })
+            });
+        let app = test_app_with_generate(dispatch).await;
+        let (_, body) = req(
+            &app,
+            "POST",
+            "/v1/recordings",
+            authed(&app),
+            Some(json!({ "filename": "visit.wav" })),
+        )
+        .await;
+        let uri = format!(
+            "/v1/recordings/{}/generate/synopsis",
+            body["id"].as_str().unwrap()
+        );
+        assert_eq!(
+            req(&app, "POST", &uri, authed(&app), Some(json!({})))
+                .await
+                .0,
+            StatusCode::ACCEPTED
+        );
+        tokio::time::timeout(Duration::from_secs(2), started.notified())
+            .await
+            .unwrap();
+        let status = req(&app, "POST", &uri, authed(&app), Some(json!({})))
+            .await
+            .0;
+        release.notify_one();
+        assert_eq!(
+            status,
+            StatusCode::CONFLICT,
+            "terminal progress must not release an HTTP dispatch that is still running"
+        );
+    }
+
+    #[tokio::test]
+    async fn generate_route_finishes_after_nonterminal_progress_and_sanitizes_free_text() {
+        use tauri::Emitter as _;
+        for progress in [
+            None,
+            Some(crate::job_stages::STATUS_STARTED),
+            Some("failed: Synthetic Patient diagnosis from /Volumes/Clinic/private-note.txt"),
+        ] {
+            let dispatch: super::super::mobile::GenerateDispatchFn<tauri::test::MockRuntime> =
+                Arc::new(move |app, rid, _doc, _req| {
+                    Box::pin(async move {
+                        if let Some(status) = progress {
+                            app.emit(
+                                "generation-progress",
+                                crate::commands::generation::GenerationProgress {
+                                    recording_id: rid,
+                                    doc_type: "synopsis".into(),
+                                    status: status.into(),
+                                    progress: None,
+                                },
+                            )
+                            .unwrap();
+                        }
+                        Err(medical_core::error::AppError::Other(
+                            "Synthetic Patient diagnosis from /Volumes/Clinic/private-note.txt"
+                                .into(),
+                        ))
+                    })
+                });
+            let app = test_app_with_generate(dispatch).await;
+            let (_, body) = req(
+                &app,
+                "POST",
+                "/v1/recordings",
+                authed(&app),
+                Some(json!({ "filename": "visit.wav" })),
+            )
+            .await;
+            let id = body["id"].as_str().unwrap();
+            let uri = format!("/v1/recordings/{id}/generate/synopsis");
+            assert_eq!(
+                req(&app, "POST", &uri, authed(&app), Some(json!({})))
+                    .await
+                    .0,
+                StatusCode::ACCEPTED
+            );
+            let snap = tokio::time::timeout(Duration::from_secs(2), async {
+                loop {
+                    let snap = app.state.jobs.get(id).unwrap();
+                    if snap.stage == crate::job_stages::FAILED {
+                        break snap;
+                    }
+                    tokio::task::yield_now().await;
+                }
+            })
+            .await
+            .expect("dispatch error must finish the job even after progress");
+            let error = snap.error.unwrap();
+            assert!(
+                !error.contains("Synthetic Patient") && !error.contains("/Volumes/"),
+                "arbitrary backend text must not be exposed in job errors: {error}"
+            );
+            assert_eq!(
+                req(&app, "POST", &uri, authed(&app), Some(json!({})))
+                    .await
+                    .0,
+                StatusCode::ACCEPTED,
+                "failed dispatch must release the recording for retry"
+            );
+        }
     }
 
     #[tokio::test]

@@ -273,18 +273,19 @@ pub(super) fn prune_terminal(
 /// Updated from two sources:
 /// 1. Live Tauri events (pipeline-progress / generation-progress) via
 ///    [`attach_event_forwarders`] — authoritative while a command runs.
-/// 2. The generation HTTP handler: `queued` on accept, plus a safety-net
-///    terminal state applied only when no live event fired (a command that
-///    bails before its first emit would otherwise strand the job at
-///    `queued` forever).
+/// 2. The generation HTTP handler: `queued` on accept, plus a terminal
+///    safety net if dispatch returns without emitting a terminal event.
 ///
-/// Sequence numbers make the safety net race-free: a terminal mark captured
-/// at queue time is dropped if anything newer was recorded since (a newer
-/// job for the same recording must not be clobbered by a slow predecessor).
+/// A request claim outlives intermediate progress and terminal events until
+/// dispatch returns, so a nested command cannot admit duplicate requests by
+/// announcing completion while its enclosing pipeline is still running.
 pub(crate) struct JobRegistry {
     /// `pub(super)` is a visibility-only test seam: route_tests poisons the
     /// lock to pin the recovery contract in [`Self::store`].
     pub(super) inner: std::sync::Mutex<HashMap<String, (u64, JobSnapshot)>>,
+    // A nested generation can emit `completed` before its pipeline returns.
+    // Lock order, when both are needed: in_flight, then inner.
+    in_flight: std::sync::Mutex<HashMap<String, u64>>,
     next_seq: std::sync::atomic::AtomicU64,
     changed: tokio::sync::broadcast::Sender<String>,
 }
@@ -294,13 +295,13 @@ impl JobRegistry {
         let (changed, _) = tokio::sync::broadcast::channel::<String>(64);
         Self {
             inner: std::sync::Mutex::new(HashMap::new()),
+            in_flight: std::sync::Mutex::new(HashMap::new()),
             next_seq: std::sync::atomic::AtomicU64::new(1),
             changed,
         }
     }
 
-    /// Record a stage transition unconditionally. Returns the sequence
-    /// number for later [`Self::mark_if_current`] calls.
+    /// Record a stage transition unconditionally and return its sequence.
     pub(super) fn mark(&self, recording_id: &str, stage: &str, error: Option<String>) -> u64 {
         let seq = self
             .next_seq
@@ -312,6 +313,7 @@ impl JobRegistry {
     /// Apply a terminal update only when nothing newer was recorded since
     /// `seq` — i.e. the live events stayed silent and the queued snapshot is
     /// still the latest word on this job.
+    #[cfg(test)]
     pub(super) fn mark_if_current(
         &self,
         recording_id: &str,
@@ -372,6 +374,10 @@ impl JobRegistry {
     /// non-terminal job is currently active for that recording. Returns
     /// `Some(seq)` if claimed, or `None` if an active job is already in flight.
     pub(super) fn try_claim_queued(&self, recording_id: &str) -> Option<u64> {
+        let mut in_flight = self.in_flight.lock().unwrap_or_else(|e| e.into_inner());
+        if in_flight.contains_key(recording_id) {
+            return None;
+        }
         let mut guard = match self.inner.lock() {
             Ok(g) => g,
             Err(poisoned) => poisoned.into_inner(),
@@ -401,7 +407,45 @@ impl JobRegistry {
         );
         drop(guard);
         let _ = self.changed.send(recording_id.to_string());
+        in_flight.insert(recording_id.to_string(), seq);
         Some(seq)
+    }
+
+    fn finish_claim(&self, recording_id: &str, seq: u64, stage: &str, error: Option<String>) {
+        let mut in_flight = self.in_flight.lock().unwrap_or_else(|e| e.into_inner());
+        if in_flight.get(recording_id) != Some(&seq) {
+            return;
+        }
+        let mut guard = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+        // Preserve authoritative terminal events, but settle partial progress
+        // even when it advanced the snapshot sequence. EndpointOffline, for
+        // example, intentionally emits no final event from the command.
+        let changed = guard
+            .get(recording_id)
+            .is_none_or(|(_, snap)| !stage_is_terminal(&snap.stage));
+        if changed {
+            let seq = self
+                .next_seq
+                .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            guard.insert(
+                recording_id.to_string(),
+                (
+                    seq,
+                    JobSnapshot {
+                        recording_id: recording_id.to_string(),
+                        stage: stage.to_string(),
+                        error,
+                        updated_at: Utc::now().to_rfc3339(),
+                    },
+                ),
+            );
+        }
+        in_flight.remove(recording_id);
+        drop(guard);
+        drop(in_flight);
+        if changed {
+            let _ = self.changed.send(recording_id.to_string());
+        }
     }
 
     pub(super) fn get(&self, recording_id: &str) -> Option<JobSnapshot> {
@@ -418,6 +462,35 @@ impl JobRegistry {
 
     pub(super) fn subscribe(&self) -> tokio::sync::broadcast::Receiver<String> {
         self.changed.subscribe()
+    }
+}
+
+/// Own the request claim through dispatch, including panic/cancellation exits.
+struct GenerationClaim {
+    jobs: Arc<JobRegistry>,
+    recording_id: String,
+    seq: Option<u64>,
+}
+
+impl GenerationClaim {
+    fn finish(mut self, stage: &str, error: Option<String>) {
+        if let Some(seq) = self.seq.take() {
+            self.jobs
+                .finish_claim(&self.recording_id, seq, stage, error);
+        }
+    }
+}
+
+impl Drop for GenerationClaim {
+    fn drop(&mut self) {
+        if let Some(seq) = self.seq.take() {
+            self.jobs.finish_claim(
+                &self.recording_id,
+                seq,
+                crate::job_stages::FAILED,
+                Some("Processing was interrupted on the host device.".into()),
+            );
+        }
     }
 }
 
@@ -463,36 +536,16 @@ pub(super) struct EventForwarders {
 /// Defense-in-depth sanitizer for error strings stored in [`JobRegistry`] and
 /// served over the LAN mobile API (`/v1/jobs/{id}`) (#9.7 / IPC-7).
 ///
-/// Redacts structured PHI (`PhiRedactor::redact`) and replaces raw messages
-/// that contain filesystem paths, audio/DB file extensions, or raw SQL/SQLite
-/// engine strings with a safe generic failure message so raw backend errors
-/// never cross the LAN boundary.
+/// Raw provider/event messages can contain arbitrary clinical text and paths.
+/// Pattern redaction cannot make these safe: names and free-form diagnoses
+/// have no reliable marker. Publish only a fixed failure label; detailed
+/// errors stay in the host's existing desktop error flow.
 fn sanitize_job_error(raw: Option<String>) -> Option<String> {
     let raw = raw?;
-    let trimmed = raw.trim();
-    if trimmed.is_empty() {
+    if raw.trim().is_empty() {
         return None;
     }
-    let lower = trimmed.to_ascii_lowercase();
-    let looks_like_path_or_sql = trimmed.contains("/Users/")
-        || trimmed.contains("/home/")
-        || trimmed.contains("/var/")
-        || trimmed.contains("/tmp/")
-        || trimmed.contains("C:\\")
-        || trimmed.contains("\\\\")
-        || lower.contains(".wav")
-        || lower.contains(".db")
-        || lower.contains("sqlite_")
-        || lower.contains("select ")
-        || lower.contains("insert into ")
-        || lower.contains("update recordings ")
-        || lower.contains("delete from ");
-    if looks_like_path_or_sql {
-        return Some("Processing failed on the host device.".to_string());
-    }
-    let redacted = medical_security::phi_redactor::PhiRedactor::redact(trimmed);
-    let capped: String = redacted.chars().take(240).collect();
-    Some(capped)
+    Some("Processing failed on the host device.".to_string())
 }
 
 /// Bridge the desktop's Tauri progress events into the job registry.
@@ -855,6 +908,7 @@ pub(super) async fn job_status_handler<R: tauri::Runtime>(
     AxumState(state): AxumState<ApiState<R>>,
     Path(recording_id): Path<String>,
 ) -> Result<Json<JobSnapshot>, StatusCode> {
+    let recording_id = canonical_job_key(recording_id);
     match state.jobs.get(&recording_id) {
         Some(snap) => {
             info!(recording_id = %recording_id, stage = %snap.stage, "mobile: job status");
@@ -862,6 +916,12 @@ pub(super) async fn job_status_handler<R: tauri::Runtime>(
         }
         None => Err(StatusCode::NOT_FOUND),
     }
+}
+
+fn canonical_job_key(raw: String) -> String {
+    Uuid::parse_str(&raw)
+        .map(|id| id.to_string())
+        .unwrap_or(raw)
 }
 
 /// SSE stream of job-stage changes for one recording.
@@ -877,6 +937,7 @@ pub(super) async fn job_events_handler<R: tauri::Runtime>(
     >,
     Path(recording_id): Path<String>,
 ) -> Result<Sse<impl Stream<Item = Result<Event, Infallible>>>, StatusCode> {
+    let recording_id = canonical_job_key(recording_id);
     let mut revoked_rx = state.tokens.subscribe_revocations();
     if !state.tokens.is_client_active(client_id) {
         return Err(StatusCode::UNAUTHORIZED);
@@ -1477,6 +1538,10 @@ async fn generate_handler<R: tauri::Runtime>(
     use tauri::Manager as _;
 
     let state = &route_state.api;
+    // UUID aliases identify the same row and must share a dispatch claim.
+    let recording_id = Uuid::parse_str(&recording_id)
+        .map_err(|_| StatusCode::BAD_REQUEST)?
+        .to_string();
     let doc = validate_generate_request(state, &recording_id, &doc_type, &req).await?;
 
     // AppState is managed whenever the sharing lifecycle (which owns this
@@ -1504,16 +1569,16 @@ async fn generate_handler<R: tauri::Runtime>(
     let jobs = Arc::clone(&state.jobs);
     let dispatch = Arc::clone(&route_state.dispatch);
     let rid = recording_id.clone();
+    let claim = GenerationClaim {
+        jobs,
+        recording_id: rid.clone(),
+        seq: Some(seq),
+    };
 
     tokio::spawn(async move {
         let result = dispatch(app, rid.clone(), doc, req).await;
-        // Safety net: the in-command events normally set the terminal stage
-        // (advancing the sequence, which suppresses this). This only lands
-        // when no event fired since queue time — e.g. the generation lock
-        // was already held and the command bailed before its first emit.
-        // W1: the safety net reports the TYPED outcome truthfully — a
-        // retained draft or a preservation failure is never marked as an
-        // ordinary completed overwrite.
+        // Keep terminal command events and settle failures after partial
+        // progress. The claim remains held until dispatch actually returns.
         match result {
             Ok(outcome) => {
                 let stage = match outcome.as_str() {
@@ -1521,19 +1586,14 @@ async fn generate_handler<R: tauri::Runtime>(
                     "draft_retained" => crate::job_stages::DRAFT_RETAINED,
                     _ => crate::job_stages::PRESERVATION_FAILED,
                 };
-                jobs.mark_if_current(&rid, seq, stage, None)
+                claim.finish(stage, None)
             }
-            Err(medical_core::error::AppError::Cancelled) => jobs.mark_if_current(
-                &rid,
-                seq,
-                crate::commands::generation::STATUS_CANCELLED,
-                None,
-            ),
-            Err(e) => jobs.mark_if_current(
-                &rid,
-                seq,
+            Err(medical_core::error::AppError::Cancelled) => {
+                claim.finish(crate::commands::generation::STATUS_CANCELLED, None)
+            }
+            Err(e) => claim.finish(
                 crate::job_stages::FAILED,
-                sanitize_job_error(Some(e.to_string())),
+                sanitize_job_error(Some(crate::commands::pipeline::sanitize_progress_error(&e))),
             ),
         }
     });
@@ -1585,17 +1645,31 @@ mod cancel_tests {
         );
     }
 
-    /// #9.7 / IPC-7: `sanitize_job_error` strips filesystem paths, `.wav`/`.db`
-    /// filenames, SQLite/SQL errors, and structured PHI before storing in
-    /// `JobRegistry` for LAN mobile clients, while preserving safe diagnostic
-    /// labels.
+    #[test]
+    fn abandoned_generation_claim_finishes_and_releases_the_recording() {
+        let jobs = Arc::new(JobRegistry::new());
+        let id = Uuid::new_v4().to_string();
+        let seq = jobs.try_claim_queued(&id).unwrap();
+        let claim = GenerationClaim {
+            jobs: Arc::clone(&jobs),
+            recording_id: id.clone(),
+            seq: Some(seq),
+        };
+        jobs.mark(&id, crate::job_stages::GENERATING_SOAP, None);
+        drop(claim);
+        assert_eq!(jobs.get(&id).unwrap().stage, crate::job_stages::FAILED);
+        assert!(jobs.try_claim_queued(&id).is_some());
+    }
+
+    /// #9.7 / IPC-7: unstructured error text never enters the mobile registry,
+    /// including messages with no recognizable path or structured PHI marker.
     #[test]
     fn sanitize_job_error_scrubs_paths_sql_and_phi() {
         assert_eq!(sanitize_job_error(None), None);
         assert_eq!(sanitize_job_error(Some("   ".into())), None);
         assert_eq!(
             sanitize_job_error(Some("PHI-ADJACENT diagnostic".into())),
-            Some("PHI-ADJACENT diagnostic".into())
+            Some("Processing failed on the host device.".into())
         );
         let path_err = sanitize_job_error(Some(
             "Failed to open /Users/alice/Patient_Jane_Doe.wav".into(),
