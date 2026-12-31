@@ -331,10 +331,21 @@ pub fn inspect_restore_source(
     }
     let direct_receipt = source_path.join(snapshot::RECEIPT_FILE);
     let direct_manifest = source_path.join(snapshot::MANIFEST_FILE);
-    if direct_receipt.is_file() && direct_manifest.is_file() {
-        let receipt: snapshot::SnapshotReceipt =
-            serde_json::from_slice(&std::fs::read(&direct_receipt)?)?;
-        let manifest_bytes = std::fs::read(&direct_manifest)?;
+    if let (Ok(r_meta), Ok(m_meta)) = (
+        std::fs::symlink_metadata(&direct_receipt),
+        std::fs::symlink_metadata(&direct_manifest),
+    ) {
+        let is_regular_nofollow =
+            |meta: &std::fs::Metadata| !meta.file_type().is_symlink() && meta.is_file();
+        if !is_regular_nofollow(&r_meta) || !is_regular_nofollow(&m_meta) {
+            return Err(crate::BackupError::Io(std::io::Error::new(
+                std::io::ErrorKind::InvalidInput,
+                "refusing symlink or non-regular snapshot metadata file",
+            )));
+        }
+        let receipt_bytes = medical_security::secure_fs::read_file_nofollow(&direct_receipt)?;
+        let receipt: snapshot::SnapshotReceipt = serde_json::from_slice(&receipt_bytes)?;
+        let manifest_bytes = medical_security::secure_fs::read_file_nofollow(&direct_manifest)?;
         let summary = summarize_snapshot_metadata(&receipt, &manifest_bytes, wrapping_key)?;
         return Ok(RestoreSourcePreview {
             source_kind: RestoreSourceKind::SnapshotDir,
@@ -365,11 +376,12 @@ pub fn inspect_restore_source(
     let mut representative_verification_err: Option<crate::BackupError> = None;
     let mut representative_other_err: Option<crate::BackupError> = None;
     for (dir, receipt) in scan.valid {
-        let inspect_res = std::fs::read(dir.join(snapshot::MANIFEST_FILE))
-            .map_err(crate::BackupError::from)
-            .and_then(|manifest_bytes| {
-                summarize_snapshot_metadata(&receipt, &manifest_bytes, wrapping_key)
-            });
+        let inspect_res =
+            medical_security::secure_fs::read_file_nofollow(&dir.join(snapshot::MANIFEST_FILE))
+                .map_err(crate::BackupError::from)
+                .and_then(|manifest_bytes| {
+                    summarize_snapshot_metadata(&receipt, &manifest_bytes, wrapping_key)
+                });
         match inspect_res {
             Ok(summary) => snapshots.push(summary),
             Err(err) => {
@@ -723,6 +735,7 @@ where
         .iter()
         .any(|e| e.relative_path == KEYSTORE_REL_PATH);
     let keystore_skipped = if key_mode != snapshot::KeyInstall::Skip && has_extracted_keystore {
+        verify_no_symlink_ancestors(dest, KEYSTORE_REL_PATH)?;
         let staged_keystore = staging.join(KEYSTORE_REL_PATH);
         let dest_config_dir = dest.join("config");
         if !medical_security::key_storage::can_decrypt_keystore_readonly(
@@ -739,12 +752,24 @@ where
     };
 
     // 6. Bind destination members (record what exists) and preserve originals.
+    //    First verify that no existing intermediate parent directory component
+    //    under `dest` for any manifest member being placed is a symlink (e.g.
+    //    `dest/config` for `config/keys.json` or `dest/recordings` for
+    //    `recordings/...`) so `park_and_place` can never traverse outside `dest`.
     //    Under `--replace-destination`, bind every existing file under
     //    `recordings/` plus any colliding manifest target actually being placed
     //    so `park_and_place` parks them cleanly before placing replacements.
     //    Never blanket-walk `config/` — that would park `config/salt.bin` and
     //    break same-machine `KeyStorage` decryption.
     {
+        for entry in &extraction.manifest.entries {
+            if entry.relative_path == snapshot::DB_KEY_ENTRY_PATH
+                || (keystore_skipped && entry.relative_path == KEYSTORE_REL_PATH)
+            {
+                continue;
+            }
+            verify_no_symlink_ancestors(dest, &entry.relative_path)?;
+        }
         let mut to_bind: Vec<(String, MemberRole)> = vec![
             ("medical.db".into(), MemberRole::Main),
             ("medical.db-wal".into(), MemberRole::Wal),
@@ -979,6 +1004,54 @@ where
         keystore_skipped,
         storage_path_reset,
     })
+}
+
+/// Verify via `symlink_metadata` that no existing intermediate parent
+/// directory component of `relative_path` under `dest` is a symlink (and
+/// that every existing intermediate component is a real directory). Called
+/// before binding/placing manifest members so `park_and_place` can never
+/// follow a symlinked subdirectory (such as `dest/config` or
+/// `dest/recordings`) and write outside `dest`.
+fn verify_no_symlink_ancestors(dest: &Path, relative_path: &str) -> BackupResult<()> {
+    let full = snapshot::safe_join(dest, relative_path)?;
+    let rel = full.strip_prefix(dest).map_err(|_| {
+        crate::BackupError::Setup("manifest target path escapes destination".into())
+    })?;
+    let mut cur = dest.to_path_buf();
+    if let Some(parent) = rel.parent() {
+        for comp in parent.components() {
+            match comp {
+                Component::Normal(name) => {
+                    cur.push(name);
+                    match std::fs::symlink_metadata(&cur) {
+                        Ok(meta) => {
+                            if meta.file_type().is_symlink() {
+                                return Err(crate::BackupError::Setup(
+                                    "refusing symlink destination parent directory".into(),
+                                ));
+                            }
+                            if !meta.is_dir() {
+                                return Err(crate::BackupError::Setup(
+                                    "destination parent path is not a directory".into(),
+                                ));
+                            }
+                        }
+                        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+                            break;
+                        }
+                        Err(e) => return Err(e.into()),
+                    }
+                }
+                Component::CurDir => {}
+                _ => {
+                    return Err(crate::BackupError::Setup(
+                        "manifest target contains disallowed path component".into(),
+                    ));
+                }
+            }
+        }
+    }
+    Ok(())
 }
 
 /// Recursively collect existing non-directory members under `dest/<subdir>`
@@ -2961,5 +3034,183 @@ mod tests {
             matches!(err, crate::BackupError::Verification(_)),
             "expected Verification error when wrong key fails all snapshots, got: {err:?}"
         );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn inspect_restore_source_refuses_symlinked_metadata_in_snapshot_dir_and_folder_store() {
+        use std::os::unix::fs::symlink;
+
+        let ((_src, _snap_root), real_snap, wrapping, _db_key) = empty_v4_snapshot();
+        let real_receipt = real_snap.join(snapshot::RECEIPT_FILE);
+        let real_manifest = real_snap.join(snapshot::MANIFEST_FILE);
+        let real_id = real_snap
+            .file_name()
+            .and_then(|n| n.to_str())
+            .unwrap()
+            .to_string();
+
+        // 1. SnapshotDir with symlinked manifest.json.enc must fail closed.
+        let sym_manifest_snap = tempfile::tempdir().unwrap();
+        std::fs::copy(
+            &real_receipt,
+            sym_manifest_snap.path().join(snapshot::RECEIPT_FILE),
+        )
+        .unwrap();
+        symlink(
+            &real_manifest,
+            sym_manifest_snap.path().join(snapshot::MANIFEST_FILE),
+        )
+        .unwrap();
+        assert!(
+            inspect_restore_source(sym_manifest_snap.path(), &wrapping).is_err(),
+            "SnapshotDir with symlinked manifest.json.enc must be refused"
+        );
+
+        // 2. SnapshotDir with symlinked receipt.json must fail closed.
+        let sym_receipt_snap = tempfile::tempdir().unwrap();
+        symlink(
+            &real_receipt,
+            sym_receipt_snap.path().join(snapshot::RECEIPT_FILE),
+        )
+        .unwrap();
+        std::fs::copy(
+            &real_manifest,
+            sym_receipt_snap.path().join(snapshot::MANIFEST_FILE),
+        )
+        .unwrap();
+        assert!(
+            inspect_restore_source(sym_receipt_snap.path(), &wrapping).is_err(),
+            "SnapshotDir with symlinked receipt.json must be refused"
+        );
+
+        // 3. FolderStore: symlinked snapshot dir is ignored; committed snapshot with
+        //    symlinked manifest.json.enc is skipped as unreadable (never followed).
+        let store = tempfile::tempdir().unwrap();
+        crate::store::push_to_folder(&real_snap, store.path(), None, &wrapping).unwrap();
+
+        // Add a second committed entry whose manifest.json.enc is a symlink.
+        let sym_entry_id = "snap-20260909T120500Z-symm01";
+        let sym_entry_dir = store.path().join(sym_entry_id);
+        std::fs::create_dir_all(&sym_entry_dir).unwrap();
+        let mut fake_receipt: snapshot::SnapshotReceipt =
+            serde_json::from_slice(&std::fs::read(&real_receipt).unwrap()).unwrap();
+        fake_receipt.snapshot_id = sym_entry_id.into();
+        std::fs::write(
+            sym_entry_dir.join(snapshot::RECEIPT_FILE),
+            serde_json::to_vec(&fake_receipt).unwrap(),
+        )
+        .unwrap();
+        std::fs::write(sym_entry_dir.join(crate::agent::COMMITTED_MARKER), b"1").unwrap();
+        symlink(&real_manifest, sym_entry_dir.join(snapshot::MANIFEST_FILE)).unwrap();
+
+        let preview = inspect_restore_source(store.path(), &wrapping)
+            .expect("healthy sibling snapshot must still unlock");
+        assert_eq!(preview.source_kind, RestoreSourceKind::FolderStore);
+        assert_eq!(preview.snapshots.len(), 1);
+        assert_eq!(preview.snapshots[0].snapshot_id, real_id);
+        assert_eq!(preview.skipped_snapshots.len(), 1);
+        assert_eq!(preview.skipped_snapshots[0].snapshot_id, sym_entry_id);
+        assert_eq!(
+            preview.skipped_snapshots[0].reason,
+            "Backup metadata file is missing or unreadable"
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn replace_dest_refuses_symlinked_intermediate_parent_directories() {
+        use std::os::unix::fs::symlink;
+
+        let _guard = serial_test_lock();
+        let cred_key = [0xCCu8; 32];
+        let fixture = legacy_snapshot_with_real_keystore(cred_key);
+        let snap = &fixture.snap_dir;
+        let wrapping = fixture.wrapping;
+
+        // External target directory containing a matching salt.bin (so readonly
+        // decrypt check would otherwise report decryptable if it followed dest/config).
+        let outside = tempfile::tempdir().expect("outside dir");
+        std::fs::write(outside.path().join("salt.bin"), &fixture.salt_bytes).unwrap();
+
+        // 1. Live replace_dest with symlinked `dest/config` must fail closed before placing keys.json.
+        {
+            let dest = tempfile::tempdir().expect("dest");
+            std::fs::write(dest.path().join("medical.db"), b"old-db").unwrap();
+            symlink(outside.path(), dest.path().join("config")).unwrap();
+
+            let provider = TestProvider::with_secrets(std::collections::HashMap::from([(
+                medical_security::keychain::KEYCHAIN_CREDENTIAL_KEY_ACCOUNT.to_string(),
+                cred_key,
+            )]));
+            let err = with_test_provider(provider, || {
+                block_on(restore_with_transition(
+                    snap,
+                    &wrapping,
+                    dest.path(),
+                    snapshot::KeyInstall::Overwrite,
+                    true,
+                    &|_d| Ok(true),
+                ))
+            })
+            .expect_err("symlinked dest/config must be refused under live replace_dest");
+            assert!(
+                err.to_string().contains("symlink"),
+                "expected symlink refusal error, got: {err}"
+            );
+            assert!(
+                !outside.path().join("keys.json").exists(),
+                "keys.json must never be placed outside dest through symlinked dest/config"
+            );
+        }
+
+        // 2. Skip + replace_dest with symlinked `dest/config` must ALSO fail closed.
+        {
+            let dest = tempfile::tempdir().expect("dest skip");
+            std::fs::write(dest.path().join("medical.db"), b"old-db").unwrap();
+            symlink(outside.path(), dest.path().join("config")).unwrap();
+
+            let err = with_test_provider(TestProvider::empty(), || {
+                block_on(restore_with_transition(
+                    snap,
+                    &wrapping,
+                    dest.path(),
+                    snapshot::KeyInstall::Skip,
+                    true,
+                    &|_d| Err("resolver must not be consulted for Skip".into()),
+                ))
+            })
+            .expect_err("symlinked dest/config must be refused under Skip + replace_dest");
+            assert!(
+                err.to_string().contains("symlink"),
+                "expected symlink refusal error, got: {err}"
+            );
+            assert!(
+                !outside.path().join("keys.json").exists(),
+                "keys.json must never escape dest through symlinked dest/config"
+            );
+        }
+
+        // 3. Nested intermediate symlink component (e.g. `dest/recordings` or `dest/a/b`)
+        //    is caught directly by `verify_no_symlink_ancestors`.
+        {
+            let dest = tempfile::tempdir().expect("dest nested");
+            std::fs::create_dir_all(dest.path().join("a")).unwrap();
+            symlink(outside.path(), dest.path().join("a").join("b")).unwrap();
+            symlink(outside.path(), dest.path().join("recordings")).unwrap();
+
+            assert!(
+                verify_no_symlink_ancestors(dest.path(), "a/b/c.bin").is_err(),
+                "nested symlink ancestor a/b must be refused"
+            );
+            assert!(
+                verify_no_symlink_ancestors(dest.path(), "recordings/rec-1.enc").is_err(),
+                "symlinked recordings ancestor must be refused"
+            );
+            assert!(
+                verify_no_symlink_ancestors(dest.path(), "nonexistent/sub/file.bin").is_ok(),
+                "non-existent intermediate dirs are valid"
+            );
+        }
     }
 }

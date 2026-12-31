@@ -3061,17 +3061,19 @@ pub(crate) fn remap_audio_bindings_in_db(
             |row| row.get(0),
         )
         .unwrap_or(false);
-    if has_settings_table {
-        let mut config = medical_db::settings::SettingsRepo::load_config(&tx)?;
-        if config
-            .storage_path
-            .as_deref()
-            .is_some_and(|s| !s.trim().is_empty())
-        {
-            config.storage_path = None;
-            medical_db::settings::SettingsRepo::save_config(&tx, &config)?;
-            storage_path_reset = true;
-        }
+    if has_settings_table
+        && let Some(raw_config) = medical_db::settings::SettingsRepo::get(&tx, "app_config")?
+        && let Ok(serde_json::Value::Object(mut map)) =
+            serde_json::from_str::<serde_json::Value>(&raw_config)
+        && matches!(
+            map.get("storage_path"),
+            Some(serde_json::Value::String(s)) if !s.is_empty()
+        )
+    {
+        map.insert("storage_path".to_string(), serde_json::Value::Null);
+        let patched = serde_json::to_string(&serde_json::Value::Object(map))?;
+        medical_db::settings::SettingsRepo::set(&tx, "app_config", &patched)?;
+        storage_path_reset = true;
     }
     tx.commit()?;
 
@@ -7840,5 +7842,140 @@ mod stage03_tests {
             [],
         )
         .expect("FTS5 integrity-check must pass on empty FTS after trash-only restore");
+    }
+
+    #[test]
+    fn remap_resets_storage_path_via_raw_json_preserving_legacy_values_unknown_keys_and_no_audit_log()
+     {
+        let db_key = [0xE3u8; 32];
+        let empty_manifest = SnapshotManifest {
+            snapshot_id: "snap-20260909T120000Z-raw001".into(),
+            created_at: Utc::now(),
+            entries: Vec::new(),
+            coverage: None,
+        };
+
+        // 1. Legacy non-allowlisted `trash_retention_days` (60), unknown JSON keys,
+        //    custom `storage_path`, and zero synthetic `audit_log` rows written.
+        {
+            let dir = tempfile::tempdir().unwrap();
+            let target = tempfile::tempdir().unwrap();
+            let db_path = dir.path().join("medical.db");
+            let audit_before: i64 = {
+                let database = medical_db::Database::open(&db_path, Some(db_key)).unwrap();
+                let conn = database.conn().unwrap();
+                let raw = serde_json::json!({
+                    "storage_path": "/Volumes/LegacyCustomMount",
+                    "trash_retention_days": 60,
+                    "ai_model": "pinned-model",
+                    "future_unknown_key": {"nested": [1, 2, 3]}
+                })
+                .to_string();
+                medical_db::settings::SettingsRepo::set(&conn, "app_config", &raw).unwrap();
+                conn.query_row("SELECT COUNT(*) FROM audit_log", [], |r| r.get(0))
+                    .unwrap()
+            };
+
+            let outcome =
+                remap_audio_bindings_in_db(dir.path(), target.path(), &db_key, &empty_manifest)
+                    .expect("remap must not reject legacy trash_retention_days");
+            assert!(outcome.storage_path_reset);
+
+            let database = medical_db::Database::open(&db_path, Some(db_key)).unwrap();
+            let conn = database.conn().unwrap();
+            let raw_after = medical_db::settings::SettingsRepo::get(&conn, "app_config")
+                .unwrap()
+                .expect("app_config present");
+            let parsed: serde_json::Value = serde_json::from_str(&raw_after).unwrap();
+            assert_eq!(parsed["storage_path"], serde_json::Value::Null);
+            assert_eq!(parsed["trash_retention_days"], serde_json::json!(60));
+            assert_eq!(parsed["ai_model"], serde_json::json!("pinned-model"));
+            assert_eq!(
+                parsed["future_unknown_key"],
+                serde_json::json!({"nested": [1, 2, 3]})
+            );
+            let audit_after: i64 = conn
+                .query_row("SELECT COUNT(*) FROM audit_log", [], |r| r.get(0))
+                .unwrap();
+            assert_eq!(
+                audit_after, audit_before,
+                "remap must not append synthetic audit_log entries"
+            );
+        }
+
+        // 2. Whitespace-only `storage_path` ("   ") is also reset to null;
+        //    empty string ("") is left untouched.
+        for (input_val, expect_reset) in [("   ", true), ("", false)] {
+            let dir = tempfile::tempdir().unwrap();
+            let target = tempfile::tempdir().unwrap();
+            let db_path = dir.path().join("medical.db");
+            {
+                let database = medical_db::Database::open(&db_path, Some(db_key)).unwrap();
+                let conn = database.conn().unwrap();
+                let raw = serde_json::json!({
+                    "storage_path": input_val,
+                    "trash_retention_days": 0
+                })
+                .to_string();
+                medical_db::settings::SettingsRepo::set(&conn, "app_config", &raw).unwrap();
+            }
+
+            let outcome =
+                remap_audio_bindings_in_db(dir.path(), target.path(), &db_key, &empty_manifest)
+                    .expect("remap succeeds");
+            assert_eq!(
+                outcome.storage_path_reset, expect_reset,
+                "input storage_path={input_val:?}"
+            );
+            let database = medical_db::Database::open(&db_path, Some(db_key)).unwrap();
+            let conn = database.conn().unwrap();
+            let raw_after = medical_db::settings::SettingsRepo::get(&conn, "app_config")
+                .unwrap()
+                .unwrap();
+            let parsed: serde_json::Value = serde_json::from_str(&raw_after).unwrap();
+            if expect_reset {
+                assert_eq!(parsed["storage_path"], serde_json::Value::Null);
+            } else {
+                assert_eq!(parsed["storage_path"], serde_json::json!(""));
+            }
+            assert_eq!(parsed["trash_retention_days"], serde_json::json!(0));
+        }
+
+        // 3. Minimal DB with `settings` table but NO `audit_log` table still succeeds.
+        {
+            let dir = tempfile::tempdir().unwrap();
+            let target = tempfile::tempdir().unwrap();
+            let db_path = dir.path().join("medical.db");
+            {
+                let conn = rusqlite::Connection::open(&db_path).unwrap();
+                medical_db::encryption::apply_pragma_key(&conn, &db_key).unwrap();
+                conn.execute(
+                    "CREATE TABLE settings (key TEXT PRIMARY KEY, value TEXT NOT NULL, updated_at TEXT NOT NULL)",
+                    [],
+                )
+                .unwrap();
+                medical_db::settings::SettingsRepo::set(
+                    &conn,
+                    "app_config",
+                    r#"{"storage_path":"/custom/dir","trash_retention_days":8,"extra":true}"#,
+                )
+                .unwrap();
+            }
+
+            let outcome =
+                remap_audio_bindings_in_db(dir.path(), target.path(), &db_key, &empty_manifest)
+                    .expect("remap must work on minimal DB without audit_log table");
+            assert!(outcome.storage_path_reset);
+
+            let conn = rusqlite::Connection::open(&db_path).unwrap();
+            medical_db::encryption::apply_pragma_key(&conn, &db_key).unwrap();
+            let raw_after = medical_db::settings::SettingsRepo::get(&conn, "app_config")
+                .unwrap()
+                .unwrap();
+            let parsed: serde_json::Value = serde_json::from_str(&raw_after).unwrap();
+            assert_eq!(parsed["storage_path"], serde_json::Value::Null);
+            assert_eq!(parsed["trash_retention_days"], serde_json::json!(8));
+            assert_eq!(parsed["extra"], serde_json::json!(true));
+        }
     }
 }

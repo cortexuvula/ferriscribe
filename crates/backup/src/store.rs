@@ -209,11 +209,27 @@ pub(crate) fn scan_folder_snapshot_entries(store_root: &Path) -> BackupResult<Fo
     let mut valid: Vec<(PathBuf, SnapshotReceipt)> = Vec::new();
     let mut damaged: Vec<DamagedCommittedEntry> = Vec::new();
     for entry in std::fs::read_dir(store_root)? {
-        let dir = entry?.path();
-        if !dir.is_dir() || !dir.join(COMMITTED_MARKER).exists() {
+        let entry = entry?;
+        let ft = entry.file_type()?;
+        if ft.is_symlink() || !ft.is_dir() {
             continue;
         }
-        let Some(dir_name) = dir.file_name().and_then(|n| n.to_str()) else {
+        let file_name = entry.file_name();
+        if file_name.as_encoded_bytes().starts_with(b".")
+            || file_name
+                .to_str()
+                .is_some_and(|n| n.eq_ignore_ascii_case(BLOBS_DIR))
+        {
+            continue;
+        }
+        let dir = entry.path();
+        let is_committed = std::fs::symlink_metadata(dir.join(COMMITTED_MARKER))
+            .map(|meta| !meta.file_type().is_symlink() && meta.is_file())
+            .unwrap_or(false);
+        if !is_committed {
+            continue;
+        }
+        let Some(dir_name) = file_name.to_str() else {
             damaged.push(DamagedCommittedEntry {
                 snapshot_id: "unknown".into(),
                 reason: "Committed backup entry has an invalid identifier",
@@ -227,7 +243,8 @@ pub(crate) fn scan_folder_snapshot_entries(store_root: &Path) -> BackupResult<Fo
             });
             continue;
         }
-        let Ok(bytes) = std::fs::read(dir.join(RECEIPT_FILE)) else {
+        let Ok(bytes) = medical_security::secure_fs::read_file_nofollow(&dir.join(RECEIPT_FILE))
+        else {
             damaged.push(DamagedCommittedEntry {
                 snapshot_id: dir_name.to_string(),
                 reason: "Backup receipt is missing or unreadable",
@@ -249,7 +266,11 @@ pub(crate) fn scan_folder_snapshot_entries(store_root: &Path) -> BackupResult<Fo
             }
         }
     }
-    valid.sort_by_key(|(_, r)| std::cmp::Reverse(r.created_at));
+    valid.sort_by(|(_, a), (_, b)| {
+        b.created_at
+            .cmp(&a.created_at)
+            .then_with(|| b.snapshot_id.cmp(&a.snapshot_id))
+    });
     damaged.sort_by(|a, b| a.snapshot_id.cmp(&b.snapshot_id));
     Ok(FolderStoreScan { valid, damaged })
 }
@@ -319,9 +340,10 @@ pub fn assemble_from_folder(
 
     std::fs::write(
         tmp_dir.join(RECEIPT_FILE),
-        std::fs::read(store_snap_dir.join(RECEIPT_FILE))?,
+        medical_security::secure_fs::read_file_nofollow(&store_snap_dir.join(RECEIPT_FILE))?,
     )?;
-    let manifest_bytes = std::fs::read(store_snap_dir.join(MANIFEST_FILE))?;
+    let manifest_bytes =
+        medical_security::secure_fs::read_file_nofollow(&store_snap_dir.join(MANIFEST_FILE))?;
     std::fs::write(tmp_dir.join(MANIFEST_FILE), &manifest_bytes)?;
     let manifest = decrypt_manifest(&manifest_bytes, wrapping_key)?;
 
@@ -1153,6 +1175,196 @@ mod tests {
                 .iter()
                 .any(|d| d.snapshot_id.contains("patient-secret")),
             "invalid dir names must never leak into damaged summaries"
+        );
+    }
+
+    #[test]
+    fn scan_ignores_committed_markers_in_dot_prefixed_tmp_and_blobs_dirs() {
+        let store = tempfile::tempdir().unwrap();
+        let ok_id = "snap-20260909T120000Z-ok0001";
+        let ok_dir = store.path().join(ok_id);
+        std::fs::create_dir_all(&ok_dir).unwrap();
+        std::fs::write(ok_dir.join(COMMITTED_MARKER), b"1").unwrap();
+        let receipt = SnapshotReceipt {
+            version: snapshot::SNAPSHOT_VERSION,
+            snapshot_id: ok_id.into(),
+            created_at: chrono::Utc::now(),
+            file_count: 1,
+            total_bytes: 10,
+            recording_count: 0,
+            hmac_tag: "0".repeat(64),
+            coverage_summary: None,
+        };
+        std::fs::write(
+            ok_dir.join(RECEIPT_FILE),
+            serde_json::to_vec(&receipt).unwrap(),
+        )
+        .unwrap();
+
+        // Crashed push temp dir that already wrote `.committed` before rename.
+        let crashed_tmp = store
+            .path()
+            .join(".tmp-snap-20260909T120100Z-crash1-deadbeef");
+        std::fs::create_dir_all(&crashed_tmp).unwrap();
+        std::fs::write(crashed_tmp.join(COMMITTED_MARKER), b"1").unwrap();
+        std::fs::write(
+            crashed_tmp.join(RECEIPT_FILE),
+            serde_json::to_vec(&receipt).unwrap(),
+        )
+        .unwrap();
+
+        // Stray `.committed` inside `blobs/`.
+        let blobs_dir = store.path().join(BLOBS_DIR);
+        std::fs::create_dir_all(&blobs_dir).unwrap();
+        std::fs::write(blobs_dir.join(COMMITTED_MARKER), b"1").unwrap();
+
+        let scan = scan_folder_snapshot_entries(store.path()).unwrap();
+        assert_eq!(scan.valid.len(), 1);
+        assert_eq!(scan.valid[0].1.snapshot_id, ok_id);
+        assert!(
+            scan.damaged.is_empty(),
+            "dot-prefixed temp dirs and blobs/ with .committed must not be flagged damaged: {:?}",
+            scan.damaged
+        );
+
+        // Also check uppercase `BLOBS/` in an isolated store (portable across case-insensitive FS).
+        let upper_store = tempfile::tempdir().unwrap();
+        let upper_blobs = upper_store.path().join("BLOBS");
+        std::fs::create_dir_all(&upper_blobs).unwrap();
+        std::fs::write(upper_blobs.join(COMMITTED_MARKER), b"1").unwrap();
+        let upper_scan = scan_folder_snapshot_entries(upper_store.path()).unwrap();
+        assert!(upper_scan.valid.is_empty());
+        assert!(upper_scan.damaged.is_empty());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn scan_refuses_symlinked_snapshot_dirs_markers_and_receipts() {
+        use std::os::unix::fs::symlink;
+
+        let outside = tempfile::tempdir().unwrap();
+        let store = tempfile::tempdir().unwrap();
+
+        let make_receipt = |id: &str| SnapshotReceipt {
+            version: snapshot::SNAPSHOT_VERSION,
+            snapshot_id: id.into(),
+            created_at: chrono::Utc::now(),
+            file_count: 1,
+            total_bytes: 10,
+            recording_count: 0,
+            hmac_tag: "0".repeat(64),
+            coverage_summary: None,
+        };
+
+        // 1. Symlinked snapshot directory pointing outside store_root -> ignored completely.
+        let ext_snap_id = "snap-20260909T120000Z-ext001";
+        let ext_snap = outside.path().join(ext_snap_id);
+        std::fs::create_dir_all(&ext_snap).unwrap();
+        std::fs::write(ext_snap.join(COMMITTED_MARKER), b"1").unwrap();
+        std::fs::write(
+            ext_snap.join(RECEIPT_FILE),
+            serde_json::to_vec(&make_receipt(ext_snap_id)).unwrap(),
+        )
+        .unwrap();
+        symlink(&ext_snap, store.path().join(ext_snap_id)).unwrap();
+
+        // 2. Directory `.committed` marker -> ignored (cannot spoof committed).
+        let dir_marker = store.path().join("snap-20260909T120000Z-dirmk1");
+        std::fs::create_dir_all(dir_marker.join(COMMITTED_MARKER)).unwrap();
+
+        // 3. Symlinked `.committed` marker -> ignored (cannot spoof committed).
+        let ext_marker = outside.path().join("external-committed");
+        std::fs::write(&ext_marker, b"1").unwrap();
+        let sym_marker = store.path().join("snap-20260909T120000Z-symmk1");
+        std::fs::create_dir_all(&sym_marker).unwrap();
+        symlink(&ext_marker, sym_marker.join(COMMITTED_MARKER)).unwrap();
+
+        // 4. Regular `.committed`, but symlinked `receipt.json` -> NOT valid, flagged damaged.
+        let sym_rcpt_id = "snap-20260909T120000Z-symrc1";
+        let ext_receipt = outside.path().join("external-receipt.json");
+        std::fs::write(
+            &ext_receipt,
+            serde_json::to_vec(&make_receipt(sym_rcpt_id)).unwrap(),
+        )
+        .unwrap();
+        let sym_rcpt_dir = store.path().join(sym_rcpt_id);
+        std::fs::create_dir_all(&sym_rcpt_dir).unwrap();
+        std::fs::write(sym_rcpt_dir.join(COMMITTED_MARKER), b"1").unwrap();
+        symlink(&ext_receipt, sym_rcpt_dir.join(RECEIPT_FILE)).unwrap();
+
+        let scan = scan_folder_snapshot_entries(store.path()).unwrap();
+        assert!(
+            scan.valid.is_empty(),
+            "no symlinked dir/marker/receipt may be accepted as valid: {:?}",
+            scan.valid
+        );
+        assert_eq!(
+            scan.damaged,
+            vec![DamagedCommittedEntry {
+                snapshot_id: sym_rcpt_id.into(),
+                reason: "Backup receipt is missing or unreadable",
+            }]
+        );
+    }
+
+    #[test]
+    fn scan_folder_snapshot_entries_breaks_created_at_ties_deterministically_by_snapshot_id() {
+        let store = tempfile::tempdir().unwrap();
+        let t_old = chrono::DateTime::parse_from_rfc3339("2026-09-09T11:00:00Z")
+            .unwrap()
+            .with_timezone(&chrono::Utc);
+        let t_tie = chrono::DateTime::parse_from_rfc3339("2026-09-09T12:00:00Z")
+            .unwrap()
+            .with_timezone(&chrono::Utc);
+        let t_new = chrono::DateTime::parse_from_rfc3339("2026-09-09T13:00:00Z")
+            .unwrap()
+            .with_timezone(&chrono::Utc);
+
+        let entries = [
+            ("snap-20260909T120000Z-bbbbbb", t_tie),
+            ("snap-20260909T110000Z-oldest", t_old),
+            ("snap-20260909T120000Z-dddddd", t_tie),
+            ("snap-20260909T120000Z-aaaaaa", t_tie),
+            ("snap-20260909T130000Z-newest", t_new),
+            ("snap-20260909T120000Z-cccccc", t_tie),
+        ];
+        for (id, created_at) in entries {
+            let dir = store.path().join(id);
+            std::fs::create_dir_all(&dir).unwrap();
+            std::fs::write(dir.join(COMMITTED_MARKER), b"1").unwrap();
+            let receipt = SnapshotReceipt {
+                version: snapshot::SNAPSHOT_VERSION,
+                snapshot_id: id.into(),
+                created_at,
+                file_count: 1,
+                total_bytes: 10,
+                recording_count: 0,
+                hmac_tag: "0".repeat(64),
+                coverage_summary: None,
+            };
+            std::fs::write(
+                dir.join(RECEIPT_FILE),
+                serde_json::to_vec(&receipt).unwrap(),
+            )
+            .unwrap();
+        }
+
+        let scan = scan_folder_snapshot_entries(store.path()).unwrap();
+        let ids: Vec<&str> = scan
+            .valid
+            .iter()
+            .map(|(_, r)| r.snapshot_id.as_str())
+            .collect();
+        assert_eq!(
+            ids,
+            vec![
+                "snap-20260909T130000Z-newest",
+                "snap-20260909T120000Z-dddddd",
+                "snap-20260909T120000Z-cccccc",
+                "snap-20260909T120000Z-bbbbbb",
+                "snap-20260909T120000Z-aaaaaa",
+                "snap-20260909T110000Z-oldest",
+            ]
         );
     }
 }
