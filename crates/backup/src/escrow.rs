@@ -5,7 +5,7 @@
 //! recovery from EACH, not from both together) plus the escrow canary tag
 //! so either can be verified with zero other secrets.
 
-use std::path::Path;
+use std::path::{Path, PathBuf};
 
 use zeroize::Zeroizing;
 
@@ -115,6 +115,127 @@ pub fn write_usb_file(path: &Path, wrapping: &[u8; 32]) -> std::io::Result<()> {
     out.extend_from_slice(wrapping);
     out.extend_from_slice(&canary);
     write_private_atomic(path, &out)
+}
+
+enum ArtifactPreState {
+    Absent,
+    Existing(Zeroizing<Vec<u8>>),
+}
+
+/// Captures the pre-write state of both escrow artifact paths so any write
+/// failure (including post-rename `sync_dir_fd` errors in `atomic_write_private`)
+/// or confirmed keychain rollback restores both paths to their exact original
+/// state without clobbering pre-existing recovery files.
+pub struct EscrowArtifactsRollback {
+    sheet_path: PathBuf,
+    sheet_prev: ArtifactPreState,
+    usb_path: PathBuf,
+    usb_prev: ArtifactPreState,
+}
+
+impl EscrowArtifactsRollback {
+    /// Restore both `sheet_path` and `usb_path` to their pre-write state
+    /// (removing newly created files or restoring exact previous bytes).
+    pub fn rollback(self) {
+        restore_artifact_state(&self.sheet_path, self.sheet_prev);
+        restore_artifact_state(&self.usb_path, self.usb_prev);
+    }
+}
+
+fn restore_artifact_state(path: &Path, prev: ArtifactPreState) {
+    match prev {
+        ArtifactPreState::Absent => {
+            let _ = std::fs::remove_file(path);
+        }
+        ArtifactPreState::Existing(bytes) => {
+            let _ = write_private_atomic(path, &bytes);
+        }
+    }
+}
+
+fn snapshot_artifact_pre_state(
+    path: &Path,
+    refuse_existing: bool,
+) -> BackupResult<ArtifactPreState> {
+    match std::fs::symlink_metadata(path) {
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(ArtifactPreState::Absent),
+        Err(e) => Err(crate::BackupError::Io(e)),
+        Ok(meta) => {
+            if meta.file_type().is_symlink() || !meta.is_file() {
+                return Err(crate::BackupError::Escrow(
+                    "refusing to write recovery artifact over a symlink or non-regular path".into(),
+                ));
+            }
+            if refuse_existing {
+                return Err(crate::BackupError::Escrow(
+                    "refusing to overwrite existing recovery artifacts while initializing a new \
+                     backup key — move or archive the existing recovery files or choose a fresh \
+                     folder first"
+                        .into(),
+                ));
+            }
+            let bytes = medical_security::secure_fs::read_file_nofollow(path)?;
+            Ok(ArtifactPreState::Existing(Zeroizing::new(bytes)))
+        }
+    }
+}
+
+/// Write and fsync both the recovery sheet and USB `.escrow` artifact
+/// transactionally:
+/// - When `is_new_key == true` (initializing from an empty keychain), refuses
+///   up front if EITHER path already exists so older recovery artifacts are
+///   never overwritten.
+/// - Snapshots the pre-write state of BOTH paths before writing either file,
+///   and rolls back BOTH paths on any write failure (including post-rename
+///   directory-sync errors).
+/// - On success, returns an [`EscrowArtifactsRollback`] handle that the caller
+///   can invoke if keychain commitment fails and absence is confirmed.
+pub fn write_escrow_artifacts_txn(
+    sheet_path: &Path,
+    usb_path: &Path,
+    wrapping: &[u8; 32],
+    is_new_key: bool,
+) -> BackupResult<EscrowArtifactsRollback> {
+    write_escrow_artifacts_txn_with(
+        sheet_path,
+        usb_path,
+        wrapping,
+        is_new_key,
+        write_recovery_sheet,
+        write_usb_file,
+    )
+}
+
+pub(crate) fn write_escrow_artifacts_txn_with<FS, FU>(
+    sheet_path: &Path,
+    usb_path: &Path,
+    wrapping: &[u8; 32],
+    is_new_key: bool,
+    write_sheet: FS,
+    write_usb: FU,
+) -> BackupResult<EscrowArtifactsRollback>
+where
+    FS: FnOnce(&Path, &[u8; 32]) -> std::io::Result<()>,
+    FU: FnOnce(&Path, &[u8; 32]) -> std::io::Result<()>,
+{
+    let sheet_prev = snapshot_artifact_pre_state(sheet_path, is_new_key)?;
+    let usb_prev = snapshot_artifact_pre_state(usb_path, is_new_key)?;
+    let rollback = EscrowArtifactsRollback {
+        sheet_path: sheet_path.to_path_buf(),
+        sheet_prev,
+        usb_path: usb_path.to_path_buf(),
+        usb_prev,
+    };
+
+    if let Err(e) = write_sheet(sheet_path, wrapping) {
+        rollback.rollback();
+        return Err(crate::BackupError::Io(e));
+    }
+    if let Err(e) = write_usb(usb_path, wrapping) {
+        rollback.rollback();
+        return Err(crate::BackupError::Io(e));
+    }
+    Ok(rollback)
 }
 
 /// Parse a user-typed or pasted wrapping key hex string, tolerating ASCII
@@ -526,5 +647,136 @@ mod tests {
         // Bad key length / non-hex fails loudly.
         assert!(parse_key_hex_flexible("abcd", None).is_err());
         assert!(parse_key_hex_flexible(&"z".repeat(64), None).is_err());
+    }
+
+    #[test]
+    fn write_escrow_artifacts_txn_protects_existing_files_and_rolls_back_post_rename_failures() {
+        let old_key = [0x11u8; 32];
+        let new_key = [0x22u8; 32];
+
+        // 1. Fresh key (`is_new_key == true`) refuses if either sheet OR usb already exists,
+        //    leaving original bytes completely untouched.
+        {
+            let dir = tmp();
+            let sheet = dir.path().join(SHEET_FILENAME);
+            let usb = dir.path().join(USB_FILENAME);
+            write_recovery_sheet(&sheet, &old_key).unwrap();
+            let orig_sheet = std::fs::read(&sheet).unwrap();
+
+            let err = write_escrow_artifacts_txn(&sheet, &usb, &new_key, true)
+                .err()
+                .expect("must refuse overwriting existing sheet for fresh key");
+            assert!(err.to_string().contains("existing recovery artifacts"));
+            assert_eq!(std::fs::read(&sheet).unwrap(), orig_sheet);
+            assert!(!usb.exists());
+
+            // Also refuse if only usb exists.
+            std::fs::remove_file(&sheet).unwrap();
+            write_usb_file(&usb, &old_key).unwrap();
+            let orig_usb = std::fs::read(&usb).unwrap();
+            assert!(write_escrow_artifacts_txn(&sheet, &usb, &new_key, true).is_err());
+            assert_eq!(std::fs::read(&usb).unwrap(), orig_usb);
+            assert!(!sheet.exists());
+        }
+
+        // 2. Post-rename sync_dir_fd failure on FIRST write (`is_new_key == true`):
+        //    sheet was created on disk before returning Err -> rollback MUST remove it!
+        {
+            let dir = tmp();
+            let sheet = dir.path().join(SHEET_FILENAME);
+            let usb = dir.path().join(USB_FILENAME);
+            let err = write_escrow_artifacts_txn_with(
+                &sheet,
+                &usb,
+                &new_key,
+                true,
+                |p, k| {
+                    write_recovery_sheet(p, k)?;
+                    Err(std::io::Error::other(
+                        "simulated post-rename sync_dir_fd error",
+                    ))
+                },
+                write_usb_file,
+            )
+            .err()
+            .expect("first-write post-rename failure must error");
+            assert!(err.to_string().contains("sync_dir_fd"));
+            assert!(
+                !sheet.exists(),
+                "post-rename failed first write must clean up newly created sheet"
+            );
+            assert!(!usb.exists());
+        }
+
+        // 3. Post-rename sync_dir_fd failure on SECOND write (`is_new_key == true`):
+        //    BOTH sheet and usb were written on disk before Err -> rollback MUST remove BOTH!
+        {
+            let dir = tmp();
+            let sheet = dir.path().join(SHEET_FILENAME);
+            let usb = dir.path().join(USB_FILENAME);
+            let err = write_escrow_artifacts_txn_with(
+                &sheet,
+                &usb,
+                &new_key,
+                true,
+                write_recovery_sheet,
+                |p, k| {
+                    write_usb_file(p, k)?;
+                    Err(std::io::Error::other(
+                        "simulated post-rename usb sync error",
+                    ))
+                },
+            )
+            .err()
+            .expect("second-write post-rename failure must error");
+            assert!(err.to_string().contains("usb sync"));
+            assert!(
+                !sheet.exists(),
+                "sheet must be removed on second-write failure"
+            );
+            assert!(
+                !usb.exists(),
+                "usb created before post-rename sync error must also be removed"
+            );
+        }
+
+        // 4. Existing-key re-emit (`is_new_key == false`) where second write replaces usb
+        //    and then fails post-rename sync: BOTH sheet and usb restore exact prior bytes!
+        {
+            let dir = tmp();
+            let sheet = dir.path().join(SHEET_FILENAME);
+            let usb = dir.path().join(USB_FILENAME);
+            write_recovery_sheet(&sheet, &old_key).unwrap();
+            write_usb_file(&usb, &old_key).unwrap();
+            let orig_sheet = std::fs::read(&sheet).unwrap();
+            let orig_usb = std::fs::read(&usb).unwrap();
+
+            assert!(
+                write_escrow_artifacts_txn_with(
+                    &sheet,
+                    &usb,
+                    &new_key,
+                    false,
+                    write_recovery_sheet,
+                    |p, k| {
+                        write_usb_file(p, k)?;
+                        Err(std::io::Error::other(
+                            "simulated post-rename usb sync error",
+                        ))
+                    },
+                )
+                .is_err()
+            );
+            assert_eq!(
+                std::fs::read(&sheet).unwrap(),
+                orig_sheet,
+                "existing sheet must be restored byte-for-byte"
+            );
+            assert_eq!(
+                std::fs::read(&usb).unwrap(),
+                orig_usb,
+                "existing usb overwritten before post-rename sync error must be restored byte-for-byte"
+            );
+        }
     }
 }

@@ -236,5 +236,80 @@ describe('RestoreWizard', () => {
     await fireEvent.click(screen.getByTestId('restore-confirm-replace'));
     await fireEvent.click(screen.getByTestId('restore-execute-btn'));
     await waitFor(() => expect(screen.getByTestId('restore-restart-btn')).toBeTruthy());
+    expect(screen.queryByTestId('restore-keystore-skipped-notice')).toBeNull();
+    expect(screen.queryByTestId('restore-storage-path-reset-notice')).toBeNull();
+  });
+
+  it('shows non-blocking skipped-snapshots warning while allowing healthy restore and post-restore notices', async () => {
+    mockListen.mockResolvedValue(() => {});
+    mockOpen.mockResolvedValueOnce('/Volumes/BackupUSB');
+    mockInvoke.mockImplementation(async (cmd: string) => {
+      if (cmd === 'backup_restore_inspect_folder') {
+        return sampleInspection({
+          liveDataState: 'empty',
+          skippedSnapshots: [
+            {
+              snapshotId: 'snap-2026-12-12-wrongkey',
+              createdAt: '2026-12-12T08:30:00Z',
+              reason: 'Could not decrypt backup metadata with this recovery key',
+            },
+            {
+              snapshotId: 'snap-2026-12-14-badreceipt',
+              createdAt: null,
+              reason: 'Backup receipt is malformed or tampered',
+            },
+          ],
+        });
+      }
+      if (cmd === 'backup_restore_execute') {
+        return {
+          snapshotId: 'snap-2026-12-10',
+          filesRestored: 10,
+          recordingFiles: 8,
+          qualification: 'DEVICE',
+          keystoreSkipped: true,
+          storagePathReset: true,
+        };
+      }
+      return undefined;
+    });
+
+    render(RestoreWizard, { props: { mode: 'standalone' } });
+    await fireEvent.click(screen.getByTestId('restore-source-folder'));
+    await waitFor(() => expect(screen.getByText('/Volumes/BackupUSB')).toBeTruthy());
+    await fireEvent.click(screen.getByTestId('restore-source-continue'));
+
+    mockOpen.mockResolvedValueOnce('/Users/doc/key.escrow');
+    await fireEvent.click(screen.getByTestId('pick-key-file-btn'));
+    await fireEvent.click(screen.getByTestId('restore-inspect-btn'));
+
+    // Warning banner lists both timestamped and null-timestamp skipped snapshots without blocking restore.
+    const warnBox = await waitFor(() => screen.getByTestId('restore-skipped-snapshots-warning'));
+    expect(warnBox.textContent).toContain('2 backup snapshots were skipped');
+    expect(warnBox.textContent).toContain('snap-2026-12-12-wrongkey');
+    expect(warnBox.textContent).toContain('Could not decrypt backup metadata');
+    expect(warnBox.textContent).toContain('snap-2026-12-14-badreceipt');
+    expect(warnBox.textContent).toContain('Backup receipt is malformed or tampered');
+
+    // User can still pick any healthy snapshot and execute the restore.
+    await fireEvent.change(screen.getByTestId('restore-snapshot-select'), {
+      target: { value: 'snap-2026-12-10' },
+    });
+    const execBtn = screen.getByTestId('restore-execute-btn') as HTMLButtonElement;
+    expect(execBtn.disabled).toBe(false);
+    await fireEvent.click(execBtn);
+
+    await waitFor(() => expect(screen.getByTestId('restore-complete')).toBeTruthy());
+    expect(mockInvoke).toHaveBeenCalledWith('backup_restore_execute', {
+      sessionId: 'sess-opaque-1234',
+      snapshotId: 'snap-2026-12-10',
+      confirmReplaceExisting: false,
+    });
+
+    // Post-restore notices render when keystoreSkipped and storagePathReset are true.
+    const ksNotice = screen.getByTestId('restore-keystore-skipped-notice');
+    expect(ksNotice.textContent).toMatch(/API keys/i);
+    const spNotice = screen.getByTestId('restore-storage-path-reset-notice');
+    expect(spNotice.textContent).toMatch(/default storage folder/i);
   });
 });

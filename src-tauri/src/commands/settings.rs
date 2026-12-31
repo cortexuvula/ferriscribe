@@ -452,6 +452,147 @@ pub(crate) async fn save_settings_config(
     save_settings_config_locked(state, config, confirmed_trash_purge_count, mutation).await
 }
 
+#[allow(clippy::too_many_arguments)]
+fn save_settings_inner<R, C>(
+    db: &medical_db::Database,
+    data_dir: &std::path::Path,
+    mut config_to_save: AppConfig,
+    confirmed_trash_purge_count: Option<u32>,
+    generation: &std::sync::atomic::AtomicU64,
+    ai_generation: &std::sync::atomic::AtomicU64,
+    plist_override: Option<&std::path::Path>,
+    run_launchctl: bool,
+    reload_plist_fn: R,
+    commit_hook: C,
+) -> AppResult<()>
+where
+    R: Fn(&std::path::Path) -> AppResult<()>,
+    C: FnOnce() -> AppResult<()>,
+{
+    for (field, host) in [
+        ("ollama_host", config_to_save.ollama_host.as_str()),
+        ("lmstudio_host", config_to_save.lmstudio_host.as_str()),
+        ("omlx_host", config_to_save.omlx_host.as_str()),
+        ("stt_remote_host", config_to_save.stt_remote_host.as_str()),
+    ] {
+        // Empty host means "use default" — defer enforcement until the user
+        // actually fills it in.
+        if host.is_empty() {
+            continue;
+        }
+        medical_core::endpoint_policy::validate_local_endpoint(
+            host,
+            config_to_save.allow_public_endpoint,
+        )
+        .map_err(|e| AppError::invalid_endpoint_for(e, field))?;
+    }
+
+    // Specialty selection: only a CHANGED id must resolve — a pack that
+    // vanished after being chosen must never block unrelated saves
+    // (generation falls back to built-ins; the Prompts pane warns).
+    let conn = db.conn()?;
+    let previous = SettingsRepo::load_config(&conn)?;
+    // Templates have dedicated CRUD commands. A general Settings payload
+    // can predate a concurrent template edit; never overwrite that field.
+    config_to_save.custom_context_templates = previous.custom_context_templates.clone();
+    // Backup destination, append token, and source qualification are owned
+    // by dedicated `backup_*` commands (`backup_configure_agent`,
+    // `backup_configure_folder`, `backup_install_schedule`). Never let a
+    // general `save_settings` payload overwrite them with stale defaults.
+    config_to_save.backup_target_url = previous.backup_target_url.clone();
+    config_to_save.backup_append_token = previous.backup_append_token.clone();
+    config_to_save.backup_dest_path = previous.backup_dest_path.clone();
+    config_to_save.backup_source_qualification = previous.backup_source_qualification.clone();
+
+    // Validate `storage_path` whenever it is changed to a non-empty path
+    // (system-dir guard + existing directory + write-permission probe +
+    // non-overlap with configured `backup_dest_path`). Unchanged paths are
+    // not re-probed so an unplugged external drive never blocks unrelated
+    // settings saves.
+    let prev_storage = previous
+        .storage_path
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty());
+    let new_storage = config_to_save
+        .storage_path
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty());
+    let storage_changed = new_storage != prev_storage;
+    if storage_changed {
+        if let Some(raw_path) = new_storage {
+            let canonical = crate::commands::validate_writable_directory(raw_path, "storage")?;
+            if let Some(backup_dest) = previous
+                .backup_dest_path
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+            {
+                super::backup::reject_overlapping_backup_destination(
+                    std::path::Path::new(backup_dest),
+                    data_dir,
+                    &canonical,
+                )?;
+            }
+            config_to_save.storage_path = Some(canonical.to_string_lossy().into_owned());
+        } else {
+            config_to_save.storage_path = None;
+        }
+    }
+
+    super::specialty::validate_specialty_selection(
+        previous.specialty.as_deref(),
+        &config_to_save,
+        data_dir,
+    )?;
+
+    // Whenever `storage_path` changes, refresh any installed macOS launchd
+    // schedule plist BEFORE committing SQLite so any legacy baked
+    // `--recordings-dir` override is removed atomically. If plist write or
+    // reload fails, fail closed before persisting `storage_path`; if the
+    // SQLite commit fails afterward, roll back the plist to its prior bytes.
+    let plist_rollback = if storage_changed {
+        super::backup::sync_plist_for_storage_path_change_with_reload(
+            data_dir,
+            &config_to_save,
+            plist_override,
+            reload_plist_fn,
+        )?
+    } else {
+        None
+    };
+
+    // Persist `app_config` and (while onboarding is not yet complete) the
+    // `onboarding_started` sentinel in one atomic transaction so quitting
+    // after ToS or any wizard step can never be mistaken for a legacy
+    // pre-wizard install.
+    let commit_res: AppResult<()> = (|| {
+        let tx = medical_db::unchecked_transaction_immediate(&conn)?;
+        save_config_with_trash_confirmation(&tx, &config_to_save, confirmed_trash_purge_count)?;
+        if !config_to_save.onboarding_completed {
+            SettingsRepo::set(&tx, "onboarding_started", "1")?;
+        }
+        commit_hook()?;
+        tx.commit().map_err(medical_db::DbError::from)?;
+        Ok(())
+    })();
+    if let Err(e) = commit_res {
+        if let Some((plist_path, prev_bytes)) = plist_rollback {
+            super::backup::restore_plist_at_path(&plist_path, Some(prev_bytes), run_launchctl);
+        }
+        return Err(e);
+    }
+
+    if stt_config_changed(&previous, &config_to_save) {
+        generation.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+    }
+    if ai_config_changed(&previous, &config_to_save) {
+        ai_generation.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+    }
+    Ok(())
+}
+
 pub(crate) async fn save_settings_config_locked(
     state: &AppState,
     config: &AppConfig,
@@ -473,86 +614,25 @@ pub(crate) async fn save_settings_config_locked(
     tokio::task::spawn_blocking(move || -> AppResult<()> {
         // Keep the boundary held even if the IPC caller is cancelled.
         let _mutation = mutation;
-        // Reject public/unknown hosts unless the user has explicitly opted in.
-        for (field, host) in [
-            ("ollama_host", config_to_save.ollama_host.as_str()),
-            ("lmstudio_host", config_to_save.lmstudio_host.as_str()),
-            ("omlx_host", config_to_save.omlx_host.as_str()),
-            ("stt_remote_host", config_to_save.stt_remote_host.as_str()),
-        ] {
-            // Empty host means "use default" — defer enforcement until the user
-            // actually fills it in.
-            if host.is_empty() {
-                continue;
-            }
-            medical_core::endpoint_policy::validate_local_endpoint(
-                host,
-                config_to_save.allow_public_endpoint,
-            )
-            .map_err(|e| AppError::invalid_endpoint_for(e, field))?;
-        }
-
-        // Specialty selection: only a CHANGED id must resolve — a pack that
-        // vanished after being chosen must never block unrelated saves
-        // (generation falls back to built-ins; the Prompts pane warns).
-        let conn = db.conn()?;
-        let previous = SettingsRepo::load_config(&conn)?;
-        // Templates have dedicated CRUD commands. A general Settings payload
-        // can predate a concurrent template edit; never overwrite that field.
-        config_to_save.custom_context_templates = previous.custom_context_templates.clone();
-        // Backup destination, append token, and source qualification are owned
-        // by dedicated `backup_*` commands (`backup_configure_agent`,
-        // `backup_configure_folder`, `backup_install_schedule`). Never let a
-        // general `save_settings` payload overwrite them with stale defaults.
-        config_to_save.backup_target_url = previous.backup_target_url.clone();
-        config_to_save.backup_append_token = previous.backup_append_token.clone();
-        config_to_save.backup_dest_path = previous.backup_dest_path.clone();
-        config_to_save.backup_source_qualification = previous.backup_source_qualification.clone();
-
-        // Validate `storage_path` whenever it is changed to a non-empty path
-        // (system-dir guard + existing directory + write-permission probe).
-        // Unchanged paths are not re-probed so an unplugged external drive
-        // never blocks unrelated settings saves.
-        let prev_storage = previous
-            .storage_path
-            .as_deref()
-            .map(str::trim)
-            .filter(|s| !s.is_empty());
-        let new_storage = config_to_save
-            .storage_path
-            .as_deref()
-            .map(str::trim)
-            .filter(|s| !s.is_empty());
-        if new_storage != prev_storage
-            && let Some(raw_path) = new_storage
-        {
-            let canonical = crate::commands::validate_writable_directory(raw_path, "storage")?;
-            config_to_save.storage_path = Some(canonical.to_string_lossy().into_owned());
-        }
-
-        super::specialty::validate_specialty_selection(
-            previous.specialty.as_deref(),
-            &config_to_save,
+        let run_launchctl = cfg!(target_os = "macos");
+        save_settings_inner(
+            &db,
             &data_dir,
-        )?;
-
-        // Persist `app_config` and (while onboarding is not yet complete) the
-        // `onboarding_started` sentinel in one atomic transaction so quitting
-        // after ToS or any wizard step can never be mistaken for a legacy
-        // pre-wizard install.
-        let tx = medical_db::unchecked_transaction_immediate(&conn)?;
-        save_config_with_trash_confirmation(&tx, &config_to_save, confirmed_trash_purge_count)?;
-        if !config_to_save.onboarding_completed {
-            SettingsRepo::set(&tx, "onboarding_started", "1")?;
-        }
-        tx.commit().map_err(medical_db::DbError::from)?;
-        if stt_config_changed(&previous, &config_to_save) {
-            generation.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
-        }
-        if ai_config_changed(&previous, &config_to_save) {
-            ai_generation.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
-        }
-        Ok(())
+            config_to_save,
+            confirmed_trash_purge_count,
+            &generation,
+            &ai_generation,
+            None,
+            run_launchctl,
+            |plist_path| {
+                if run_launchctl {
+                    super::backup::sync_plist_reload_for_settings(plist_path)
+                } else {
+                    Ok(())
+                }
+            },
+            || Ok(()),
+        )
     })
     .await
     .map_err(super::join_err)??;
@@ -1214,6 +1294,187 @@ mod tests {
             saved_real.custom_peer_discussion_prompt.as_deref(),
             Some("  Keep intentional padding  ")
         );
+    }
+
+    #[test]
+    fn storage_path_change_guards_overlap_strips_legacy_plist_and_rolls_back_on_failures() {
+        use std::sync::atomic::AtomicU64;
+
+        let db = medical_db::Database::open_in_memory().unwrap();
+        #[cfg(unix)]
+        let base = tempfile::tempdir_in("/tmp").unwrap();
+        #[cfg(not(unix))]
+        let base = tempfile::tempdir().unwrap();
+        let data_dir = base.path().join("data");
+        let backup_dest = base.path().join("backup-dest");
+        let overlap_sub = backup_dest.join("nested-recordings");
+        let valid_storage_a = base.path().join("recordings-a");
+        let valid_storage_b = base.path().join("recordings-b");
+        for d in [
+            &data_dir,
+            &backup_dest,
+            &overlap_sub,
+            &valid_storage_a,
+            &valid_storage_b,
+        ] {
+            std::fs::create_dir_all(d).unwrap();
+        }
+        let canon_dest = std::fs::canonicalize(&backup_dest).unwrap();
+        let canon_a = std::fs::canonicalize(&valid_storage_a).unwrap();
+
+        {
+            let conn = db.conn().unwrap();
+            let mut initial = AppConfig::default();
+            initial.backup_dest_path = Some(canon_dest.to_string_lossy().into_owned());
+            SettingsRepo::save_config(&conn, &initial).unwrap();
+        }
+
+        // Seed a legacy launchd plist carrying an explicit baked `--recordings-dir`.
+        let plist_path = base.path().join("com.cortexuvula.ferriscribe.backup.plist");
+        let legacy_plist =
+            medical_backup::schedule::render_plist(&medical_backup::schedule::ScheduleConfig {
+                binary_path: data_dir.join("bin").join("ferriscribe-backup"),
+                hour: 2,
+                minute: 45,
+                url: String::new(),
+                token: String::new(),
+                dest_dir: Some(canon_dest.clone()),
+                snapshots_dir: data_dir.join("backups"),
+                recordings_dir: Some(base.path().join("old-baked-recordings")),
+                log_dir: data_dir.join("logs"),
+            });
+        assert!(legacy_plist.contains("--recordings-dir"));
+        std::fs::write(&plist_path, legacy_plist.as_bytes()).unwrap();
+
+        let stt_gen = AtomicU64::new(0);
+        let ai_gen = AtomicU64::new(0);
+
+        // 1. Overlapping `storage_path` inside `backup_dest_path` is rejected
+        //    before touching DB or plist.
+        let mut overlapping_cfg = SettingsRepo::load_config(&db.conn().unwrap()).unwrap();
+        overlapping_cfg.storage_path = Some(overlap_sub.to_string_lossy().into_owned());
+        let err = save_settings_inner(
+            &db,
+            &data_dir,
+            overlapping_cfg,
+            None,
+            &stt_gen,
+            &ai_gen,
+            Some(&plist_path),
+            false,
+            |_| Ok(()),
+            || Ok(()),
+        )
+        .expect_err("storage_path overlapping backup_dest_path must be rejected");
+        assert!(err.to_string().contains("data directory"), "{err}");
+        assert_eq!(
+            SettingsRepo::load_config(&db.conn().unwrap())
+                .unwrap()
+                .storage_path,
+            None
+        );
+        assert_eq!(
+            std::fs::read_to_string(&plist_path).unwrap(),
+            legacy_plist,
+            "rejected overlap must leave legacy plist untouched"
+        );
+
+        // 2. Failing plist reload aborts BEFORE persisting `storage_path` and
+        //    restores the previous plist bytes cleanly.
+        let mut cfg_reload_fail = SettingsRepo::load_config(&db.conn().unwrap()).unwrap();
+        cfg_reload_fail.storage_path = Some(valid_storage_a.to_string_lossy().into_owned());
+        let reload_err = save_settings_inner(
+            &db,
+            &data_dir,
+            cfg_reload_fail,
+            None,
+            &stt_gen,
+            &ai_gen,
+            Some(&plist_path),
+            false,
+            |_| {
+                Err(AppError::Config(
+                    "simulated launchctl reload failure".into(),
+                ))
+            },
+            || Ok(()),
+        )
+        .expect_err("plist reload failure must fail settings save");
+        assert!(reload_err.to_string().contains("launchctl reload"));
+        assert_eq!(
+            SettingsRepo::load_config(&db.conn().unwrap())
+                .unwrap()
+                .storage_path,
+            None,
+            "failed plist reload must leave storage_path uncommitted in SQLite"
+        );
+        assert_eq!(
+            std::fs::read_to_string(&plist_path).unwrap(),
+            legacy_plist,
+            "failed plist reload must restore exact prior plist bytes"
+        );
+
+        // 3. Failing DB commit AFTER plist sync rolls back the plist cleanly.
+        let mut cfg_db_fail = SettingsRepo::load_config(&db.conn().unwrap()).unwrap();
+        cfg_db_fail.storage_path = Some(valid_storage_a.to_string_lossy().into_owned());
+        let db_err = save_settings_inner(
+            &db,
+            &data_dir,
+            cfg_db_fail,
+            None,
+            &stt_gen,
+            &ai_gen,
+            Some(&plist_path),
+            false,
+            |_| Ok(()),
+            || Err(AppError::Other("simulated db commit failure".into())),
+        )
+        .expect_err("db commit failure must propagate");
+        assert!(db_err.to_string().contains("simulated db commit"));
+        assert_eq!(
+            SettingsRepo::load_config(&db.conn().unwrap())
+                .unwrap()
+                .storage_path,
+            None
+        );
+        assert_eq!(
+            std::fs::read_to_string(&plist_path).unwrap(),
+            legacy_plist,
+            "failed DB commit must roll back synced plist"
+        );
+
+        // 4. Successful `storage_path` save strips legacy `--recordings-dir`
+        //    while preserving `(hour, minute)` and `--dest`.
+        let mut cfg_ok = SettingsRepo::load_config(&db.conn().unwrap()).unwrap();
+        cfg_ok.storage_path = Some(valid_storage_a.to_string_lossy().into_owned());
+        save_settings_inner(
+            &db,
+            &data_dir,
+            cfg_ok,
+            None,
+            &stt_gen,
+            &ai_gen,
+            Some(&plist_path),
+            false,
+            |_| Ok(()),
+            || Ok(()),
+        )
+        .expect("valid storage_path change succeeds");
+        assert_eq!(
+            SettingsRepo::load_config(&db.conn().unwrap())
+                .unwrap()
+                .storage_path
+                .as_deref(),
+            Some(canon_a.to_string_lossy().as_ref())
+        );
+        let refreshed = std::fs::read_to_string(&plist_path).unwrap();
+        assert!(
+            !refreshed.contains("--recordings-dir"),
+            "refreshed plist must strip legacy baked --recordings-dir"
+        );
+        assert!(refreshed.contains("<integer>2</integer>"));
+        assert!(refreshed.contains("<integer>45</integer>"));
+        assert!(refreshed.contains(canon_dest.to_string_lossy().as_ref()));
     }
 }
 

@@ -597,6 +597,26 @@
       </div>
     {:else if step === 'preview' && inspection}
       <div class="form-stack">
+        {#if (inspection.skippedSnapshots?.length ?? 0) > 0}
+          {@const skipped = inspection.skippedSnapshots ?? []}
+          <div class="alert warn" role="alert" data-testid="restore-skipped-snapshots-warning">
+            <p>
+              <strong>{skipped.length} {skipped.length === 1 ? 'backup snapshot was' : 'backup snapshots were'} skipped:</strong>
+              You can still restore any healthy backup listed below.
+            </p>
+            <ul class="skipped-list">
+              {#each skipped as bad, idx (`${bad.snapshotId}-${idx}`)}
+                <li>
+                  {#if bad.createdAt}
+                    <span>{formatDate(bad.createdAt)} · </span>
+                  {/if}
+                  <code>{bad.snapshotId}</code> — {bad.reason}
+                </li>
+              {/each}
+            </ul>
+          </div>
+        {/if}
+
         {#if inspection.snapshots.length > 1}
           <label for="restore-snap-select" class="field-label">Choose backup point</label>
           <select
@@ -714,6 +734,22 @@
           FerriScribe to open your restored library.
         </p>
       </div>
+
+      {#if result.keystoreSkipped}
+        <div class="info-box" role="status" data-testid="restore-keystore-skipped-notice">
+          <strong>API keys were not transferred:</strong> Saved provider API keys from this older
+          backup were tied to the previous computer and were not copied. Re-enter any provider API
+          keys in Settings if needed.
+        </div>
+      {/if}
+
+      {#if result.storagePathReset}
+        <div class="info-box" role="status" data-testid="restore-storage-path-reset-notice">
+          <strong>Recording storage reset to default:</strong> Your recordings were restored into
+          FerriScribe's default storage folder. Update Recording Storage in Settings if you want to
+          use a custom folder again.
+        </div>
+      {/if}
 
       {#if restartError}
         <p class="alert err" role="alert">{restartError}</p>
@@ -877,6 +913,22 @@
   .alert.warn {
     border: 1px solid var(--warning, #d97706);
     background: color-mix(in srgb, var(--warning, #d97706) 12%, transparent);
+    color: var(--text-primary);
+  }
+  .skipped-list {
+    margin: 6px 0 0;
+    padding-left: 18px;
+    display: flex;
+    flex-direction: column;
+    gap: 4px;
+    font-size: 12px;
+  }
+  .info-box {
+    padding: 10px 12px;
+    border-radius: var(--radius-sm);
+    border: 1px solid var(--border);
+    background: var(--bg-secondary);
+    font-size: 12.5px;
     color: var(--text-primary);
   }
   .confirm-check {

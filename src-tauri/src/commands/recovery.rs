@@ -1203,6 +1203,8 @@ pub struct RestoreInspectionDto {
     pub session_id: String,
     pub source_kind: String,
     pub snapshots: Vec<RestoreSnapshotSummary>,
+    #[serde(default)]
+    pub skipped_snapshots: Vec<restore_flow::UnreadableSnapshotSummary>,
     pub live_data_state: String,
     pub existing_recording_count: Option<u64>,
 }
@@ -1214,6 +1216,10 @@ pub struct RestoreExecuteResultDto {
     pub files_restored: u64,
     pub recording_files: u64,
     pub qualification: String,
+    #[serde(default)]
+    pub keystore_skipped: bool,
+    #[serde(default)]
+    pub storage_path_reset: bool,
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -1443,6 +1449,7 @@ fn inspect_folder_inner(
         session_id,
         source_kind: source_kind_str.to_string(),
         snapshots: preview.snapshots,
+        skipped_snapshots: preview.skipped_snapshots,
         live_data_state,
         existing_recording_count,
     })
@@ -1514,40 +1521,77 @@ async fn inspect_server_inner(
     }
 
     let mut fetched_manifests = Vec::with_capacity(receipts.len());
+    let mut fetch_skipped: Vec<restore_flow::UnreadableSnapshotSummary> = Vec::new();
+    let mut first_fetch_err: Option<String> = None;
     for receipt in receipts {
-        let manifest_bytes = client
+        match client
             .fetch_snapshot_file_bounded(
                 &receipt.snapshot_id,
                 MANIFEST_FILE,
                 MAX_REMOTE_MANIFEST_BYTES,
             )
             .await
-            .map_err(|e| {
-                AppError::Config(format!(
-                    "Could not fetch snapshot metadata from server: {e}"
-                ))
-            })?;
-        fetched_manifests.push((receipt, manifest_bytes));
+        {
+            Ok(manifest_bytes) => fetched_manifests.push((receipt, manifest_bytes)),
+            Err(e) => {
+                fetch_skipped.push(restore_flow::UnreadableSnapshotSummary {
+                    snapshot_id: receipt.snapshot_id,
+                    created_at: Some(receipt.created_at),
+                    reason: "Could not download backup metadata from server".into(),
+                });
+                if first_fetch_err.is_none() {
+                    first_fetch_err = Some(format!(
+                        "Could not fetch snapshot metadata from server: {e}"
+                    ));
+                }
+            }
+        }
     }
 
     // Offload manifest decryption + keychain/SQLCipher live-destination preview
     // onto the blocking pool.
     let data_dir_for_preview = data_dir.to_path_buf();
     let key_for_preview = Zeroizing::new(*wrapping_key);
-    let (snapshots, (live_data_state, existing_recording_count)) =
+    let (snapshots, skipped_snapshots, (live_data_state, existing_recording_count)) =
         tokio::task::spawn_blocking(move || -> AppResult<_> {
             let mut snapshots = Vec::with_capacity(fetched_manifests.len());
+            let mut skipped = fetch_skipped;
+            let mut verif_err: Option<String> = None;
+            let mut other_err: Option<String> = None;
             for (receipt, manifest_bytes) in &fetched_manifests {
-                let summary = restore_flow::summarize_snapshot_metadata(
+                match restore_flow::summarize_snapshot_metadata(
                     receipt,
                     manifest_bytes,
                     &key_for_preview,
-                )
-                .map_err(|e| AppError::InvalidInput(format!("{e}")))?;
-                snapshots.push(summary);
+                ) {
+                    Ok(summary) => snapshots.push(summary),
+                    Err(e) => {
+                        skipped.push(restore_flow::UnreadableSnapshotSummary {
+                            snapshot_id: receipt.snapshot_id.clone(),
+                            created_at: Some(receipt.created_at),
+                            reason: restore_flow::classify_unreadable_snapshot_reason(&e)
+                                .to_string(),
+                        });
+                        if matches!(e, medical_backup::BackupError::Verification(_)) {
+                            if verif_err.is_none() {
+                                verif_err = Some(format!("{e}"));
+                            }
+                        } else if other_err.is_none() {
+                            other_err = Some(format!("{e}"));
+                        }
+                    }
+                }
+            }
+            if snapshots.is_empty() {
+                if let Some(msg) = verif_err.or(other_err) {
+                    return Err(AppError::InvalidInput(msg));
+                }
+                return Err(AppError::Config(first_fetch_err.unwrap_or_else(|| {
+                    "No readable snapshots could be unlocked on that Backup Server.".into()
+                })));
             }
             let live = preview_live_data(&data_dir_for_preview);
-            Ok((snapshots, live))
+            Ok((snapshots, skipped, live))
         })
         .await
         .map_err(|e| AppError::Other(format!("server inspect preview task join: {e}")))??;
@@ -1565,6 +1609,7 @@ async fn inspect_server_inner(
         session_id,
         source_kind: "server".to_string(),
         snapshots,
+        skipped_snapshots,
         live_data_state,
         existing_recording_count,
     })
@@ -1845,6 +1890,8 @@ where
                 files_restored: summary.files_restored,
                 recording_files: summary.recording_files,
                 qualification: summary.qualification,
+                keystore_skipped: summary.keystore_skipped,
+                storage_path_reset: summary.storage_path_reset,
             })
         }
         Err(e) => {
@@ -3295,5 +3342,307 @@ mod tests {
         assert!(body.contains("lease.resume().await"));
         assert!(body.contains("lease.commit_and_forget()"));
         assert!(!body.contains("std::mem::forget(frontier)"));
+    }
+
+    #[test]
+    fn execute_restore_inner_reports_keystore_skipped_on_clean_machine_legacy_snapshot() {
+        let _serial = medical_security::keychain::serial_test_lock();
+        let rt = tokio::runtime::Runtime::new().expect("tokio runtime");
+        let src = tempfile::tempdir().expect("src");
+        let store_root = tempfile::tempdir().expect("store");
+        let dest = tempfile::tempdir().expect("clean dest");
+        let db_key = [0x61u8; 32];
+        let wrapping = [0x62u8; 32];
+
+        let db_path = src.path().join("medical.db");
+        let rec_dir = src.path().join("recordings");
+        let config_dir = src.path().join("config");
+        std::fs::create_dir_all(&rec_dir).unwrap();
+        std::fs::create_dir_all(&config_dir).unwrap();
+
+        let db = medical_db::Database::open(&db_path, Some(db_key)).expect("open src db");
+        drop(db);
+
+        let src_provider = TestProvider::with_secrets(std::collections::HashMap::from([(
+            medical_security::keychain::KEYCHAIN_CREDENTIAL_KEY_ACCOUNT.to_string(),
+            [0x63u8; 32],
+        )]));
+        with_test_provider(src_provider, || {
+            let ks = medical_security::key_storage::KeyStorage::open(&config_dir)
+                .expect("open source keystore");
+            ks.store_key("ollama", "legacy-token-xyz")
+                .expect("store legacy key");
+        });
+
+        let snap_root = tempfile::tempdir().expect("snap root");
+        let lease = medical_db::ownership::try_acquire_exclusive(
+            src.path(),
+            medical_db::ownership::LeaseMode::AppOwner,
+        )
+        .expect("source lease");
+        let receipt = medical_backup::snapshot::build_snapshot(
+            &medical_backup::snapshot::BuildOptions {
+                db_path,
+                recordings_dir: rec_dir,
+                keystore_path: Some(config_dir.join("keys.json")),
+                dest_dir: snap_root.path().to_path_buf(),
+                db_key,
+                wrapping_key: wrapping,
+                staging: medical_backup::snapshot::StagingMode::PrivateCopy,
+                scope: medical_backup::coverage::BackupScope::Device,
+                staging_root: None,
+                capacity_probe: None,
+                capture_observer: None,
+            },
+            &lease,
+        )
+        .expect("build legacy snapshot");
+        let snap_dir = snap_root.path().join(&receipt.snapshot_id);
+        medical_backup::store::push_to_folder(&snap_dir, store_root.path(), None, &wrapping)
+            .expect("push to folder store");
+
+        let sessions = RestoreSessionStore::with_ttl(std::time::Duration::from_secs(300));
+        #[cfg(unix)]
+        let escrow_dir = tempfile::tempdir_in("/tmp").expect("escrow tmp dir");
+        #[cfg(not(unix))]
+        let escrow_dir = tempfile::tempdir().expect("escrow tmp dir");
+        let escrow_path = escrow_dir.path().join("recovery.escrow");
+        medical_backup::escrow::write_usb_file(&escrow_path, &wrapping).expect("write usb");
+
+        let dto = with_test_provider(TestProvider::empty(), || {
+            let inspection = inspect_folder_inner(
+                &sessions,
+                dest.path(),
+                &store_root.path().to_string_lossy(),
+                Some(escrow_path.to_string_lossy().into_owned()),
+                None,
+                None,
+            )
+            .expect("inspect local store");
+            rt.block_on(execute_restore_inner(
+                false,
+                &sessions,
+                dest.path(),
+                &inspection.session_id,
+                &receipt.snapshot_id,
+                false,
+                |_, _| {},
+            ))
+            .expect("execute restore on clean machine")
+        });
+
+        assert!(
+            dto.keystore_skipped,
+            "clean-machine GUI restore must report keystoreSkipped=true for legacy keystore"
+        );
+        assert!(
+            !dest.path().join("config/keys.json").exists(),
+            "undecryptable keys.json must not be written to clean destination"
+        );
+
+        with_test_provider(TestProvider::empty(), || {
+            let ks = medical_security::key_storage::KeyStorage::open(&dest.path().join("config"))
+                .expect("KeyStorage::open works cleanly post-restore");
+            ks.store_key("ollama", "new-key").expect("store new key");
+            assert_eq!(
+                ks.get_key("ollama").expect("read new key").as_deref(),
+                Some("new-key")
+            );
+        });
+    }
+
+    #[test]
+    fn inspect_server_inner_skips_unreadable_snapshots_and_fails_closed_when_zero_unlock() {
+        let _serial = medical_security::keychain::serial_test_lock();
+        let _ = tokio_rustls::rustls::crypto::aws_lc_rs::default_provider().install_default();
+        let rt = tokio::runtime::Builder::new_multi_thread()
+            .enable_all()
+            .build()
+            .expect("tokio runtime");
+
+        let server_root = tempfile::tempdir().unwrap();
+        let db_key = [0x71u8; 32];
+        let good_key = [0x72u8; 32];
+        let other_key = [0x73u8; 32];
+
+        let seed_snap = |wrap: [u8; 32]| {
+            let src = tempfile::tempdir().unwrap();
+            let snap_root = tempfile::tempdir().unwrap();
+            let db_path = src.path().join("medical.db");
+            let rec_dir = src.path().join("recordings");
+            std::fs::create_dir_all(&rec_dir).unwrap();
+            drop(medical_db::Database::open(&db_path, Some(db_key)).unwrap());
+            let lease = medical_db::ownership::try_acquire_exclusive(
+                src.path(),
+                medical_db::ownership::LeaseMode::AppOwner,
+            )
+            .unwrap();
+            let receipt = medical_backup::snapshot::build_snapshot(
+                &medical_backup::snapshot::BuildOptions {
+                    db_path,
+                    recordings_dir: rec_dir,
+                    keystore_path: None,
+                    dest_dir: snap_root.path().to_path_buf(),
+                    db_key,
+                    wrapping_key: wrap,
+                    staging: medical_backup::snapshot::StagingMode::PrivateCopy,
+                    scope: medical_backup::coverage::BackupScope::Device,
+                    staging_root: None,
+                    capacity_probe: None,
+                    capture_observer: None,
+                },
+                &lease,
+            )
+            .unwrap();
+            let snap_dir = snap_root.path().join(&receipt.snapshot_id);
+            medical_backup::store::push_to_folder(&snap_dir, server_root.path(), None, &wrap)
+                .unwrap();
+            receipt.snapshot_id
+        };
+
+        let healthy_id = seed_snap(good_key);
+        let wrong_key_id = seed_snap(other_key);
+        let missing_manifest_id = seed_snap(good_key);
+        // Remove manifest.json.enc on server for one snapshot so fetch fails with 404.
+        let missing_manifest_path = server_root
+            .path()
+            .join(&missing_manifest_id)
+            .join(MANIFEST_FILE);
+        let mut perms = std::fs::metadata(&missing_manifest_path)
+            .unwrap()
+            .permissions();
+        #[allow(clippy::permissions_set_readonly_false)]
+        perms.set_readonly(false);
+        std::fs::set_permissions(&missing_manifest_path, perms).unwrap();
+        std::fs::remove_file(&missing_manifest_path).unwrap();
+
+        // Generate self-signed CA + leaf cert for localhost.
+        let mut ca_params = rcgen::CertificateParams::default();
+        ca_params.is_ca = rcgen::IsCa::Ca(rcgen::BasicConstraints::Unconstrained);
+        let ca_key = rcgen::KeyPair::generate().unwrap();
+        let ca_cert = ca_params.self_signed(&ca_key).unwrap();
+        let ca_issuer = rcgen::Issuer::new(ca_params, ca_key);
+        let ca_pem = ca_cert.pem();
+
+        let leaf_params = rcgen::CertificateParams::new(vec!["localhost".to_string()]).unwrap();
+        let leaf_key = rcgen::KeyPair::generate().unwrap();
+        let leaf_cert = leaf_params.signed_by(&leaf_key, &ca_issuer).unwrap();
+
+        let (port, handle) = rt.block_on(async {
+            let app = medical_backup::agent::router(medical_backup::agent::AgentConfig {
+                root: server_root.path().to_path_buf(),
+                append_token: "srv-tok".into(),
+                admin_token: "admin-tok".into(),
+                max_bytes: u64::MAX,
+                max_snapshots: 100,
+                keep_n: None,
+                qualification: None,
+            })
+            .expect("build test backup agent router");
+            let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let port = listener.local_addr().unwrap().port();
+            let tls_cfg = tokio_rustls::rustls::ServerConfig::builder()
+                .with_no_client_auth()
+                .with_single_cert(
+                    vec![leaf_cert.der().clone()],
+                    tokio_rustls::rustls::pki_types::PrivateKeyDer::Pkcs8(
+                        leaf_key.serialize_der().into(),
+                    ),
+                )
+                .unwrap();
+            let acceptor = tokio_rustls::TlsAcceptor::from(Arc::new(tls_cfg));
+            let handle = tokio::spawn(async move {
+                loop {
+                    let Ok((stream, _)) = listener.accept().await else {
+                        break;
+                    };
+                    let acceptor = acceptor.clone();
+                    let router = app.clone();
+                    tokio::spawn(async move {
+                        let Ok(tls_stream) = acceptor.accept(stream).await else {
+                            return;
+                        };
+                        let io = hyper_util::rt::TokioIo::new(tls_stream);
+                        let svc = hyper::service::service_fn(
+                            move |req: hyper::Request<hyper::body::Incoming>| {
+                                let mut r = router.clone();
+                                async move {
+                                    let (parts, body) = req.into_parts();
+                                    let axum_req = axum::http::Request::from_parts(
+                                        parts,
+                                        axum::body::Body::new(body),
+                                    );
+                                    tower::ServiceExt::oneshot(&mut r, axum_req).await
+                                }
+                            },
+                        );
+                        let _ = hyper_util::server::conn::auto::Builder::new(
+                            hyper_util::rt::TokioExecutor::new(),
+                        )
+                        .serve_connection(io, svc)
+                        .await;
+                    });
+                }
+            });
+            (port, handle)
+        });
+
+        let dest = tempfile::tempdir().unwrap();
+        let sessions = RestoreSessionStore::default();
+        let url = format!("https://localhost:{port}");
+
+        with_test_provider(TestProvider::empty(), || {
+            let inspection = rt
+                .block_on(inspect_server_inner(
+                    &sessions,
+                    dest.path(),
+                    url.clone(),
+                    "srv-tok".into(),
+                    None,
+                    Some(ca_pem.clone()),
+                    None,
+                    Some(hex::encode(good_key)),
+                    None,
+                    false,
+                ))
+                .expect("healthy server snapshot must unlock despite bad siblings");
+            assert_eq!(inspection.snapshots.len(), 1);
+            assert_eq!(inspection.snapshots[0].snapshot_id, healthy_id);
+            assert_eq!(inspection.skipped_snapshots.len(), 2);
+            assert!(
+                inspection
+                    .skipped_snapshots
+                    .iter()
+                    .any(|s| s.snapshot_id == wrong_key_id)
+            );
+            assert!(
+                inspection
+                    .skipped_snapshots
+                    .iter()
+                    .any(|s| s.snapshot_id == missing_manifest_id)
+            );
+
+            // Wrong key for all server snapshots fails closed with InvalidInput.
+            let err = rt
+                .block_on(inspect_server_inner(
+                    &sessions,
+                    dest.path(),
+                    url,
+                    "srv-tok".into(),
+                    None,
+                    Some(ca_pem),
+                    None,
+                    Some(hex::encode([0xEEu8; 32])),
+                    None,
+                    false,
+                ))
+                .expect_err("zero readable server snapshots must fail closed");
+            assert!(
+                matches!(err, AppError::InvalidInput(_)),
+                "expected InvalidInput for wrong recovery key, got: {err:?}"
+            );
+        });
+
+        handle.abort();
     }
 }

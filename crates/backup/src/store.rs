@@ -183,6 +183,77 @@ pub fn push_to_folder(
     Ok((receipt, stats))
 }
 
+/// A committed directory inside a folder store whose `receipt.json` was
+/// missing, unreadable, malformed, or mismatched against its directory name.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct DamagedCommittedEntry {
+    pub snapshot_id: String,
+    pub reason: &'static str,
+}
+
+/// Complete scan of committed directories in a folder store: both valid
+/// `(dir, receipt)` pairs (newest-first) and damaged committed directories
+/// whose receipts could not be trusted.
+#[derive(Debug)]
+pub(crate) struct FolderStoreScan {
+    pub valid: Vec<(PathBuf, SnapshotReceipt)>,
+    pub damaged: Vec<DamagedCommittedEntry>,
+}
+
+/// Scan every committed snapshot directory (carrying `.committed`) in a folder
+/// store. Non-committed entries (e.g., `.tmp-*`, `blobs/`) are ignored.
+/// Committed entries with missing, malformed, or mismatched receipts are
+/// surfaced in `damaged` with PHI-safe fixed reasons rather than silently
+/// dropped.
+pub(crate) fn scan_folder_snapshot_entries(store_root: &Path) -> BackupResult<FolderStoreScan> {
+    let mut valid: Vec<(PathBuf, SnapshotReceipt)> = Vec::new();
+    let mut damaged: Vec<DamagedCommittedEntry> = Vec::new();
+    for entry in std::fs::read_dir(store_root)? {
+        let dir = entry?.path();
+        if !dir.is_dir() || !dir.join(COMMITTED_MARKER).exists() {
+            continue;
+        }
+        let Some(dir_name) = dir.file_name().and_then(|n| n.to_str()) else {
+            damaged.push(DamagedCommittedEntry {
+                snapshot_id: "unknown".into(),
+                reason: "Committed backup entry has an invalid identifier",
+            });
+            continue;
+        };
+        if !is_valid_snapshot_id(dir_name) {
+            damaged.push(DamagedCommittedEntry {
+                snapshot_id: "unknown".into(),
+                reason: "Committed backup entry has an invalid identifier",
+            });
+            continue;
+        }
+        let Ok(bytes) = std::fs::read(dir.join(RECEIPT_FILE)) else {
+            damaged.push(DamagedCommittedEntry {
+                snapshot_id: dir_name.to_string(),
+                reason: "Backup receipt is missing or unreadable",
+            });
+            continue;
+        };
+        match serde_json::from_slice::<SnapshotReceipt>(&bytes) {
+            Ok(receipt)
+                if is_valid_snapshot_id(&receipt.snapshot_id)
+                    && receipt.snapshot_id == dir_name =>
+            {
+                valid.push((dir, receipt));
+            }
+            _ => {
+                damaged.push(DamagedCommittedEntry {
+                    snapshot_id: dir_name.to_string(),
+                    reason: "Backup receipt is malformed or tampered",
+                });
+            }
+        }
+    }
+    valid.sort_by_key(|(_, r)| std::cmp::Reverse(r.created_at));
+    damaged.sort_by(|a, b| a.snapshot_id.cmp(&b.snapshot_id));
+    Ok(FolderStoreScan { valid, damaged })
+}
+
 /// Enumerate committed snapshots in a folder store with their actual on-disk
 /// directory `PathBuf`, newest first. Enforces strict snapshot-ID validation
 /// and `dir_name == receipt.snapshot_id` so crafted receipts can never pivot
@@ -190,30 +261,7 @@ pub fn push_to_folder(
 pub(crate) fn list_folder_snapshot_entries(
     store_root: &Path,
 ) -> BackupResult<Vec<(PathBuf, SnapshotReceipt)>> {
-    let mut committed: Vec<(PathBuf, SnapshotReceipt)> = Vec::new();
-    for entry in std::fs::read_dir(store_root)? {
-        let dir = entry?.path();
-        if !dir.is_dir() || !dir.join(COMMITTED_MARKER).exists() {
-            continue;
-        }
-        let Some(dir_name) = dir.file_name().and_then(|n| n.to_str()) else {
-            continue;
-        };
-        if !is_valid_snapshot_id(dir_name) {
-            continue;
-        }
-        let Ok(bytes) = std::fs::read(dir.join(RECEIPT_FILE)) else {
-            continue;
-        };
-        if let Ok(receipt) = serde_json::from_slice::<SnapshotReceipt>(&bytes)
-            && is_valid_snapshot_id(&receipt.snapshot_id)
-            && receipt.snapshot_id == dir_name
-        {
-            committed.push((dir, receipt));
-        }
-    }
-    committed.sort_by_key(|(_, r)| std::cmp::Reverse(r.created_at));
-    Ok(committed)
+    Ok(scan_folder_snapshot_entries(store_root)?.valid)
 }
 
 /// List committed snapshots in a folder store, newest first (by receipt
@@ -1028,6 +1076,83 @@ mod tests {
         assert!(
             temps_after.is_empty(),
             "rename error must unlink temp: {temps_after:?}"
+        );
+    }
+
+    #[test]
+    fn scan_folder_snapshot_entries_surfaces_damaged_committed_receipts_and_ignores_temp_dirs() {
+        let store = tempfile::tempdir().unwrap();
+
+        // Non-committed temp dir & blobs dir must be ignored.
+        std::fs::create_dir_all(store.path().join(".tmp-inprogress")).unwrap();
+        std::fs::create_dir_all(store.path().join("blobs")).unwrap();
+
+        // Valid committed snapshot.
+        let ok_id = "snap-20260909T120000Z-ok0001";
+        let ok_dir = store.path().join(ok_id);
+        std::fs::create_dir_all(&ok_dir).unwrap();
+        std::fs::write(ok_dir.join(COMMITTED_MARKER), b"1").unwrap();
+        let receipt = SnapshotReceipt {
+            version: snapshot::SNAPSHOT_VERSION,
+            snapshot_id: ok_id.into(),
+            created_at: chrono::Utc::now(),
+            file_count: 1,
+            total_bytes: 10,
+            recording_count: 0,
+            hmac_tag: "0".repeat(64),
+            coverage_summary: None,
+        };
+        std::fs::write(
+            ok_dir.join(RECEIPT_FILE),
+            serde_json::to_vec(&receipt).unwrap(),
+        )
+        .unwrap();
+
+        // Committed dir with missing receipt.
+        let missing_id = "snap-20260909T120100Z-miss01";
+        let missing_dir = store.path().join(missing_id);
+        std::fs::create_dir_all(&missing_dir).unwrap();
+        std::fs::write(missing_dir.join(COMMITTED_MARKER), b"1").unwrap();
+
+        // Committed dir with corrupt JSON receipt.
+        let bad_json_id = "snap-20260909T120200Z-badj01";
+        let bad_json_dir = store.path().join(bad_json_id);
+        std::fs::create_dir_all(&bad_json_dir).unwrap();
+        std::fs::write(bad_json_dir.join(COMMITTED_MARKER), b"1").unwrap();
+        std::fs::write(bad_json_dir.join(RECEIPT_FILE), b"{not-json").unwrap();
+
+        // Committed dir with mismatched snapshot_id in receipt.
+        let mismatch_id = "snap-20260909T120300Z-mism01";
+        let mismatch_dir = store.path().join(mismatch_id);
+        std::fs::create_dir_all(&mismatch_dir).unwrap();
+        std::fs::write(mismatch_dir.join(COMMITTED_MARKER), b"1").unwrap();
+        let mut wrong_receipt = receipt.clone();
+        wrong_receipt.snapshot_id = ok_id.into();
+        std::fs::write(
+            mismatch_dir.join(RECEIPT_FILE),
+            serde_json::to_vec(&wrong_receipt).unwrap(),
+        )
+        .unwrap();
+
+        // Committed dir with invalid identifier (spaces/punctuation must be redacted to "unknown").
+        let invalid_dir = store.path().join("patient secret name!");
+        std::fs::create_dir_all(&invalid_dir).unwrap();
+        std::fs::write(invalid_dir.join(COMMITTED_MARKER), b"1").unwrap();
+
+        let scan = scan_folder_snapshot_entries(store.path()).unwrap();
+        assert_eq!(scan.valid.len(), 1);
+        assert_eq!(scan.valid[0].1.snapshot_id, ok_id);
+        assert_eq!(scan.damaged.len(), 4);
+        assert!(scan.damaged.iter().any(|d| d.snapshot_id == missing_id));
+        assert!(scan.damaged.iter().any(|d| d.snapshot_id == bad_json_id));
+        assert!(scan.damaged.iter().any(|d| d.snapshot_id == mismatch_id));
+        assert!(scan.damaged.iter().any(|d| d.snapshot_id == "unknown"));
+        assert!(
+            !scan
+                .damaged
+                .iter()
+                .any(|d| d.snapshot_id.contains("patient-secret")),
+            "invalid dir names must never leak into damaged summaries"
         );
     }
 }
