@@ -19,15 +19,15 @@
 //!   `*.ts.net`).
 //! - Neither bearer tokens nor response/request bodies are ever logged.
 
-use std::collections::VecDeque;
+use std::collections::{HashMap, VecDeque};
 use std::pin::Pin;
-use std::sync::{Arc, LazyLock};
+use std::sync::{Arc, LazyLock, Mutex};
 use std::time::Duration;
 
 use futures_util::StreamExt;
 use medical_core::error::AppError;
 use medical_core::types::RemoteEndpoint;
-use medical_core::types::endpoint::http_url;
+use medical_core::types::endpoint::endpoint_url;
 use serde::Serialize;
 use serde::de::DeserializeOwned;
 
@@ -78,9 +78,73 @@ fn build_sse_http_client(read_timeout: Duration) -> reqwest::Client {
 static SSE_HTTP_CLIENT: LazyLock<reqwest::Client> =
     LazyLock::new(|| build_sse_http_client(SSE_READ_TIMEOUT));
 
-/// Return a reference to the process-wide shared SSE HTTP client.
+const PINNED_CLIENT_CACHE_CAP: usize = 16;
+
+static PINNED_API_CLIENTS: LazyLock<Mutex<HashMap<String, Arc<reqwest::Client>>>> =
+    LazyLock::new(|| Mutex::new(HashMap::new()));
+
+static PINNED_SSE_CLIENTS: LazyLock<Mutex<HashMap<String, reqwest::Client>>> =
+    LazyLock::new(|| Mutex::new(HashMap::new()));
+
+/// Return a cached pinned `Arc<reqwest::Client>` for `tls_fingerprint` when
+/// `Some`, or the caller's plaintext `fallback` when `None`. Returns `None`
+/// (fail closed) if `tls_fingerprint` is malformed or the TLS client fails to
+/// construct.
+fn resolve_api_http_client(
+    tls_fingerprint: Option<&str>,
+    fallback: Arc<reqwest::Client>,
+) -> Option<Arc<reqwest::Client>> {
+    let Some(raw) = tls_fingerprint.map(str::trim).filter(|s| !s.is_empty()) else {
+        return Some(fallback);
+    };
+    let normalized = medical_core::tls_pin::normalize_fingerprint(raw).ok()?;
+    if let Ok(cache) = PINNED_API_CLIENTS.lock()
+        && let Some(existing) = cache.get(&normalized)
+    {
+        return Some(Arc::clone(existing));
+    }
+    let built = Arc::new(
+        medical_core::tls_pin::build_pinned_reqwest_client(&normalized, None)
+            .inspect_err(|e| tracing::warn!(error = %e, "office_api_client: failed to build pinned API client"))
+            .ok()?,
+    );
+    if let Ok(mut cache) = PINNED_API_CLIENTS.lock() {
+        if cache.len() >= PINNED_CLIENT_CACHE_CAP && !cache.contains_key(&normalized) {
+            cache.clear();
+        }
+        cache.insert(normalized, Arc::clone(&built));
+    }
+    Some(built)
+}
+
+/// Return a reference to the process-wide shared plaintext SSE HTTP client.
 pub(crate) fn sse_http_client() -> &'static reqwest::Client {
     &SSE_HTTP_CLIENT
+}
+
+/// Return an SSE `reqwest::Client` matching the connection's TLS policy
+/// (pinned HTTPS when `tls_fingerprint` is `Some`, plaintext `SSE_HTTP_CLIENT`
+/// when `None`).
+fn resolve_sse_http_client(tls_fingerprint: Option<&str>) -> RemoteResult<reqwest::Client> {
+    let Some(raw) = tls_fingerprint.map(str::trim).filter(|s| !s.is_empty()) else {
+        return Ok(sse_http_client().clone());
+    };
+    let normalized = medical_core::tls_pin::normalize_fingerprint(raw)
+        .map_err(|e| RemoteError::Transport(format!("invalid TLS pin: {e}")))?;
+    if let Ok(cache) = PINNED_SSE_CLIENTS.lock()
+        && let Some(existing) = cache.get(&normalized)
+    {
+        return Ok(existing.clone());
+    }
+    let built = medical_core::tls_pin::build_pinned_sse_client(&normalized, SSE_READ_TIMEOUT)
+        .map_err(|e| RemoteError::Transport(format!("pinned SSE client build failed: {e}")))?;
+    if let Ok(mut cache) = PINNED_SSE_CLIENTS.lock() {
+        if cache.len() >= PINNED_CLIENT_CACHE_CAP && !cache.contains_key(&normalized) {
+            cache.clear();
+        }
+        cache.insert(normalized, built.clone());
+    }
+    Ok(built)
 }
 
 /// Typed error surface for office-server HTTP/SSE remote clients.
@@ -232,6 +296,7 @@ impl<'a> OfficeApiClient<'a> {
     ) -> Option<Self> {
         let bearer = bearer?;
         conn.ports.vocab?;
+        let client = resolve_api_http_client(conn.tls_fingerprint.as_deref(), client)?;
         Some(Self {
             conn,
             bearer,
@@ -259,6 +324,7 @@ impl<'a> OfficeApiClient<'a> {
             tracing::warn!("office_api_client: rejecting non-Tailscale host in paired connection");
             return None;
         }
+        let client = resolve_api_http_client(conn.tls_fingerprint.as_deref(), client)?;
         Some(Self {
             conn,
             bearer,
@@ -286,6 +352,7 @@ impl<'a> OfficeApiClient<'a> {
         {
             return None;
         }
+        let client = resolve_api_http_client(conn.tls_fingerprint.as_deref(), client)?;
         Some(Self {
             conn,
             bearer,
@@ -302,11 +369,13 @@ impl<'a> OfficeApiClient<'a> {
             tailscale: self.conn.tailscale.clone(),
             port,
             bearer: None,
+            tls_fingerprint: self.conn.tls_fingerprint.clone(),
         })
     }
 
     /// Resolve the active base URL according to [`EndpointTransport`].
     pub(crate) async fn resolve_base_url(&self) -> RemoteResult<String> {
+        let use_tls = self.conn.tls_fingerprint.is_some();
         match self.transport {
             EndpointTransport::LanOrTailscale => self
                 .remote_endpoint()?
@@ -329,7 +398,7 @@ impl<'a> OfficeApiClient<'a> {
                 if !is_valid_tailscale_host(host) {
                     return Err(RemoteError::TailscaleRequired);
                 }
-                Ok(http_url(host, port))
+                Ok(endpoint_url(host, port, use_tls))
             }
             #[cfg(test)]
             EndpointTransport::TailscaleOrLoopbackForTest => {
@@ -349,7 +418,7 @@ impl<'a> OfficeApiClient<'a> {
                 if !allowed {
                     return Err(RemoteError::TailscaleRequired);
                 }
-                Ok(http_url(host, port))
+                Ok(endpoint_url(host, port, use_tls))
             }
         }
     }
@@ -598,7 +667,8 @@ impl<'a> OfficeApiClient<'a> {
     ) -> RemoteResult<reqwest::Response> {
         let base = self.resolve_base_url().await?;
         let url = format!("{base}{path}");
-        let resp = sse_http_client()
+        let sse_client = resolve_sse_http_client(self.conn.tls_fingerprint.as_deref())?;
+        let resp = sse_client
             .get(&url)
             .bearer_auth(&self.bearer)
             .send()
@@ -726,6 +796,7 @@ pub(crate) mod tests {
                 vocab: Some(port),
             },
             label: "office".into(),
+            tls_fingerprint: None,
         };
         let api = OfficeApiClient::lan_or_tailscale(
             &conn,
@@ -887,5 +958,98 @@ pub(crate) mod tests {
             "silent SSE stream must terminate cleanly on read timeout"
         );
         stream_task.abort();
+    }
+
+    #[tokio::test]
+    async fn office_api_client_uses_pinned_https_for_json_and_sse_and_rejects_mismatched_pin() {
+        use axum::response::sse::{Event, Sse};
+        use axum::routing::get;
+        use axum::serve::ListenerExt as _;
+        use medical_sharing::tls::{TlsIdentity, TlsListener, build_tls_acceptor};
+        use std::convert::Infallible;
+
+        let identity = TlsIdentity::generate_ephemeral().expect("ephemeral tls identity");
+        let fp = identity.fingerprint().to_string();
+        let acceptor = build_tls_acceptor(&identity).expect("tls acceptor");
+
+        let app = axum::Router::new()
+            .route(
+                "/v1/ping",
+                get(|| async { axum::Json(serde_json::json!({ "ok": true })) }),
+            )
+            .route(
+                "/v1/events",
+                get(|| async {
+                    let stream = futures_util::stream::iter([
+                        Ok::<Event, Infallible>(Event::default().data("connected")),
+                        Ok::<Event, Infallible>(Event::default().data("changed")),
+                    ]);
+                    Sse::new(stream)
+                }),
+            );
+
+        let tcp = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = tcp.local_addr().unwrap().port();
+        let tls_listener = TlsListener::new(tcp, acceptor).unwrap().tap_io(|_| {});
+        let server_task = tokio::spawn(async move {
+            let _ = axum::serve(tls_listener, app).await;
+        });
+
+        let profile = ServiceErrorProfile {
+            api_label: "test API",
+            not_found_message: "not found",
+            conflict_message: None,
+        };
+        let http = Arc::new(reqwest::Client::new());
+
+        // Matching pin -> JSON + SSE succeed over HTTPS.
+        let conn = PairedConnection {
+            lan: Some("127.0.0.1".into()),
+            tailscale: None,
+            ports: medical_sharing::qr::PairPorts {
+                ollama: 11435,
+                whisper: 8081,
+                pairing: 11436,
+                lmstudio: None,
+                omlx: None,
+                vocab: Some(port),
+            },
+            label: "office-tls".into(),
+            tls_fingerprint: Some(fp.clone()),
+        };
+        let client = OfficeApiClient::lan_or_tailscale(
+            &conn,
+            Some("tok-secret".into()),
+            Arc::clone(&http),
+            profile,
+        )
+        .expect("pinned client must construct");
+        let val: serde_json::Value = client
+            .get_json("/v1/ping", Duration::from_secs(5), "ping")
+            .await
+            .expect("pinned HTTPS JSON call must succeed");
+        assert_eq!(val["ok"], serde_json::json!(true));
+
+        let mut events = client
+            .subscribe_changed_events("/v1/events", "events")
+            .await
+            .expect("pinned HTTPS SSE must connect");
+        assert_eq!(events.next().await, Some(()));
+
+        // Mismatched pin -> fails closed.
+        let bad_conn = PairedConnection {
+            tls_fingerprint: Some(format!("sha256:{}", "00".repeat(32))),
+            ..conn.clone()
+        };
+        let bad_client =
+            OfficeApiClient::lan_or_tailscale(&bad_conn, Some("tok-secret".into()), http, profile)
+                .expect("client with valid-syntax wrong pin constructs");
+        let err = bad_client
+            .get_json::<serde_json::Value>("/v1/ping", Duration::from_secs(5), "ping")
+            .await
+            .expect_err("mismatched pin must fail closed");
+        assert!(matches!(err, RemoteError::Transport(_)));
+
+        server_task.abort();
     }
 }

@@ -279,34 +279,26 @@ pub(super) async fn content_sync_push_handler<R: tauri::Runtime>(
 ) -> Result<Json<ContentPushResponse>, StatusCode> {
     let incoming_count = req.recordings.len();
     let incoming_purged_count = req.purged.len();
-    let purged_ids_for_emit: Vec<String> = req.purged.iter().map(|p| p.id.clone()).collect();
 
     // Acquire the merge lock to serialize concurrent pushes. Without this,
     // two clients pushing simultaneously could interleave their
     // read-modify-write cycles on field revisions, losing data. The lock is
-    // held across the spawn_blocking merge call and released before SSE
+    // held across the spawn_blocking merge+purge call and released before SSE
     // events are sent so a slow broadcast never blocks other merges.
     let merge_guard = state.merge_lock.lock().await;
 
-    let result = with_conn(&state, move |_, conn| {
-        let res =
-            (|| -> Result<medical_db::content_sync::MergeResult, medical_core::error::AppError> {
-                let merge_result = ContentSyncRepo::merge_incoming(&conn, &req.recordings)
-                    .map_err(medical_core::error::AppError::from)?;
-                if !req.purged.is_empty() {
-                    ContentSyncRepo::apply_purged_refs(&conn, &req.purged)
-                        .map_err(medical_core::error::AppError::from)?;
-                }
-                Ok(merge_result)
-            })();
-        res.map_err(|e| {
-            warn!(
-                error_kind = crate::phi_safe_log::app_error_kind(&e),
-                sqlite_extended_code = crate::phi_safe_log::app_error_sqlite_code(&e).unwrap_or(0),
-                "content_sync push failed"
-            );
-            StatusCode::INTERNAL_SERVER_ERROR
-        })
+    let (result, purge_outcome) = with_conn(&state, move |_, conn| {
+        ContentSyncRepo::merge_incoming_and_apply_purged_refs(&conn, &req.recordings, &req.purged)
+            .map_err(|e| {
+                let app_err = medical_core::error::AppError::from(e);
+                warn!(
+                    error_kind = crate::phi_safe_log::app_error_kind(&app_err),
+                    sqlite_extended_code =
+                        crate::phi_safe_log::app_error_sqlite_code(&app_err).unwrap_or(0),
+                    "content_sync push failed"
+                );
+                StatusCode::INTERNAL_SERVER_ERROR
+            })
     })
     .await?;
 
@@ -314,20 +306,21 @@ pub(super) async fn content_sync_push_handler<R: tauri::Runtime>(
     // broadcast/SSE never blocks the next concurrent push merge.
     drop(merge_guard);
 
-    // Notify SSE subscribers that content changed. Best-effort: no
-    // receivers is not an error.
-    let _ = state.content_changed_tx.send("*".to_string());
+    // Notify SSE subscribers ONLY when something actually changed (either
+    // recordings changed or purge-ledger rows were inserted/advanced), so
+    // identical no-op replays do not trigger sync feedback loops.
+    if !result.changed_recording_ids.is_empty() || purge_outcome.any_changed() {
+        let _ = state.content_changed_tx.send("*".to_string());
+    }
 
-    // Emit a `recording-updated` Tauri event for each changed or purged
-    // recording so THIS server's own webview refreshes. Without this, the
-    // server's Recordings view never learns about rows a remote client just
-    // pushed (the broadcast above only notifies *other* clients over SSE).
+    // Emit a `recording-updated` Tauri event for each changed or newly
+    // tombstoned recording so THIS server's own webview refreshes.
     for id in &result.changed_recording_ids {
         let _ = state
             .app_handle
             .emit("recording-updated", serde_json::json!({ "id": id }));
     }
-    for id in &purged_ids_for_emit {
+    for id in &purge_outcome.tombstoned_recording_ids {
         if !result.changed_recording_ids.contains(id) {
             let _ = state
                 .app_handle
@@ -340,6 +333,8 @@ pub(super) async fn content_sync_push_handler<R: tauri::Runtime>(
         incoming_purged_count,
         conflict_count = result.conflicts.len(),
         changed_count = result.changed_recording_ids.len(),
+        tombstoned_count = purge_outcome.tombstoned_recording_ids.len(),
+        ledger_changed_count = purge_outcome.ledger_changed_count,
         "content_sync: push"
     );
     Ok(Json(ContentPushResponse {
@@ -398,15 +393,40 @@ pub(super) async fn content_sync_meta_handler<R: tauri::Runtime>(
 /// the condition-chips events handler.
 pub(super) async fn content_events_handler<R: tauri::Runtime>(
     AxumState(state): AxumState<ApiState<R>>,
+    axum::Extension(super::AuthenticatedClient(client_id)): axum::Extension<
+        super::AuthenticatedClient,
+    >,
 ) -> Result<Sse<impl Stream<Item = Result<Event, std::convert::Infallible>>>, StatusCode> {
+    // Subscribe to revocations BEFORE checking active state so a concurrent
+    // revoke cannot slip between auth and stream setup.
+    let mut revoked_rx = state.tokens.subscribe_revocations();
+    if !state.tokens.is_client_active(client_id) {
+        return Err(StatusCode::UNAUTHORIZED);
+    }
+    let tokens = std::sync::Arc::clone(&state.tokens);
     let mut rx = state.content_changed_tx.subscribe();
     let stream = async_stream::stream! {
         yield Ok(Event::default().data("connected"));
         loop {
-            match rx.recv().await {
-                Ok(_id) => yield Ok(Event::default().data("changed")),
-                Err(broadcast::error::RecvError::Lagged(_)) => continue,
-                Err(broadcast::error::RecvError::Closed) => break,
+            tokio::select! {
+                biased;
+                rev = revoked_rx.recv() => match rev {
+                    Ok(revoked_id) if revoked_id == client_id => break,
+                    Ok(_) => continue,
+                    Err(broadcast::error::RecvError::Lagged(_)) => {
+                        if !tokens.is_client_active(client_id) {
+                            break;
+                        }
+                    }
+                    Err(broadcast::error::RecvError::Closed) => break,
+                },
+                item = rx.recv() => match item {
+                    Ok(_id) => yield Ok(Event::default().data("changed")),
+                    Err(broadcast::error::RecvError::Lagged(_)) => {
+                        yield Ok(Event::default().data("changed"));
+                    }
+                    Err(broadcast::error::RecvError::Closed) => break,
+                }
             }
         }
     };

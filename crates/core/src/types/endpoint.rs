@@ -12,7 +12,7 @@ use crate::error::OfflineReason;
 const RESOLVE_CACHE_TTL: Duration = Duration::from_secs(45);
 const RESOLVE_CACHE_CAP: usize = 64;
 
-type EndpointCacheKey = (Option<String>, Option<String>, u16);
+type EndpointCacheKey = (Option<String>, Option<String>, u16, Option<String>);
 
 static RESOLVE_CACHE: LazyLock<Mutex<HashMap<EndpointCacheKey, (String, Instant)>>> =
     LazyLock::new(|| Mutex::new(HashMap::new()));
@@ -90,6 +90,24 @@ pub fn http_url(host: &str, port: u16) -> String {
     }
 }
 
+/// Build an HTTPS URL from a host and port, bracketing IPv6 literals per RFC 3986.
+pub fn https_url(host: &str, port: u16) -> String {
+    if host.contains(':') && !host.starts_with('[') {
+        format!("https://[{host}]:{port}")
+    } else {
+        format!("https://{host}:{port}")
+    }
+}
+
+/// Build an HTTP or HTTPS URL depending on `use_tls`.
+pub fn endpoint_url(host: &str, port: u16, use_tls: bool) -> String {
+    if use_tls {
+        https_url(host, port)
+    } else {
+        http_url(host, port)
+    }
+}
+
 /// A remote endpoint that may be reachable on either a LAN address or a
 /// Tailscale address.
 ///
@@ -110,6 +128,11 @@ pub struct RemoteEndpoint {
     pub port: u16,
     /// Optional bearer token sent as `Authorization: Bearer <token>`.
     pub bearer: Option<String>,
+    /// Optional pinned Office Server leaf-certificate SHA-256 DER fingerprint
+    /// (`"sha256:<64-hex>"`). When `Some`, requests use HTTPS pinned to this
+    /// certificate; when `None`, legacy plaintext HTTP is used.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub tls_fingerprint: Option<String>,
 }
 
 /// Manual `Debug` impl that redacts the bearer token so it can never appear
@@ -122,13 +145,45 @@ impl std::fmt::Debug for RemoteEndpoint {
             .field("tailscale", &self.tailscale)
             .field("port", &self.port)
             .field("bearer", &self.bearer.as_ref().map(|_| "<redacted>"))
+            .field("tls_fingerprint", &self.tls_fingerprint)
             .finish()
     }
 }
 
 impl RemoteEndpoint {
+    /// Whether this endpoint connects over pinned HTTPS.
+    pub fn use_tls(&self) -> bool {
+        self.tls_fingerprint.is_some()
+    }
+
+    /// Build a `reqwest::Client` matching this endpoint's TLS policy
+    /// (pinned HTTPS when `tls_fingerprint` is set; plaintext HTTP otherwise),
+    /// always with redirects disabled (`Policy::none()`).
+    pub fn build_http_client(
+        &self,
+        timeout: Option<Duration>,
+    ) -> Result<reqwest::Client, crate::tls_pin::TlsPinError> {
+        if let Some(fp) = self.tls_fingerprint.as_deref() {
+            crate::tls_pin::build_pinned_reqwest_client(fp, timeout)
+        } else {
+            let mut builder =
+                reqwest::Client::builder().redirect(reqwest::redirect::Policy::none());
+            if let Some(t) = timeout {
+                builder = builder.timeout(t);
+            }
+            builder
+                .build()
+                .map_err(|e| crate::tls_pin::TlsPinError::ClientBuilder(e.to_string()))
+        }
+    }
+
     fn cache_key(&self) -> EndpointCacheKey {
-        (self.lan.clone(), self.tailscale.clone(), self.port)
+        (
+            self.lan.clone(),
+            self.tailscale.clone(),
+            self.port,
+            self.tls_fingerprint.clone(),
+        )
     }
 
     /// Evict any cached base URL for this `(lan, tailscale, port)` tuple so the
@@ -199,10 +254,11 @@ impl RemoteEndpoint {
 
     /// Uncached LAN (500 ms) → Tailscale (2 s) TCP probe.
     async fn probe_base_url(&self) -> Result<String, ProbeFailure> {
+        let use_tls = self.use_tls();
         let mut lan_failure: Option<ProbeFailure> = None;
         if let Some(lan) = self.lan.as_deref() {
             match Self::probe_host(lan, self.port, std::time::Duration::from_millis(500)).await {
-                Ok(()) => return Ok(http_url(lan, self.port)),
+                Ok(()) => return Ok(endpoint_url(lan, self.port, use_tls)),
                 Err(reason) => {
                     lan_failure = Some(ProbeFailure {
                         host: Some(lan.to_string()),
@@ -214,7 +270,7 @@ impl RemoteEndpoint {
         }
         if let Some(ts) = self.tailscale.as_deref() {
             match Self::probe_host(ts, self.port, std::time::Duration::from_secs(2)).await {
-                Ok(()) => return Ok(http_url(ts, self.port)),
+                Ok(()) => return Ok(endpoint_url(ts, self.port, use_tls)),
                 Err(_ts_reason) => {
                     // Both failed: report the LAN outcome when LAN was
                     // configured (primary address); else the Tailscale one.
@@ -335,6 +391,7 @@ mod tests {
             tailscale: Some("100.64.0.1".into()),
             port: 11434,
             bearer: Some("tok_abc".into()),
+            tls_fingerprint: None,
         };
         let json = serde_json::to_string(&ep).expect("serialize");
         let back: RemoteEndpoint = serde_json::from_str(&json).expect("deserialize");
@@ -369,6 +426,7 @@ mod tests {
             tailscale: Some("::1".into()), // IPv6 loopback: listening
             port,
             bearer: None,
+            tls_fingerprint: None,
         };
         let result = ep.resolve_base_url().await.unwrap();
         assert_eq!(
@@ -394,6 +452,7 @@ mod tests {
             tailscale: Some("127.0.0.2".into()), // refused (loopback, nothing bound)
             port,
             bearer: None,
+            tls_fingerprint: None,
         };
         let err = ep.resolve_base_url().await.unwrap_err();
         assert_eq!(
@@ -412,6 +471,7 @@ mod tests {
             tailscale: Some("192.0.2.2".into()),
             port: 19999,
             bearer: None,
+            tls_fingerprint: None,
         };
         let result = ep.resolve_base_url().await;
         // Probes never complete against TEST-NET, so both deadlines elapse.
@@ -463,6 +523,7 @@ mod tests {
                 tailscale: None,
                 port,
                 bearer: None,
+                tls_fingerprint: None,
             };
             let result = ep.resolve_base_url().await;
             assert_eq!(
@@ -483,6 +544,7 @@ mod tests {
                 tailscale: None,
                 port: 8080,
                 bearer: None,
+                tls_fingerprint: None,
             };
             let result = ep.resolve_base_url().await;
             assert_eq!(
@@ -504,6 +566,7 @@ mod tests {
                 tailscale: None,
                 port: 19999,
                 bearer: None,
+                tls_fingerprint: None,
             };
             let result = ep.resolve_base_url().await;
             assert_eq!(
@@ -616,6 +679,7 @@ mod tests {
             tailscale: None,
             port,
             bearer: None,
+            tls_fingerprint: None,
         };
         ep.invalidate_cached_url();
 

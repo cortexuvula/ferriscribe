@@ -69,6 +69,10 @@ pub struct PairedConnection {
     pub tailscale: Option<String>,
     pub ports: PairPorts,
     pub label: String,
+    /// Optional pinned Office Server leaf-certificate SHA-256 DER fingerprint
+    /// (`"sha256:<64-lowercase-hex>"`). `None` for legacy plaintext pairings.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub tls_fingerprint: Option<String>,
 }
 
 /// The `RemoteEndpoint`s a paired client should point its providers at,
@@ -101,6 +105,7 @@ pub fn paired_endpoints(paired: &PairedConnection, bearer: Option<String>) -> Pa
         tailscale: paired.tailscale.clone(),
         port,
         bearer: bearer.clone(),
+        tls_fingerprint: paired.tls_fingerprint.clone(),
     };
     PairedEndpoints {
         ollama: Some(endpoint(paired.ports.ollama)),
@@ -631,11 +636,20 @@ pub(crate) async fn remote_ai_capabilities(state: &AppState) -> AppResult<Remote
     fetch_remote_ai_capabilities(&paired, bearer.as_deref(), &eps, &config, &key_snapshot).await
 }
 
-fn build_no_redirect_ai_client() -> AppResult<reqwest::Client> {
-    reqwest::Client::builder()
+fn build_no_redirect_ai_client_for_tls(
+    tls_fingerprint: Option<&str>,
+) -> AppResult<reqwest::Client> {
+    let mut builder = reqwest::Client::builder()
         .connect_timeout(std::time::Duration::from_secs(3))
         .timeout(std::time::Duration::from_secs(10))
-        .redirect(reqwest::redirect::Policy::none())
+        .redirect(reqwest::redirect::Policy::none());
+    if let Some(fp) = tls_fingerprint.map(str::trim).filter(|s| !s.is_empty()) {
+        let tls_cfg = medical_core::tls_pin::build_pinned_client_config(fp).map_err(|e| {
+            AppError::ai_provider(format!("Invalid paired Office Server TLS pin: {e}"))
+        })?;
+        builder = builder.tls_backend_preconfigured(tls_cfg);
+    }
+    builder
         .build()
         .map_err(|e| AppError::ai_provider(format!("Cannot build AI capability client: {e}")))
 }
@@ -677,6 +691,7 @@ async fn resolve_control_base(
         tailscale: paired.tailscale.clone(),
         port: paired.ports.pairing,
         bearer: bearer.map(str::to_string),
+        tls_fingerprint: paired.tls_fingerprint.clone(),
     };
     medical_core::endpoint_policy::validate_endpoint_pair(
         control_ep.lan.as_deref(),
@@ -685,11 +700,12 @@ async fn resolve_control_base(
     )
     .map_err(|e| AppError::invalid_endpoint_for(e, err_field))?;
 
+    let use_tls = control_ep.use_tls();
     let base = control_ep.resolve_base_url().await.map_err(|probe| {
         let endpoint = probe
             .host
             .as_deref()
-            .map(|h| medical_core::types::http_url(h, control_ep.port))
+            .map(|h| medical_core::types::endpoint_url(h, control_ep.port, use_tls))
             .unwrap_or_else(|| format!("port {}", control_ep.port));
         AppError::EndpointOffline {
             service: ServiceKind::AiProvider,
@@ -716,7 +732,7 @@ async fn fetch_remote_ai_capabilities(
         provider_host_field(&config.ai_provider),
     )
     .await?;
-    let client = build_no_redirect_ai_client()?;
+    let client = build_no_redirect_ai_client_for_tls(paired.tls_fingerprint.as_deref())?;
     let bearer_clean = bearer.filter(|b| !b.is_empty());
 
     let mut req = client.get(format!("{base}/v1/ai/capabilities"));
@@ -866,11 +882,12 @@ async fn probe_legacy_proxy_models(
     host: &str,
     port: Option<u16>,
     bearer: Option<&str>,
+    use_tls: bool,
 ) -> LegacyProxyProbe {
     let Some(port) = port.and_then(nonzero_port) else {
         return LegacyProxyProbe::NotAdvertised;
     };
-    let endpoint = medical_core::types::http_url(host, port);
+    let endpoint = medical_core::types::endpoint_url(host, port, use_tls);
     let mut req = client.get(format!("{endpoint}/v1/models"));
     if let Some(token) = bearer {
         req = req.bearer_auth(token);
@@ -968,10 +985,11 @@ async fn legacy_ai_capabilities(
         }
     };
 
+    let use_tls = paired.tls_fingerprint.is_some();
     let (ollama_probe, lmstudio_probe, omlx_probe) = tokio::join!(
-        probe_legacy_proxy_models(client, winning_host, effective_ports[0], bearer),
-        probe_legacy_proxy_models(client, winning_host, effective_ports[1], bearer),
-        probe_legacy_proxy_models(client, winning_host, effective_ports[2], bearer),
+        probe_legacy_proxy_models(client, winning_host, effective_ports[0], bearer, use_tls),
+        probe_legacy_proxy_models(client, winning_host, effective_ports[1], bearer, use_tls),
+        probe_legacy_proxy_models(client, winning_host, effective_ports[2], bearer, use_tls),
     );
     let probes = [ollama_probe, lmstudio_probe, omlx_probe];
 
@@ -1216,7 +1234,7 @@ pub(crate) async fn use_paired_ai_provider_inner(
         provider_host_field(provider.as_str()),
     )
     .await?;
-    let client = build_no_redirect_ai_client()?;
+    let client = build_no_redirect_ai_client_for_tls(original.tls_fingerprint.as_deref())?;
     let ports_resp = client
         .get(format!("{base}/ports"))
         .bearer_auth(&token)
@@ -1463,6 +1481,7 @@ pub(crate) async fn test_paired_client_with(
             ..Default::default()
         },
         label: "office".into(),
+        tls_fingerprint: None,
     })
     .expect("persist pairing");
     if manual_key {
@@ -1614,6 +1633,7 @@ mod remote_stt_capabilities_tests {
                 ..Default::default()
             },
             label: "office".into(),
+            tls_fingerprint: None,
         }
     }
 
@@ -2125,6 +2145,7 @@ mod remote_ai_capabilities_tests {
             tailscale: tailscale.map(str::to_string),
             ports,
             label: "Clinic Mac".into(),
+            tls_fingerprint: None,
         })
         .expect("persist pairing");
         for slot in store_slots {
@@ -2815,6 +2836,7 @@ mod remote_ai_capabilities_tests {
                 ..Default::default()
             },
             label: "office".into(),
+            tls_fingerprint: None,
         })
         .unwrap();
         state.keys.store_key("stt_remote_api_key", BEARER).unwrap();
@@ -2847,5 +2869,92 @@ mod remote_ai_capabilities_tests {
             2,
             "unpair must invalidate pairing_cache and trigger a fresh metadata read"
         );
+    }
+}
+
+#[cfg(test)]
+mod chip_push_integration_tests {
+    use super::*;
+    use medical_db::condition_chips::ConditionChipsRepo;
+    use tauri::Manager as _;
+    use wiremock::matchers::{header, method, path};
+    use wiremock::{Mock, MockServer, ResponseTemplate};
+
+    struct ClearPairing;
+    impl Drop for ClearPairing {
+        fn drop(&mut self) {
+            test_unpair();
+        }
+    }
+
+    #[tokio::test]
+    async fn add_and_increment_commands_push_offline_tombstones() {
+        let _serial = test_app_data_guard().await;
+        let server = MockServer::start().await;
+        let (state, _strings) =
+            test_paired_client("127.0.0.1", None, server.address().port()).await;
+        let _clear = ClearPairing;
+        let mut paired = state.pairing_cache.load_paired_connection().await.unwrap();
+        paired.ports.vocab = Some(server.address().port());
+        pairing::persist_connection_metadata(&paired).unwrap();
+        {
+            let conn = state.db.conn().unwrap();
+            let mut cfg = medical_db::settings::SettingsRepo::load_config(&conn).unwrap();
+            cfg.sync_condition_chips = true;
+            medical_db::settings::SettingsRepo::save_config(&conn, &cfg).unwrap();
+            let now = chrono::Utc::now().to_rfc3339();
+            ConditionChipsRepo::add(&conn, "Deleted synthetic condition", &now).unwrap();
+            ConditionChipsRepo::remove_by_text(&conn, "Deleted synthetic condition", &now).unwrap();
+        }
+        let (requests, mut received) = tokio::sync::mpsc::unbounded_channel();
+        Mock::given(method("POST"))
+            .and(path("/v1/condition-chips/sync"))
+            .and(header("authorization", format!("Bearer {TEST_BEARER}")))
+            .respond_with(move |request: &wiremock::Request| {
+                requests.send(request.body.clone()).unwrap();
+                ResponseTemplate::new(200).set_body_json(serde_json::json!([]))
+            })
+            .expect(2)
+            .mount(&server)
+            .await;
+        let app = tauri::test::mock_app();
+        app.manage(state);
+        for increment in [false, true] {
+            if increment {
+                crate::commands::conditions::increment_condition_chip_use(
+                    app.state(),
+                    "Active synthetic condition".into(),
+                )
+                .await
+                .unwrap();
+            } else {
+                crate::commands::conditions::add_condition_chip(
+                    app.state(),
+                    "Active synthetic condition".into(),
+                )
+                .await
+                .unwrap();
+            }
+            let body = tokio::time::timeout(std::time::Duration::from_secs(3), received.recv())
+                .await
+                .unwrap()
+                .unwrap();
+            let chips: Vec<medical_core::types::condition_chip::ConditionChip> =
+                serde_json::from_slice(&body).unwrap();
+            assert!(
+                chips
+                    .iter()
+                    .any(|chip| chip.text == "Deleted synthetic condition"
+                        && chip.deleted_at.is_some()),
+                "each command must send the offline deletion alongside active chips"
+            );
+            assert!(
+                chips
+                    .iter()
+                    .any(|chip| chip.text == "Active synthetic condition"
+                        && chip.deleted_at.is_none())
+            );
+        }
+        server.verify().await;
     }
 }

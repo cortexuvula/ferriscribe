@@ -136,6 +136,31 @@ impl<R: tauri::Runtime> Clone for ApiState<R> {
     }
 }
 
+/// Lightweight cloneable notifier held on [`VocabApiHandle`] so server-local
+/// mutations (recordings, edits, condition chips, user dictionary) can
+/// broadcast SSE `changed` notifications to paired clients immediately after
+/// committing to SQLite.
+#[derive(Clone)]
+pub(crate) struct SharingChangeNotifier {
+    content_changed_tx: tokio::sync::broadcast::Sender<String>,
+    chips_changed_tx: tokio::sync::broadcast::Sender<()>,
+    dict_changed_tx: tokio::sync::broadcast::Sender<()>,
+}
+
+impl SharingChangeNotifier {
+    pub(crate) fn notify_content_changed(&self, recording_id: &str) {
+        let _ = self.content_changed_tx.send(recording_id.to_string());
+    }
+
+    pub(crate) fn notify_chips_changed(&self) {
+        let _ = self.chips_changed_tx.send(());
+    }
+
+    pub(crate) fn notify_dict_changed(&self) {
+        let _ = self.dict_changed_tx.send(());
+    }
+}
+
 /// A running vocab API server: the serve task plus the mobile
 /// job-registry event forwarders registered for it.
 ///
@@ -145,6 +170,8 @@ impl<R: tauri::Runtime> Clone for ApiState<R> {
 /// cycle adds two more).
 pub(crate) struct VocabApiHandle {
     pub(crate) server: tokio::task::JoinHandle<()>,
+    /// Broadcast handle for server-local mutations to wake paired SSE clients.
+    pub(crate) notifier: SharingChangeNotifier,
     /// Unlistens the event forwarders; self-contained (captures the app
     /// handle), so the stop path needs no `AppHandle` of its own.
     pub(crate) detach: Box<dyn FnOnce() + Send + Sync>,
@@ -182,6 +209,11 @@ pub async fn spawn_with_tls(
     let (chips_changed_tx, _) = tokio::sync::broadcast::channel::<()>(16);
     let (dict_changed_tx, _) = tokio::sync::broadcast::channel::<()>(16);
     let (content_changed_tx, _) = tokio::sync::broadcast::channel::<String>(32);
+    let notifier = SharingChangeNotifier {
+        content_changed_tx: content_changed_tx.clone(),
+        chips_changed_tx: chips_changed_tx.clone(),
+        dict_changed_tx: dict_changed_tx.clone(),
+    };
     let jobs = Arc::new(mobile::JobRegistry::new());
     let edit_coordinator = app_handle
         .try_state::<crate::state::AppState>()
@@ -191,6 +223,7 @@ pub async fn spawn_with_tls(
                 "mobile API requires the application edit coordinator".into(),
             )
         })?;
+    let edit_coordinator_for_hook = Arc::clone(&edit_coordinator);
     let state = ApiState {
         db,
         edit_coordinator,
@@ -211,16 +244,10 @@ pub async fn spawn_with_tls(
     // `state` is already the Wry flavor — clone for the sub-router.
     // `/v1/recordings/{id}/generate/{doc_type}` is a PHI route and gets the
     // exact same peer-IP -> bearer-auth -> body-limit stack as `phi_routes`.
-    let app = build_router(state.clone()).merge(
-        mobile::generate_route(state.clone())
-            .route_layer(DefaultBodyLimit::max(JSON_BODY_LIMIT_BYTES))
-            .route_layer(axum::middleware::from_fn_with_state(
-                state,
-                require_bearer_auth,
-            ))
-            .route_layer(axum::middleware::from_fn(
-                require_tailscale_or_loopback_peer,
-            )),
+    let app = attach_generate_route(
+        build_router(state.clone()),
+        state.clone(),
+        mobile::generate_route(state),
     );
 
     let addr: SocketAddr = format!("0.0.0.0:{port}")
@@ -239,10 +266,20 @@ pub async fn spawn_with_tls(
     // The ids ride in the returned handle so the stop path can unlisten
     // them.
     let forwarders = mobile::attach_event_forwarders(&app_handle, &jobs);
-    let detach: Box<dyn FnOnce() + Send + Sync> =
-        Box::new(move || mobile::detach_event_forwarders(&app_handle, forwarders));
+    let hook_notifier = notifier.clone();
+    edit_coordinator_for_hook.set_on_commit(Some(Arc::new(move |recording_id: &str| {
+        hook_notifier.notify_content_changed(recording_id);
+    })));
+    let detach: Box<dyn FnOnce() + Send + Sync> = Box::new(move || {
+        edit_coordinator_for_hook.set_on_commit(None);
+        mobile::detach_event_forwarders(&app_handle, forwarders);
+    });
     info!(port, tls = tls_enabled, "vocab API listening");
-    Ok(VocabApiHandle { server, detach })
+    Ok(VocabApiHandle {
+        server,
+        notifier,
+        detach,
+    })
 }
 
 /// Spawn `axum::serve` over `listener`, optionally terminating TLS when `tls`
@@ -615,6 +652,28 @@ pub(super) fn build_router<R: tauri::Runtime>(state: ApiState<R>) -> Router {
         ));
 
     lan_routes.merge(phi_routes).with_state(state)
+}
+
+/// Merge a `/v1/recordings/{id}/generate/{doc_type}` sub-router onto `router`
+/// with the exact PHI middleware stack (`DefaultBodyLimit` -> bearer auth ->
+/// Tailscale/loopback peer-IP gate). Shared between production `spawn_with_tls`
+/// and `TestApp` so route tests exercise the identical middleware chain.
+pub(super) fn attach_generate_route<R: tauri::Runtime>(
+    router: Router,
+    state: ApiState<R>,
+    generate_subrouter: Router,
+) -> Router {
+    router.merge(
+        generate_subrouter
+            .route_layer(DefaultBodyLimit::max(JSON_BODY_LIMIT_BYTES))
+            .route_layer(axum::middleware::from_fn_with_state(
+                state,
+                require_bearer_auth,
+            ))
+            .route_layer(axum::middleware::from_fn(
+                require_tailscale_or_loopback_peer,
+            )),
+    )
 }
 
 fn extract_bearer(headers: &HeaderMap) -> Option<String> {

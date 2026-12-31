@@ -1,4 +1,5 @@
 <script lang="ts">
+  import { invoke } from '@tauri-apps/api/core';
   import { settings } from '../../../stores/settings.svelte';
   import { syncConditionChips } from '../../../api/conditions';
 
@@ -24,6 +25,17 @@
         await syncConditionChips();
       } catch (err) {
         console.error('Initial condition chip sync failed:', err);
+      }
+      try {
+        await invoke('subscribe_condition_chips');
+      } catch (err) {
+        console.error('Failed to subscribe to condition chip events:', err);
+      }
+    } else {
+      try {
+        await invoke('subscribe_condition_chips');
+      } catch (err) {
+        console.error('Failed to unsubscribe from condition chip events:', err);
       }
     }
   }

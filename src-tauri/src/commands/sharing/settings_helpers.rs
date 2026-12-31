@@ -142,6 +142,7 @@ mod tests {
             tailscale: None,
             label: "synthetic".into(),
             ports: ports(None),
+            tls_fingerprint: None,
         };
         let mut next = old.ports.clone();
         next.whisper = 8082;

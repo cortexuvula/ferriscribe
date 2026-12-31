@@ -1,6 +1,7 @@
 <script lang="ts">
   import SharingModes, { type Mode } from './sharing/SharingModes.svelte';
   import ConditionChipSync from './sharing/ConditionChipSync.svelte';
+  import UserDictionarySync from './sharing/UserDictionarySync.svelte';
   import ContentSync from './sharing/ContentSync.svelte';
   import ServerWizard from './sharing/ServerWizard.svelte';
   import ServerStatus from './sharing/ServerStatus.svelte';
@@ -8,7 +9,7 @@
 
   // SharingModes owns the canonical mode/sharingOn/pairedTo state and its
   // refresh() re-derivation; the orchestrator mirrors the values it needs to
-  // route ServerWizard/ServerStatus/ClientPair and to gate ConditionChipSync.
+  // route ServerWizard/ServerStatus/ClientPair and to gate sync toggles.
   let mode = $state<Mode>('off');
   let sharingOn = $state(false);
   let pairedTo = $state<string | null>(null);
@@ -33,6 +34,8 @@
 
   <ConditionChipSync visible={sharingOn || !!pairedTo} />
 
+  <UserDictionarySync visible={sharingOn || !!pairedTo} />
+
   <ContentSync visible={sharingOn || !!pairedTo} isServer={mode === 'server'} />
 
   {#if mode === 'server' && !sharingOn}
@@ -40,7 +43,7 @@
   {:else if mode === 'server' && sharingOn}
     <ServerStatus onstopped={() => sharingModes.refresh()} />
   {:else if mode === 'client'}
-    <ClientPair />
+    <ClientPair onStatusChange={() => sharingModes.refresh()} />
   {/if}
 </div>
 

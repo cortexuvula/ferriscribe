@@ -268,6 +268,8 @@ pub async fn delete_recording(state: tauri::State<'_, AppState>, id: String) -> 
         std::slice::from_ref(&id),
     );
 
+    state.notify_content_changed(&id);
+
     // Best-effort content sync push of the tombstone. Resolve the sync target
     // (owned PairedConnection + bearer + client) and the db clone here, then
     // move them into a fire-and-forget task — `tauri::State` is a borrow and
@@ -361,6 +363,8 @@ pub async fn restore_recording(state: tauri::State<'_, AppState>, id: String) ->
     .await
     .map_err(join_err)??;
 
+    state.notify_content_changed(&id);
+
     // Revive push — same fire-and-forget shape as the delete push; the
     // row now carries deleted_at = NULL, which is the revive marker.
     let parts = crate::commands::content_sync::content_sync_target(&state).await;
@@ -404,6 +408,9 @@ pub async fn restore_recordings(
 
     let count = restored.len() as u32;
     let id_strs: Vec<String> = restored.iter().map(|i| i.to_string()).collect();
+    if !id_strs.is_empty() {
+        state.notify_content_changed("*");
+    }
     let parts = crate::commands::content_sync::content_sync_target(&state).await;
     spawn_recordings_push(parts, state.db.clone(), id_strs.clone());
     tracing::info!(count, "restored recordings from Trash (batch undo)");
@@ -619,6 +626,9 @@ pub async fn purge_trash_now(
         cleanup_blocked = outcome.cleanup_blocked,
         "Purge Now: manual Trash purge completed"
     );
+    if !purged_ids.is_empty() {
+        state.notify_content_changed("*");
+    }
     Ok(TrashPurgeResult {
         purged: purged_ids.len() as u32,
         protected: outcome.protected.len() as u32,
@@ -674,6 +684,9 @@ pub async fn delete_all_recordings(
 
     let count = ids.len() as u32;
     let id_strs: Vec<String> = ids.iter().map(|i| i.to_string()).collect();
+    if !id_strs.is_empty() {
+        state.notify_content_changed("*");
+    }
     // #9.11: cancel any active pipelines/generations for the trashed recordings.
     cancel_active_work_for_recordings(&state.pipeline_cancels, &state.generation_locks, &id_strs);
     spawn_recordings_push(parts, state.db.clone(), id_strs.clone());
@@ -767,6 +780,9 @@ pub async fn restore_all_trashed(state: tauri::State<'_, AppState>) -> AppResult
 
     let count = restored.len() as u32;
     let id_strs: Vec<String> = restored.iter().map(|i| i.to_string()).collect();
+    if !id_strs.is_empty() {
+        state.notify_content_changed("*");
+    }
     let parts = crate::commands::content_sync::content_sync_target(&state).await;
     spawn_recordings_push(parts, state.db.clone(), id_strs.clone());
     tracing::info!(count, "restored all recordings from Trash");
@@ -839,6 +855,9 @@ pub async fn restore_recordings_deleted_between(
 
     let count = restored.len() as u32;
     let id_strs: Vec<String> = restored.iter().map(|i| i.to_string()).collect();
+    if !id_strs.is_empty() {
+        state.notify_content_changed("*");
+    }
     let parts = crate::commands::content_sync::content_sync_target(&state).await;
     spawn_recordings_push(parts, state.db.clone(), id_strs.clone());
     tracing::info!(count, "restored recordings from Trash by deletion date");
@@ -903,6 +922,9 @@ pub async fn delete_recordings_created_between(
 
     let count = ids.len() as u32;
     let id_strs: Vec<String> = ids.iter().map(|i| i.to_string()).collect();
+    if !id_strs.is_empty() {
+        state.notify_content_changed("*");
+    }
     // #9.11: cancel any active pipelines/generations for the trashed recordings.
     cancel_active_work_for_recordings(&state.pipeline_cancels, &state.generation_locks, &id_strs);
     spawn_recordings_push(parts, state.db.clone(), id_strs.clone());
@@ -931,9 +953,12 @@ pub async fn import_audio_file(
     // The whole import — dir resolution (settings read), file copy or
     // in-process decode/convert, WAV parse, and at-rest encryption — is
     // blocking and can take seconds on a large file.
-    tokio::task::spawn_blocking(move || import_audio_file_inner(&db, &data_dir, &file_path))
-        .await
-        .map_err(join_err)?
+    let id =
+        tokio::task::spawn_blocking(move || import_audio_file_inner(&db, &data_dir, &file_path))
+            .await
+            .map_err(join_err)??;
+    state.notify_content_changed(&id);
+    Ok(id)
 }
 
 /// Best-effort cleanup of a partial import destination: the copy/convert

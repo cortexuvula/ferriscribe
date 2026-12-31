@@ -316,6 +316,90 @@ pub struct PurgedRef {
 /// All methods take a `&Connection` as the first argument.
 pub struct ContentSyncRepo;
 
+/// Outcome of applying incoming `PurgedRef` entries inside a transaction.
+///
+/// Tracks BOTH newly tombstoned recording rows AND purge-ledger insertions or
+/// timestamp advances (which can occur for absent or already-tombstoned rows
+/// and must still propagate to other paired peers).
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct PurgeApplyOutcome {
+    pub tombstoned_recording_ids: Vec<String>,
+    pub ledger_changed_count: usize,
+}
+
+impl PurgeApplyOutcome {
+    /// True when either at least one local recording was newly tombstoned or
+    /// at least one `purged_recordings` ledger entry was inserted or advanced.
+    pub fn any_changed(&self) -> bool {
+        !self.tombstoned_recording_ids.is_empty() || self.ledger_changed_count > 0
+    }
+}
+
+/// Validate a batch of incoming `SyncRecording` payloads before opening any
+/// write transaction (bounded counts, sizes, UUIDs, and timestamps).
+fn validate_merge_incoming_batch(remotes: &[SyncRecording]) -> DbResult<()> {
+    const MAX_SYNC_BATCH_RECORDINGS: usize = 500;
+    const MAX_SYNC_FIELDS_PER_RECORDING: usize = 32;
+    const MAX_SYNC_FIELD_VALUE_BYTES: usize = 4 * 1024 * 1024;
+    if remotes.len() > MAX_SYNC_BATCH_RECORDINGS {
+        return Err(DbError::Constraint(format!(
+            "sync batch exceeds maximum recording count ({MAX_SYNC_BATCH_RECORDINGS})"
+        )));
+    }
+    for remote in remotes {
+        if let Err(e) = uuid::Uuid::parse_str(&remote.id) {
+            return Err(DbError::UuidParse(
+                e.to_string(),
+                "SyncRecording.id".to_string(),
+            ));
+        }
+        if remote.fields.len() > MAX_SYNC_FIELDS_PER_RECORDING {
+            return Err(DbError::Constraint(format!(
+                "sync recording exceeds maximum field count ({MAX_SYNC_FIELDS_PER_RECORDING})"
+            )));
+        }
+        validate_sync_timestamp(&remote.created_at, "created_at")?;
+        validate_sync_timestamp(&remote.updated_at, "updated_at")?;
+        if let Some(del) = remote.deleted_at.as_deref() {
+            validate_sync_timestamp(del, "deleted_at")?;
+        }
+        for fv in remote.fields.values() {
+            validate_sync_timestamp(&fv.updated_at, "field.updated_at")?;
+            let approx_bytes = match &fv.value {
+                serde_json::Value::String(s) => s.len(),
+                other => other.to_string().len(),
+            };
+            if approx_bytes > MAX_SYNC_FIELD_VALUE_BYTES {
+                return Err(DbError::Constraint(format!(
+                    "sync field value exceeds maximum size ({MAX_SYNC_FIELD_VALUE_BYTES} bytes)"
+                )));
+            }
+        }
+    }
+    Ok(())
+}
+
+/// Validate a batch of incoming `PurgedRef` notifications before opening any
+/// write transaction.
+fn validate_purged_refs_batch(purged: &[PurgedRef]) -> DbResult<()> {
+    const MAX_PURGED_REFS_BATCH: usize = 500;
+    if purged.len() > MAX_PURGED_REFS_BATCH {
+        return Err(DbError::Constraint(format!(
+            "purged refs batch exceeds maximum count ({MAX_PURGED_REFS_BATCH})"
+        )));
+    }
+    for p in purged {
+        if let Err(e) = uuid::Uuid::parse_str(&p.id) {
+            return Err(DbError::UuidParse(
+                e.to_string(),
+                "PurgedRef.id".to_string(),
+            ));
+        }
+        validate_sync_timestamp(&p.purged_at, "purged_at")?;
+    }
+    Ok(())
+}
+
 impl ContentSyncRepo {
     /// Insert or update a single field-revision row.
     ///
@@ -870,50 +954,62 @@ impl ContentSyncRepo {
     /// Returns the list of conflicts (local won) and the IDs of recordings
     /// whose local data changed.
     pub fn merge_incoming(conn: &Connection, remotes: &[SyncRecording]) -> DbResult<MergeResult> {
-        let mut conflicts: Vec<MergeConflict> = Vec::new();
-        let mut changed: Vec<String> = Vec::new();
-
-        // Bounded payload validation BEFORE opening any write transaction or
-        // cloning field maps (Finding #41 & #36): reject oversized batches,
-        // wide field maps, oversized field values, and malformed timestamps.
-        const MAX_SYNC_BATCH_RECORDINGS: usize = 500;
-        const MAX_SYNC_FIELDS_PER_RECORDING: usize = 32;
-        const MAX_SYNC_FIELD_VALUE_BYTES: usize = 4 * 1024 * 1024;
-        if remotes.len() > MAX_SYNC_BATCH_RECORDINGS {
-            return Err(DbError::Constraint(format!(
-                "sync batch exceeds maximum recording count ({MAX_SYNC_BATCH_RECORDINGS})"
-            )));
-        }
-        for remote in remotes {
-            if remote.fields.len() > MAX_SYNC_FIELDS_PER_RECORDING {
-                return Err(DbError::Constraint(format!(
-                    "sync recording exceeds maximum field count ({MAX_SYNC_FIELDS_PER_RECORDING})"
-                )));
-            }
-            validate_sync_timestamp(&remote.created_at, "created_at")?;
-            validate_sync_timestamp(&remote.updated_at, "updated_at")?;
-            if let Some(del) = remote.deleted_at.as_deref() {
-                validate_sync_timestamp(del, "deleted_at")?;
-            }
-            for fv in remote.fields.values() {
-                validate_sync_timestamp(&fv.updated_at, "field.updated_at")?;
-                let approx_bytes = match &fv.value {
-                    serde_json::Value::String(s) => s.len(),
-                    other => other.to_string().len(),
-                };
-                if approx_bytes > MAX_SYNC_FIELD_VALUE_BYTES {
-                    return Err(DbError::Constraint(format!(
-                        "sync field value exceeds maximum size ({MAX_SYNC_FIELD_VALUE_BYTES} bytes)"
-                    )));
-                }
-            }
-        }
+        validate_merge_incoming_batch(remotes)?;
 
         // Whole batch inside one IMMEDIATE transaction: acquires the WAL write
         // lock up front (avoiding `SQLITE_BUSY_SNAPSHOT` on read-then-write
         // upgrades) and rolls back all writes on any error.
         let tx = crate::unchecked_transaction_immediate(conn)?;
-        let conn: &Connection = &tx;
+        let result = Self::merge_incoming_in_tx(&tx, remotes)?;
+        tx.commit()?;
+
+        tracing::info!(
+            remote_count = remotes.len(),
+            conflict_count = result.conflicts.len(),
+            changed_count = result.changed_recording_ids.len(),
+            "sync merge complete"
+        );
+
+        Ok(result)
+    }
+
+    /// Atomically merge incoming recordings AND apply incoming purge
+    /// notifications inside ONE `BEGIN IMMEDIATE` transaction. Both batches
+    /// are validated up front; any failure in either step rolls back the
+    /// entire commit.
+    pub fn merge_incoming_and_apply_purged_refs(
+        conn: &Connection,
+        remotes: &[SyncRecording],
+        purged: &[PurgedRef],
+    ) -> DbResult<(MergeResult, PurgeApplyOutcome)> {
+        validate_merge_incoming_batch(remotes)?;
+        validate_purged_refs_batch(purged)?;
+
+        let tx = crate::unchecked_transaction_immediate(conn)?;
+        let merge_result = Self::merge_incoming_in_tx(&tx, remotes)?;
+        let purge_outcome = Self::apply_purged_refs_in_tx(&tx, purged)?;
+        tx.commit()?;
+
+        tracing::info!(
+            remote_count = remotes.len(),
+            purged_count = purged.len(),
+            conflict_count = merge_result.conflicts.len(),
+            changed_count = merge_result.changed_recording_ids.len(),
+            tombstoned_count = purge_outcome.tombstoned_recording_ids.len(),
+            ledger_changed_count = purge_outcome.ledger_changed_count,
+            "sync merge+purge complete"
+        );
+
+        Ok((merge_result, purge_outcome))
+    }
+
+    /// Transaction-free core of [`Self::merge_incoming`]. Caller must hold an
+    /// active `IMMEDIATE` transaction and have validated `remotes` via
+    /// [`validate_merge_incoming_batch`].
+    fn merge_incoming_in_tx(conn: &Connection, remotes: &[SyncRecording]) -> DbResult<MergeResult> {
+        let mut conflicts: Vec<MergeConflict> = Vec::new();
+        let mut changed: Vec<String> = Vec::new();
+
         for remote in remotes {
             let id_str = &remote.id;
             let id = match uuid::Uuid::parse_str(id_str) {
@@ -1216,15 +1312,6 @@ impl ContentSyncRepo {
             }
         }
 
-        tx.commit()?;
-
-        tracing::info!(
-            remote_count = remotes.len(),
-            conflict_count = conflicts.len(),
-            changed_count = changed.len(),
-            "sync merge complete"
-        );
-
         Ok(MergeResult {
             conflicts,
             changed_recording_ids: changed,
@@ -1321,6 +1408,17 @@ impl ContentSyncRepo {
                 return Ok(false);
             }
         };
+
+        // Guard non-nullable JSON columns (`tags`, `metadata`) against explicit
+        // `Value::Null` clears; nullable text columns allow `Value::Null` to
+        // propagate field clears via LWW.
+        if matches!(column, "tags" | "metadata") && value.is_null() {
+            tracing::warn!(
+                field = column,
+                "sync: apply_field received null for non-nullable JSON field, skipping"
+            );
+            return Ok(false);
+        }
 
         // Validate processing_status before writing — a malformed or NULL wire
         // value would either silently downgrade a Completed recording to Pending
@@ -1600,7 +1698,11 @@ impl ContentSyncRepo {
     /// Record a received `PurgedRef` into the local `purged_recordings`
     /// ledger inside an active transaction, keeping the newer timestamp on
     /// conflict (idempotent — avoids sync ping-pong loops).
-    fn record_purged_ref_in_tx(conn: &Connection, id: &str, purged_at: &str) -> DbResult<()> {
+    ///
+    /// Returns `Ok(true)` when a new ledger row was inserted or an existing
+    /// row's `purged_at` strictly advanced; `Ok(false)` on identical or older
+    /// replay.
+    fn record_purged_ref_in_tx(conn: &Connection, id: &str, purged_at: &str) -> DbResult<bool> {
         let existing: Option<String> = conn
             .query_row(
                 "SELECT purged_at FROM purged_recordings WHERE id = ?1",
@@ -1614,16 +1716,17 @@ impl ContentSyncRepo {
                     "INSERT INTO purged_recordings (id, purged_at) VALUES (?1, ?2)",
                     params![id, purged_at],
                 )?;
+                Ok(true)
             }
             Some(cur) if cmp_lww_timestamps(purged_at, &cur) == std::cmp::Ordering::Greater => {
                 conn.execute(
                     "UPDATE purged_recordings SET purged_at = ?2 WHERE id = ?1",
                     params![id, purged_at],
                 )?;
+                Ok(true)
             }
-            Some(_) => {}
+            Some(_) => Ok(false),
         }
-        Ok(())
     }
 
     /// Apply purge notifications from a peer (pull response OR client push)
@@ -1642,26 +1745,21 @@ impl ContentSyncRepo {
         if purged.is_empty() {
             return Ok(());
         }
-        // Validate batch size, UUIDs, and timestamps BEFORE opening any write
-        // transaction (mirrors `merge_incoming`), so malformed `purged_at` can
-        // never corrupt `updated_at` and break `julianday(updated_at)` /
-        // `changed_since` delta propagation.
-        const MAX_PURGED_REFS_BATCH: usize = 500;
-        if purged.len() > MAX_PURGED_REFS_BATCH {
-            return Err(DbError::Constraint(format!(
-                "purged refs batch exceeds maximum count ({MAX_PURGED_REFS_BATCH})"
-            )));
-        }
-        for p in purged {
-            if let Err(e) = uuid::Uuid::parse_str(&p.id) {
-                return Err(DbError::UuidParse(
-                    e.to_string(),
-                    "PurgedRef.id".to_string(),
-                ));
-            }
-            validate_sync_timestamp(&p.purged_at, "purged_at")?;
-        }
+        validate_purged_refs_batch(purged)?;
         let tx = crate::unchecked_transaction_immediate(conn)?;
+        let _ = Self::apply_purged_refs_in_tx(&tx, purged)?;
+        tx.commit()?;
+        Ok(())
+    }
+
+    /// Transaction-free core of [`Self::apply_purged_refs`]. Caller must hold
+    /// an active `IMMEDIATE` transaction and have validated `purged` via
+    /// [`validate_purged_refs_batch`].
+    fn apply_purged_refs_in_tx(
+        tx: &Connection,
+        purged: &[PurgedRef],
+    ) -> DbResult<PurgeApplyOutcome> {
+        let mut outcome = PurgeApplyOutcome::default();
         for p in purged {
             let local_row: Option<(Option<String>, Option<String>)> = tx
                 .query_row(
@@ -1684,8 +1782,11 @@ impl ContentSyncRepo {
                         );
                         continue;
                     }
-                    Self::sync_tombstone_in_tx(&tx, &p.id, &p.purged_at)?;
-                    Self::record_purged_ref_in_tx(&tx, &p.id, &p.purged_at)?;
+                    Self::sync_tombstone_in_tx(tx, &p.id, &p.purged_at)?;
+                    outcome.tombstoned_recording_ids.push(p.id.clone());
+                    if Self::record_purged_ref_in_tx(tx, &p.id, &p.purged_at)? {
+                        outcome.ledger_changed_count += 1;
+                    }
                     tracing::info!(
                         recording_id = %p.id,
                         "sync: tombstoned local copy of purged recording"
@@ -1696,12 +1797,13 @@ impl ContentSyncRepo {
                     // unseen locally (not inserted into `recordings`): record
                     // in `purged_recordings` so stale copies cannot resurrect
                     // it later and the purge propagates to other peers.
-                    Self::record_purged_ref_in_tx(&tx, &p.id, &p.purged_at)?;
+                    if Self::record_purged_ref_in_tx(tx, &p.id, &p.purged_at)? {
+                        outcome.ledger_changed_count += 1;
+                    }
                 }
             }
         }
-        tx.commit()?;
-        Ok(())
+        Ok(outcome)
     }
 
     /// Revive a tombstoned local row from a sync peer's newer restore, with
@@ -3170,5 +3272,181 @@ mod sync_tombstone_tests {
         let still_live = RecordingsRepo::get_by_id_active(&conn, &live.id)
             .expect("live recording must not be tombstoned by rejected batches");
         assert_eq!(still_live.id, live.id);
+    }
+
+    #[test]
+    fn merge_incoming_and_apply_purged_refs_rolls_back_atomically_and_tracks_ledger_changes() {
+        let db = Database::open_in_memory().expect("db");
+        let conn = db.conn().expect("conn");
+
+        let new_rec_id = uuid::Uuid::new_v4();
+        let incoming = vec![SyncRecording {
+            id: new_rec_id.to_string(),
+            filename: "atomic.wav".into(),
+            duration_seconds: Some(10.0),
+            created_at: "2026-07-01T10:00:00Z".into(),
+            updated_at: "2026-07-01T10:00:00Z".into(),
+            deleted_at: None,
+            patient_name: None,
+            file_size_bytes: None,
+            stt_provider: None,
+            ai_provider: None,
+            audio: None,
+            fields: HashMap::from([(
+                "soap_note".to_string(),
+                SyncFieldValue {
+                    value: serde_json::json!("Atomic SOAP"),
+                    updated_at: "2026-07-01T10:00:00Z".into(),
+                    origin_device: Some("dev-a".into()),
+                },
+            )]),
+        }];
+
+        // 1. Mid-transaction purge failure (SQLite trigger aborting INSERT into
+        //    purged_recordings AFTER merge_incoming_in_tx already inserted `new_rec_id`)
+        //    must roll back the entire merge + purge atomically.
+        let absent_purge_id = uuid::Uuid::new_v4().to_string();
+        conn.execute_batch(
+            "CREATE TRIGGER fail_purge_ledger_insert
+             BEFORE INSERT ON purged_recordings
+             BEGIN
+                 SELECT RAISE(ABORT, 'simulated purge ledger failure');
+             END;",
+        )
+        .unwrap();
+        let err = ContentSyncRepo::merge_incoming_and_apply_purged_refs(
+            &conn,
+            &incoming,
+            &[PurgedRef {
+                id: absent_purge_id.clone(),
+                purged_at: "2026-07-01T11:00:00Z".into(),
+            }],
+        )
+        .expect_err("purge failure must abort the combined transaction");
+        assert!(matches!(err, DbError::Sqlite(_)));
+        assert!(
+            RecordingsRepo::get_by_id(&conn, &new_rec_id).is_err(),
+            "merged recording must be rolled back when purge phase fails in the same tx"
+        );
+        conn.execute_batch("DROP TRIGGER fail_purge_ledger_insert")
+            .unwrap();
+
+        // 2. First purge-ledger delivery for an unseen recording reports ledger_changed_count=1.
+        let (_, outcome1) = ContentSyncRepo::merge_incoming_and_apply_purged_refs(
+            &conn,
+            &[],
+            &[PurgedRef {
+                id: absent_purge_id.clone(),
+                purged_at: "2026-07-01T11:00:00Z".into(),
+            }],
+        )
+        .unwrap();
+        assert!(outcome1.tombstoned_recording_ids.is_empty());
+        assert_eq!(outcome1.ledger_changed_count, 1);
+        assert!(outcome1.any_changed());
+
+        // 3. Identical replay reports ledger_changed_count=0 (no-op).
+        let (_, outcome2) = ContentSyncRepo::merge_incoming_and_apply_purged_refs(
+            &conn,
+            &[],
+            &[PurgedRef {
+                id: absent_purge_id.clone(),
+                purged_at: "2026-07-01T11:00:00Z".into(),
+            }],
+        )
+        .unwrap();
+        assert_eq!(outcome2.ledger_changed_count, 0);
+        assert!(!outcome2.any_changed());
+
+        // 4. Strictly newer purged_at advances the ledger and reports ledger_changed_count=1.
+        let (_, outcome3) = ContentSyncRepo::merge_incoming_and_apply_purged_refs(
+            &conn,
+            &[],
+            &[PurgedRef {
+                id: absent_purge_id,
+                purged_at: "2026-07-01T12:00:00Z".into(),
+            }],
+        )
+        .unwrap();
+        assert_eq!(outcome3.ledger_changed_count, 1);
+        assert!(outcome3.any_changed());
+    }
+
+    #[test]
+    fn apply_field_allows_null_clear_on_text_and_rejects_null_on_json_columns() {
+        let db = Database::open_in_memory().expect("db");
+        let conn = db.conn().expect("conn");
+
+        let mut rec = Recording::new("clear.wav", std::path::PathBuf::new());
+        rec.soap_note = Some("Initial SOAP".into());
+        rec.tags = vec!["cardio".into()];
+        rec.metadata = serde_json::json!({"context": "keep"});
+        RecordingsRepo::insert(&conn, &rec).unwrap();
+        ContentSyncRepo::upsert_revision(
+            &conn,
+            &rec.id,
+            "soap_note",
+            "2026-07-01T10:00:00Z",
+            Some("dev-a"),
+        )
+        .unwrap();
+
+        let clear_push = vec![SyncRecording {
+            id: rec.id.to_string(),
+            filename: rec.filename.clone(),
+            duration_seconds: None,
+            created_at: rec.created_at.to_rfc3339(),
+            updated_at: "2026-07-01T11:00:00Z".into(),
+            deleted_at: None,
+            patient_name: None,
+            file_size_bytes: None,
+            stt_provider: None,
+            ai_provider: None,
+            audio: None,
+            fields: HashMap::from([
+                (
+                    "soap_note".to_string(),
+                    SyncFieldValue {
+                        value: serde_json::Value::Null,
+                        updated_at: "2026-07-01T11:00:00Z".into(),
+                        origin_device: Some("dev-b".into()),
+                    },
+                ),
+                (
+                    "tags".to_string(),
+                    SyncFieldValue {
+                        value: serde_json::Value::Null,
+                        updated_at: "2026-07-01T11:00:00Z".into(),
+                        origin_device: Some("dev-b".into()),
+                    },
+                ),
+                (
+                    "metadata".to_string(),
+                    SyncFieldValue {
+                        value: serde_json::Value::Null,
+                        updated_at: "2026-07-01T11:00:00Z".into(),
+                        origin_device: Some("dev-b".into()),
+                    },
+                ),
+            ]),
+        }];
+
+        let res = ContentSyncRepo::merge_incoming(&conn, &clear_push).unwrap();
+        assert_eq!(res.changed_recording_ids, vec![rec.id.to_string()]);
+        let after = RecordingsRepo::get_by_id(&conn, &rec.id).unwrap();
+        assert_eq!(
+            after.soap_note, None,
+            "nullable text column must clear on winning Value::Null"
+        );
+        assert_eq!(
+            after.tags,
+            vec!["cardio".to_string()],
+            "non-nullable JSON tags must ignore Value::Null"
+        );
+        assert_eq!(
+            after.metadata,
+            serde_json::json!({"context": "keep"}),
+            "non-nullable JSON metadata must ignore Value::Null"
+        );
     }
 }

@@ -3,7 +3,7 @@
 use std::time::{Duration, Instant};
 
 use medical_core::error::{AppError, AppResult, ServiceKind};
-use medical_core::types::{RemoteEndpoint, http_url};
+use medical_core::types::{RemoteEndpoint, endpoint_url};
 
 const CACHE_TTL: Duration = Duration::from_secs(30);
 
@@ -52,15 +52,20 @@ pub async fn current_base_url(
             Err(probe) => {
                 // Prefer the host the failing probe actually targeted;
                 // fall back to LAN → Tailscale → "(unresolved)".
+                let use_tls = ep.use_tls();
                 let endpoint = probe
                     .host
                     .as_deref()
-                    .map(|h| http_url(h, ep.port))
+                    .map(|h| endpoint_url(h, ep.port, use_tls))
                     .or_else(|| {
                         ep.lan
                             .as_deref()
-                            .map(|h| http_url(h, ep.port))
-                            .or_else(|| ep.tailscale.as_deref().map(|h| http_url(h, ep.port)))
+                            .map(|h| endpoint_url(h, ep.port, use_tls))
+                            .or_else(|| {
+                                ep.tailscale
+                                    .as_deref()
+                                    .map(|h| endpoint_url(h, ep.port, use_tls))
+                            })
                     })
                     .unwrap_or_else(|| "(unresolved)".into());
 
@@ -102,6 +107,7 @@ mod tests {
             tailscale: None,
             port: 8080,
             bearer: None,
+            tls_fingerprint: None,
         });
 
         let result = current_base_url(&endpoint, "http://fallback.com:8080", &mut cache).await;
@@ -121,6 +127,7 @@ mod tests {
             tailscale: None,
             port,
             bearer: None,
+            tls_fingerprint: None,
         });
 
         // Pre-populate cache with expired entry pointing to different URL
@@ -168,6 +175,7 @@ mod tests {
             tailscale: None,
             port,
             bearer: None,
+            tls_fingerprint: None,
         });
 
         let mut cache = None;
@@ -223,6 +231,7 @@ mod tests {
                 tailscale: None,
                 port,
                 bearer: None,
+                tls_fingerprint: None,
             });
             let mut cache = None;
             let (endpoint_str, reason) = expect_offline(
@@ -240,6 +249,7 @@ mod tests {
                 tailscale: None,
                 port: 8080,
                 bearer: None,
+                tls_fingerprint: None,
             });
             let mut cache = None;
             let (endpoint_str, reason) = expect_offline(
@@ -257,6 +267,7 @@ mod tests {
                 tailscale: None,
                 port: 19999,
                 bearer: None,
+                tls_fingerprint: None,
             });
             let mut cache = None;
             let (_, reason) = expect_offline(

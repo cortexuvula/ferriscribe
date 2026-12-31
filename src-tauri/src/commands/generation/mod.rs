@@ -190,7 +190,12 @@ pub(super) fn emit_outcome_progress(
     recording_id: &str,
     outcome: &GenerationOutcome,
 ) {
-    use tauri::Emitter;
+    use tauri::{Emitter, Manager};
+    if outcome.is_applied()
+        && let Some(state) = app.try_state::<crate::state::AppState>()
+    {
+        state.notify_content_changed(recording_id);
+    }
     let status = match outcome.outcome.as_str() {
         "applied" => crate::job_stages::COMPLETED,
         "draft_retained" => crate::job_stages::DRAFT_RETAINED,

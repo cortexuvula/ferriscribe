@@ -44,6 +44,10 @@ pub struct DiscoveredServer {
     pub ports: ServerPorts,
     /// Crate version string from the mDNS TXT record.
     pub version: String,
+    /// Optional pinned TLS leaf-certificate SHA-256 DER fingerprint
+    /// (`"sha256:<64-lowercase-hex>"`) advertised in mDNS TXT (`tf`) or `/info`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub tls_fingerprint: Option<String>,
 }
 
 /// Service ports advertised by a FerriScribe server.
@@ -81,6 +85,9 @@ pub struct MdnsAdvertiser {
     /// Cached Tailscale DNS name so `update_ports` can preserve it across
     /// re-registrations without the caller having to pass it each time.
     tailscale: Option<String>,
+    /// Cached Office Server TLS leaf-certificate fingerprint (`tf` TXT record)
+    /// preserved across `update_ports` re-registrations.
+    tls_fingerprint: Option<String>,
     /// Tracks whether `shutdown_inner` has already run so explicit `stop()`
     /// followed by `Drop` does not double-unregister or double-shutdown.
     stopped: bool,
@@ -91,6 +98,7 @@ fn build_service_info(
     ports: &ServerPorts,
     version: &str,
     tailscale: Option<&str>,
+    tls_fingerprint: Option<&str>,
 ) -> crate::Result<ServiceInfo> {
     let host = hostname::get()
         .map(|h| h.to_string_lossy().to_string())
@@ -122,6 +130,9 @@ fn build_service_info(
     if let Some(ts) = tailscale {
         props.insert("tailscale".into(), ts.to_string());
     }
+    if let Some(tf) = tls_fingerprint.and_then(|raw| crate::tls::normalize_fingerprint(raw).ok()) {
+        props.insert("tf".into(), tf);
+    }
     props.insert("version".into(), version.to_string());
     let advertise_port = ports.pairing.unwrap_or(11436);
     ServiceInfo::new(
@@ -151,9 +162,29 @@ impl MdnsAdvertiser {
         version: &str,
         tailscale: Option<&str>,
     ) -> crate::Result<Self> {
+        Self::start_with_tls(instance_name, ports, version, tailscale, None)
+    }
+
+    /// Start advertising a FerriScribe server on the local network with an
+    /// optional pinned TLS leaf-certificate fingerprint (`tf` TXT property).
+    pub fn start_with_tls(
+        instance_name: &str,
+        ports: &ServerPorts,
+        version: &str,
+        tailscale: Option<&str>,
+        tls_fingerprint: Option<&str>,
+    ) -> crate::Result<Self> {
+        let normalized_tf =
+            tls_fingerprint.and_then(|raw| crate::tls::normalize_fingerprint(raw).ok());
         // Build ServiceInfo before starting the daemon thread so validation
         // errors never spawn and leak an mdns-sd background thread.
-        let info = build_service_info(instance_name, ports, version, tailscale)?;
+        let info = build_service_info(
+            instance_name,
+            ports,
+            version,
+            tailscale,
+            normalized_tf.as_deref(),
+        )?;
         let daemon = ServiceDaemon::new().map_err(|e| crate::SharingError::Mdns(e.to_string()))?;
         if let Err(e) = daemon.register(info) {
             let _ = daemon.shutdown();
@@ -165,6 +196,7 @@ impl MdnsAdvertiser {
             instance_name: instance_name.to_string(),
             version: version.to_string(),
             tailscale: tailscale.map(|s| s.to_string()),
+            tls_fingerprint: normalized_tf,
             stopped: false,
         })
     }
@@ -185,6 +217,7 @@ impl MdnsAdvertiser {
             ports,
             &self.version,
             effective_tailscale,
+            self.tls_fingerprint.as_deref(),
         ) {
             Ok(i) => i,
             Err(e) => {
@@ -221,6 +254,10 @@ impl Drop for MdnsAdvertiser {
     fn drop(&mut self) {
         self.shutdown_inner();
     }
+}
+
+fn discovered_tls_fingerprint(raw: Option<&str>) -> Result<Option<String>, crate::tls::TlsError> {
+    raw.map(crate::tls::normalize_fingerprint).transpose()
 }
 
 /// Browse for FerriScribe servers on the local network.
@@ -265,6 +302,11 @@ pub fn browse(timeout: Duration) -> crate::Result<mpsc::Receiver<DiscoveredServe
                     // `tailscale` slot without a separate Tailscale probe.
                     let tailscale_addresses =
                         prop("tailscale").map(|ts| vec![ts]).unwrap_or_default();
+                    let tls_fingerprint =
+                        match discovered_tls_fingerprint(props.get_property_val_str("tf")) {
+                            Ok(fingerprint) => fingerprint,
+                            Err(_) => continue, // A present invalid pin is never legacy HTTP.
+                        };
                     let server = DiscoveredServer {
                         instance_name: info.get_fullname().to_string(),
                         host: info.get_hostname().trim_end_matches('.').to_string(),
@@ -279,6 +321,7 @@ pub fn browse(timeout: Duration) -> crate::Result<mpsc::Receiver<DiscoveredServe
                             vocab: parse_port("vocab"),
                         },
                         version: prop("version").unwrap_or_default(),
+                        tls_fingerprint,
                     };
                     match tokio::time::timeout_at(deadline, tx.send(server)).await {
                         Ok(Ok(())) => {}
@@ -431,5 +474,51 @@ mod tests {
         let adv = adv.update_ports(&ports, Some("updated.ts.net"));
         assert_eq!(adv.tailscale.as_deref(), Some("updated.ts.net"));
         adv.stop();
+    }
+
+    #[test]
+    fn mdns_service_info_includes_normalized_tf_and_preserves_across_update_ports() {
+        let ports = ServerPorts {
+            ollama: Some(11435),
+            whisper: Some(8081),
+            lmstudio: None,
+            omlx: None,
+            pairing: Some(11436),
+            vocab: Some(11437),
+        };
+        let fp_upper = format!("SHA256:{}", "AB".repeat(32));
+        let fp_norm = format!("sha256:{}", "ab".repeat(32));
+        let info = build_service_info("tls-test", &ports, "0.97.0", None, Some(&fp_upper))
+            .expect("build service info");
+        assert_eq!(
+            info.get_properties().get_property_val_str("tf"),
+            Some(fp_norm.as_str())
+        );
+
+        let adv = MdnsAdvertiser::start_with_tls(
+            "tls-preserve-test",
+            &ports,
+            "0.97.0",
+            None,
+            Some(&fp_upper),
+        )
+        .expect("start mdns with tls");
+        assert_eq!(adv.tls_fingerprint.as_deref(), Some(fp_norm.as_str()));
+        let adv = adv.update_ports(&ports, Some("clinic.ts.net"));
+        assert_eq!(adv.tls_fingerprint.as_deref(), Some(fp_norm.as_str()));
+        adv.stop();
+    }
+
+    #[test]
+    fn mdns_discovery_distinguishes_absent_from_invalid_tls_pin() {
+        assert_eq!(discovered_tls_fingerprint(None).unwrap(), None);
+        for invalid in ["", "malformed", "sha256:abcd"] {
+            assert!(discovered_tls_fingerprint(Some(invalid)).is_err());
+        }
+        let raw = format!("SHA256:{}", "AB".repeat(32));
+        assert_eq!(
+            discovered_tls_fingerprint(Some(&raw)).unwrap(),
+            Some(format!("sha256:{}", "ab".repeat(32)))
+        );
     }
 }

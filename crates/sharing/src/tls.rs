@@ -34,24 +34,13 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use medical_security::secure_fs;
-use sha2::{Digest, Sha256};
 use tokio::net::{TcpListener, TcpStream};
 use tokio::task::JoinSet;
-use tokio_rustls::rustls::client::danger::{
-    HandshakeSignatureValid, ServerCertVerified, ServerCertVerifier,
-};
-use tokio_rustls::rustls::crypto::{
-    CryptoProvider, WebPkiSupportedAlgorithms, aws_lc_rs, verify_tls12_signature,
-    verify_tls13_signature,
-};
+use tokio_rustls::rustls::crypto::{CryptoProvider, aws_lc_rs};
 use tokio_rustls::rustls::pki_types::{
     CertificateDer, PrivateKeyDer, PrivatePkcs1KeyDer, PrivatePkcs8KeyDer, PrivateSec1KeyDer,
-    ServerName, UnixTime,
 };
-use tokio_rustls::rustls::{
-    CertificateError, ClientConfig, DigitallySignedStruct, Error as RustlsError, OtherError,
-    ServerConfig, SignatureScheme,
-};
+use tokio_rustls::rustls::{ClientConfig, ServerConfig};
 use tokio_rustls::server::TlsStream;
 use tracing::{debug, info, warn};
 
@@ -60,8 +49,8 @@ use tracing::{debug, info, warn};
 /// non-dev dependency on `tokio-rustls`.
 pub use tokio_rustls::TlsAcceptor;
 
-/// Canonical prefix for SHA-256 certificate DER fingerprints.
-pub const FINGERPRINT_PREFIX: &str = "sha256:";
+/// Canonical prefix and core helpers shared with `medical-core`.
+pub use medical_core::tls_pin::{FINGERPRINT_PREFIX, ensure_crypto_provider, fingerprint_der};
 
 /// Persisted leaf certificate filename inside the Office Server TLS directory.
 pub const CERT_FILENAME: &str = "office-server.crt.pem";
@@ -94,67 +83,29 @@ pub enum TlsError {
     ClientBuilder(String),
 }
 
-/// Install rustls's `aws_lc_rs` crypto provider as the process default
-/// idempotently.
-///
-/// Mirrors `crates/backup/src/lib.rs`: workspace feature unification can bring
-/// both `aws-lc-rs` and `ring` into the dependency graph, causing rustls to
-/// decline choosing a default automatically unless one is installed first.
-pub fn ensure_crypto_provider() {
-    let _ = aws_lc_rs::default_provider().install_default();
-}
-
-/// Compute the canonical SHA-256 DER fingerprint (`"sha256:<64-lowercase-hex>"`)
-/// of a DER-encoded X.509 certificate.
-pub fn fingerprint_der(cert_der: &[u8]) -> String {
-    let digest = Sha256::digest(cert_der);
-    format!("{FINGERPRINT_PREFIX}{}", hex::encode(digest))
+impl From<medical_core::tls_pin::TlsPinError> for TlsError {
+    fn from(err: medical_core::tls_pin::TlsPinError) -> Self {
+        match err {
+            medical_core::tls_pin::TlsPinError::InvalidFingerprint(msg) => {
+                Self::InvalidFingerprint(msg)
+            }
+            medical_core::tls_pin::TlsPinError::Config(msg)
+            | medical_core::tls_pin::TlsPinError::Transport(msg) => Self::Config(msg),
+            medical_core::tls_pin::TlsPinError::ClientBuilder(msg) => Self::ClientBuilder(msg),
+        }
+    }
 }
 
 /// Parse a `"sha256:<64-hex>"` fingerprint (case-insensitive prefix and hex
 /// digits) into its raw 32-byte SHA-256 digest.
 pub fn parse_fingerprint(raw: &str) -> Result<[u8; 32], TlsError> {
-    let trimmed = raw.trim();
-    let hex_part = trimmed
-        .strip_prefix("sha256:")
-        .or_else(|| trimmed.strip_prefix("SHA256:"))
-        .or_else(|| {
-            // Case-insensitive match for mixed-case prefix (e.g. `Sha256:`).
-            let (prefix, rest) = trimmed.split_once(':')?;
-            prefix.eq_ignore_ascii_case("sha256").then_some(rest)
-        })
-        .ok_or_else(|| {
-            TlsError::InvalidFingerprint("fingerprint must start with 'sha256:'".into())
-        })?;
-
-    if hex_part.len() != 64 || !hex_part.bytes().all(|b| b.is_ascii_hexdigit()) {
-        return Err(TlsError::InvalidFingerprint(
-            "fingerprint must contain exactly 64 hex characters".into(),
-        ));
-    }
-
-    let decoded = hex::decode(hex_part)
-        .map_err(|e| TlsError::InvalidFingerprint(format!("invalid hex digest: {e}")))?;
-    let bytes: [u8; 32] = decoded
-        .try_into()
-        .map_err(|_| TlsError::InvalidFingerprint("digest must be 32 bytes".into()))?;
-    Ok(bytes)
+    medical_core::tls_pin::parse_fingerprint(raw).map_err(Into::into)
 }
 
 /// Normalize a `"sha256:<64-hex>"` fingerprint into canonical lowercase form
 /// (`"sha256:<64-lowercase-hex>"`).
 pub fn normalize_fingerprint(raw: &str) -> Result<String, TlsError> {
-    let bytes = parse_fingerprint(raw)?;
-    Ok(format!("{FINGERPRINT_PREFIX}{}", hex::encode(bytes)))
-}
-
-/// Constant-time equality over two 32-byte SHA-256 digests.
-fn constant_time_eq_32(a: &[u8; 32], b: &[u8; 32]) -> bool {
-    let mut diff = 0u8;
-    for i in 0..32 {
-        diff |= a[i] ^ b[i];
-    }
-    diff == 0
+    medical_core::tls_pin::normalize_fingerprint(raw).map_err(Into::into)
 }
 
 /// Encoding format of a loaded private key, preserved so `build_tls_acceptor`
@@ -398,89 +349,10 @@ pub fn build_tls_acceptor(identity: &TlsIdentity) -> Result<TlsAcceptor, TlsErro
     Ok(TlsAcceptor::from(Arc::new(cfg)))
 }
 
-/// Custom error wrapped inside `rustls::Error::InvalidCertificate` when a peer
-/// certificate's SHA-256 DER digest does not match the pinned fingerprint.
-#[derive(Debug)]
-struct FingerprintMismatchError;
-
-impl fmt::Display for FingerprintMismatchError {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        f.write_str("peer TLS certificate fingerprint does not match pinned Office Server")
-    }
-}
-
-impl std::error::Error for FingerprintMismatchError {}
-
-/// Rustls `ServerCertVerifier` that pins the exact SHA-256 DER fingerprint of
-/// the Office Server's leaf certificate and verifies TLS 1.2 / 1.3 handshake
-/// signatures without relying on public CA chains or DNS SAN matching.
-#[derive(Debug)]
-struct PinnedFingerprintVerifier {
-    expected_sha256: [u8; 32],
-    supported_algs: WebPkiSupportedAlgorithms,
-}
-
-impl ServerCertVerifier for PinnedFingerprintVerifier {
-    fn verify_server_cert(
-        &self,
-        end_entity: &CertificateDer<'_>,
-        _intermediates: &[CertificateDer<'_>],
-        _server_name: &ServerName<'_>,
-        _ocsp_response: &[u8],
-        _now: UnixTime,
-    ) -> Result<ServerCertVerified, RustlsError> {
-        let actual: [u8; 32] = Sha256::digest(end_entity.as_ref()).into();
-        if constant_time_eq_32(&actual, &self.expected_sha256) {
-            Ok(ServerCertVerified::assertion())
-        } else {
-            Err(RustlsError::InvalidCertificate(CertificateError::Other(
-                OtherError(Arc::new(FingerprintMismatchError)),
-            )))
-        }
-    }
-
-    fn verify_tls12_signature(
-        &self,
-        message: &[u8],
-        cert: &CertificateDer<'_>,
-        dss: &DigitallySignedStruct,
-    ) -> Result<HandshakeSignatureValid, RustlsError> {
-        verify_tls12_signature(message, cert, dss, &self.supported_algs)
-    }
-
-    fn verify_tls13_signature(
-        &self,
-        message: &[u8],
-        cert: &CertificateDer<'_>,
-        dss: &DigitallySignedStruct,
-    ) -> Result<HandshakeSignatureValid, RustlsError> {
-        verify_tls13_signature(message, cert, dss, &self.supported_algs)
-    }
-
-    fn supported_verify_schemes(&self) -> Vec<SignatureScheme> {
-        self.supported_algs.supported_schemes()
-    }
-}
-
 /// Build a rustls [`ClientConfig`] pinned to `expected_fingerprint`
 /// (`"sha256:<64-hex>"`).
 pub fn build_pinned_client_config(expected_fingerprint: &str) -> Result<ClientConfig, TlsError> {
-    ensure_crypto_provider();
-    let expected_sha256 = parse_fingerprint(expected_fingerprint)?;
-    let provider = Arc::new(aws_lc_rs::default_provider());
-    let supported_algs = provider.signature_verification_algorithms;
-    let verifier = Arc::new(PinnedFingerprintVerifier {
-        expected_sha256,
-        supported_algs,
-    });
-    let mut cfg = ClientConfig::builder_with_provider(provider)
-        .with_safe_default_protocol_versions()
-        .map_err(|e| TlsError::Config(e.to_string()))?
-        .dangerous()
-        .with_custom_certificate_verifier(verifier)
-        .with_no_client_auth();
-    cfg.alpn_protocols = vec![b"http/1.1".to_vec()];
-    Ok(cfg)
+    medical_core::tls_pin::build_pinned_client_config(expected_fingerprint).map_err(Into::into)
 }
 
 /// Build a [`reqwest::Client`] pinned to an Office Server's exact SHA-256 DER
@@ -491,16 +363,8 @@ pub fn build_pinned_reqwest_client(
     expected_fingerprint: &str,
     timeout: Option<Duration>,
 ) -> Result<reqwest::Client, TlsError> {
-    let tls_cfg = build_pinned_client_config(expected_fingerprint)?;
-    let mut builder = reqwest::Client::builder()
-        .redirect(reqwest::redirect::Policy::none())
-        .tls_backend_preconfigured(tls_cfg);
-    if let Some(t) = timeout {
-        builder = builder.timeout(t);
-    }
-    builder
-        .build()
-        .map_err(|e| TlsError::ClientBuilder(e.to_string()))
+    medical_core::tls_pin::build_pinned_reqwest_client(expected_fingerprint, timeout)
+        .map_err(Into::into)
 }
 
 /// An [`axum::serve::Listener`] that terminates TLS on top of a bound
@@ -788,9 +652,35 @@ mod tests {
         let server_id = TlsIdentity::generate_ephemeral().expect("server identity");
         let acceptor = build_tls_acceptor(&server_id).expect("acceptor");
 
+        // Keep the kernel-chosen port reserved even while no listener owns it.
+        // Otherwise a parallel test can claim it between Axum dropping its
+        // listener and finishing the asynchronous graceful-shutdown drain.
+        // On Unix, SO_REUSEADDR permits a loopback listener alongside a bound
+        // (non-listening) wildcard socket, but never two loopback listeners.
+        #[cfg(unix)]
+        let (_port_reservation, listener) = {
+            let reservation = tokio::net::TcpSocket::new_v4().expect("reservation socket");
+            reservation.set_reuseaddr(true).expect("reuse address");
+            reservation
+                .bind("0.0.0.0:0".parse().unwrap())
+                .expect("reserve port");
+            let port = reservation.local_addr().expect("reserved address").port();
+            let listener = TcpListener::bind((std::net::Ipv4Addr::LOCALHOST, port))
+                .await
+                .expect("bind reserved port");
+            (reservation, listener)
+        };
+        #[cfg(not(unix))]
         let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind");
         let addr = listener.local_addr().expect("local_addr");
         let tls_listener = TlsListener::new(listener, acceptor.clone()).expect("tls listener");
+
+        // The fixture must still detect a live listener; the reservation must
+        // not make a leaked/detached accept task invisible to the rebind check.
+        let occupied = TcpListener::bind(addr)
+            .await
+            .expect_err("cannot rebind while TlsListener owns the listening socket");
+        assert_eq!(occupied.kind(), io::ErrorKind::AddrInUse);
 
         // Dropping TlsListener must close the underlying TcpListener
         // synchronously — no sleep or yield needed before re-binding the port.
@@ -804,11 +694,12 @@ mod tests {
         let (tx, rx) = tokio::sync::oneshot::channel::<()>();
         let app = Router::new().route("/ping", get(|| async { "pong" }));
         let handle = tokio::spawn(async move {
-            let _ = axum::serve(tls_listener, app)
+            axum::serve(tls_listener, app)
                 .with_graceful_shutdown(async move {
                     let _ = rx.await;
                 })
-                .await;
+                .await
+                .expect("serve");
         });
 
         let pinned =
@@ -816,14 +707,19 @@ mod tests {
                 .expect("pinned client");
         let resp = pinned
             .get(format!("https://{addr}/ping"))
+            .header(reqwest::header::CONNECTION, "close")
             .send()
             .await
             .expect("GET /ping");
         assert_eq!(resp.status(), StatusCode::OK);
+        assert_eq!(resp.text().await.expect("response body"), "pong");
         drop(pinned);
 
         let _ = tx.send(());
-        handle.await.expect("graceful shutdown joined");
+        tokio::time::timeout(Duration::from_secs(5), handle)
+            .await
+            .expect("graceful shutdown completed")
+            .expect("graceful shutdown joined");
 
         // Port must be immediately re-bindable once the serve task completes.
         let rebound_again = TcpListener::bind(addr)

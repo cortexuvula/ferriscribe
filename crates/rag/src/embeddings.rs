@@ -243,6 +243,26 @@ impl EmbeddingGenerator {
         self
     }
 
+    /// Pin this generator's HTTPS client to a specific Office Server leaf
+    /// certificate SHA-256 DER fingerprint when `Some`. Leaves the default
+    /// plaintext client untouched when `None`.
+    pub fn with_tls_fingerprint(mut self, tls_fingerprint: Option<&str>) -> AppResult<Self> {
+        if let Some(fp) = tls_fingerprint.map(str::trim).filter(|s| !s.is_empty()) {
+            let tls_cfg = medical_core::tls_pin::build_pinned_client_config(fp)
+                .map_err(|e| AppError::HttpClient(format!("invalid TLS pin: {e}")))?;
+            self.client = Client::builder()
+                .connect_timeout(std::time::Duration::from_secs(10))
+                .timeout(std::time::Duration::from_secs(120))
+                .redirect(reqwest::redirect::Policy::none())
+                .tls_backend_preconfigured(tls_cfg)
+                .build()
+                .map_err(|e| {
+                    AppError::HttpClient(format!("failed to build pinned HTTP client: {e}"))
+                })?;
+        }
+        Ok(self)
+    }
+
     /// The normalized base URL targeted by this generator.
     pub fn host(&self) -> &str {
         &self.host

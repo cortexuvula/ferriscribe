@@ -662,6 +662,7 @@ mod tests {
                 vocab: None,
             },
             label: "clinic-office".into(),
+            tls_fingerprint: None,
         };
         std::fs::write(&path, serde_json::to_string(&conn).unwrap()).unwrap();
         cache.invalidate();

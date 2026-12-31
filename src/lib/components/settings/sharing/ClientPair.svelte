@@ -5,11 +5,22 @@
   import { remoteAi } from '../../../stores/remoteAi.svelte';
   import { confirmDialog } from '../../../stores/confirm.svelte';
   import { formatError } from '../../../types/errors';
-  import { usePairing, friendlyName, type PairedConnection } from '../../../composables/usePairing.svelte';
+  import {
+    usePairing,
+    friendlyName,
+    formatShortFingerprint,
+    type PairedConnection,
+  } from '../../../composables/usePairing.svelte';
+
+  type Props = {
+    onStatusChange?: () => void;
+  };
+  let { onStatusChange }: Props = $props();
 
   // Shared pairing state machine (discovery, dedupe, URL parsing, pairing
   // call) — see usePairing.svelte.ts. On success, reload this panel's
-  // paired-connection display.
+  // paired-connection display and notify the parent Sharing panel so sync
+  // controls refresh immediately.
   let pairedConn = $state<PairedConnection | null>(null);
   let unpairBusy = $state(false);
   let disposed = false;
@@ -23,7 +34,10 @@
     }
   }
 
-  const pairing = usePairing(loadPaired);
+  const pairing = usePairing(async () => {
+    await loadPaired();
+    onStatusChange?.();
+  });
 
   async function unpair() {
     const ok = await confirmDialog({
@@ -41,6 +55,7 @@
       remoteAi.reset();
       if (disposed) return;
       pairedConn = null;
+      onStatusChange?.();
       // Repopulate the discovery list so the connect form is immediately useful.
       pairing.rescan();
     } catch (e) {
@@ -146,10 +161,16 @@
               </button>
             </div>
             {#if isPending}
+              {@const shortFp = formatShortFingerprint(d.tls_fingerprint)}
               <div class="pin-box">
                 <label class="pin-label" for="client-pair-pin">
                   Enter the 6-digit code shown on <strong>{friendlyName(d)}</strong>
                 </label>
+                {#if shortFp}
+                  <p class="tls-fingerprint" data-testid="tls-fingerprint-snippet">
+                    TLS fingerprint: <code>{shortFp}</code>
+                  </p>
+                {/if}
                 <div class="pin-controls">
                   <input
                     id="client-pair-pin"
@@ -248,6 +269,15 @@
   .pin-label {
     font-size: 0.85rem;
     color: var(--text-secondary);
+  }
+  .tls-fingerprint {
+    margin: 0;
+    font-size: 0.8rem;
+    color: var(--text-secondary);
+  }
+  .tls-fingerprint code {
+    font-family: var(--font-mono);
+    color: var(--text-primary);
   }
   .pin-controls {
     display: flex;

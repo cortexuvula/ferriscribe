@@ -89,6 +89,12 @@ pub struct TokenStore {
     /// guards to reject brute-force floods with 429 before acquiring the
     /// SQLite mutex while preserving instant access for valid tokens.
     active_hashes: RwLock<HashSet<[u8; 32]>>,
+    /// In-memory mirror of active (non-revoked) client row IDs, kept in sync
+    /// on `open`, `issue`, and `revoke` for lock-free SSE revocation checks.
+    active_client_ids: RwLock<HashSet<i64>>,
+    /// Broadcasts the revoked client row ID whenever [`Self::revoke`] revokes
+    /// an active token so open SSE streams close immediately.
+    revoked_tx: tokio::sync::broadcast::Sender<i64>,
     /// Per-client debounce timestamps for [`Self::touch`] so frequent API calls
     /// don't issue a SQLCipher `UPDATE` on every single request.
     last_touched: Mutex<HashMap<i64, Instant>>,
@@ -134,11 +140,14 @@ impl TokenStore {
             "#,
         )?;
         let mut active = HashSet::new();
+        let mut active_ids = HashSet::new();
         {
             let mut stmt =
-                conn.prepare("SELECT token_hash FROM clients WHERE revoked_at IS NULL")?;
-            let rows = stmt.query_map([], |r| r.get::<_, Vec<u8>>(0))?;
-            for blob in rows.flatten() {
+                conn.prepare("SELECT id, token_hash FROM clients WHERE revoked_at IS NULL")?;
+            let rows =
+                stmt.query_map([], |r| Ok((r.get::<_, i64>(0)?, r.get::<_, Vec<u8>>(1)?)))?;
+            for (id, blob) in rows.flatten() {
+                active_ids.insert(id);
                 if blob.len() == 32 {
                     let mut h = [0u8; 32];
                     h.copy_from_slice(&blob);
@@ -146,11 +155,27 @@ impl TokenStore {
                 }
             }
         }
+        let (revoked_tx, _) = tokio::sync::broadcast::channel::<i64>(64);
         Ok(Self {
             conn: Mutex::new(conn),
             active_hashes: RwLock::new(active),
+            active_client_ids: RwLock::new(active_ids),
+            revoked_tx,
             last_touched: Mutex::new(HashMap::new()),
         })
+    }
+
+    /// Lock-free check whether `client_id` is currently active (non-revoked).
+    pub fn is_client_active(&self, client_id: i64) -> bool {
+        self.active_client_ids
+            .read()
+            .map(|set| set.contains(&client_id))
+            .unwrap_or(false)
+    }
+
+    /// Subscribe to live client revocation events (yields revoked `client_id`).
+    pub fn subscribe_revocations(&self) -> tokio::sync::broadcast::Receiver<i64> {
+        self.revoked_tx.subscribe()
     }
 
     /// Lock-free (RwLock read) check whether `token`'s SHA-256 hash is in the
@@ -165,6 +190,20 @@ impl TokenStore {
             .unwrap_or(false)
     }
 
+    /// Maximum number of Unicode characters stored for a paired client label.
+    pub const MAX_CLIENT_LABEL_CHARS: usize = 80;
+
+    /// Trim whitespace, reject empty labels, and truncate to
+    /// [`Self::MAX_CLIENT_LABEL_CHARS`] Unicode characters (never slicing
+    /// mid-codepoint).
+    pub fn normalize_label(raw: &str) -> Result<String> {
+        let trimmed = raw.trim();
+        if trimmed.is_empty() {
+            return Err(TokenStoreError::EmptyLabel);
+        }
+        Ok(trimmed.chars().take(Self::MAX_CLIENT_LABEL_CHARS).collect())
+    }
+
     /// Issue a new bearer token for a client with the given label.
     ///
     /// Generates 32 cryptographically random bytes, base64url-encodes them
@@ -173,8 +212,10 @@ impl TokenStore {
     ///
     /// # Errors
     ///
-    /// Returns [`TokenStoreError::Entropy`] if the system RNG fails.
+    /// Returns [`TokenStoreError::EmptyLabel`] if `label` is blank after
+    /// trimming, or [`TokenStoreError::Entropy`] if the system RNG fails.
     pub fn issue(&self, label: &str) -> Result<IssuedToken> {
+        let normalized_label = Self::normalize_label(label)?;
         let mut raw = Zeroizing::new([0u8; 32]);
         rand::rng().fill_bytes(&mut *raw);
         let token = base64::Engine::encode(&base64::engine::general_purpose::URL_SAFE_NO_PAD, *raw);
@@ -189,11 +230,14 @@ impl TokenStore {
             .map_err(|_| TokenStoreError::LockPoisoned)?;
         conn.execute(
             "INSERT INTO clients (label, token_hash, created_at) VALUES (?, ?, ?)",
-            params![label, hash, now],
+            params![normalized_label, hash, now],
         )?;
         let id = conn.last_insert_rowid();
         if let Ok(mut set) = self.active_hashes.write() {
             set.insert(hash_arr);
+        }
+        if let Ok(mut ids) = self.active_client_ids.write() {
+            ids.insert(id);
         }
         Ok(IssuedToken { id, token })
     }
@@ -290,7 +334,7 @@ impl TokenStore {
                 |r| r.get(0),
             )
             .optional()?;
-        conn.execute(
+        let updated_rows = conn.execute(
             "UPDATE clients SET revoked_at = ? WHERE id = ? AND revoked_at IS NULL",
             params![now, id],
         )?;
@@ -303,8 +347,14 @@ impl TokenStore {
                 set.remove(&h);
             }
         }
+        if let Ok(mut ids) = self.active_client_ids.write() {
+            ids.remove(&id);
+        }
         if let Ok(mut touched) = self.last_touched.lock() {
             touched.remove(&id);
+        }
+        if updated_rows > 0 {
+            let _ = self.revoked_tx.send(id);
         }
         Ok(())
     }
@@ -313,11 +363,7 @@ impl TokenStore {
     /// silently truncates to 80 chars (Unicode-aware: counts `char`s, not
     /// bytes, so multi-byte scripts aren't sliced mid-codepoint).
     pub fn update_label(&self, id: i64, new_label: &str) -> Result<()> {
-        let trimmed = new_label.trim();
-        if trimmed.is_empty() {
-            return Err(TokenStoreError::EmptyLabel);
-        }
-        let truncated: String = trimmed.chars().take(80).collect();
+        let truncated = Self::normalize_label(new_label)?;
 
         let conn = self
             .conn

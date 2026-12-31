@@ -38,6 +38,9 @@ pub enum PairingError {
     /// admin must issue a new one. Prevents brute-force of the 6-digit code.
     #[error("too many failed attempts; issue a new code")]
     LockedOut,
+    /// Client label was empty or whitespace-only.
+    #[error("client label cannot be empty")]
+    EmptyLabel,
     /// Underlying token store error.
     #[error("token store: {0}")]
     Store(#[from] TokenStoreError),
@@ -119,6 +122,8 @@ impl PairingState {
     /// invalidating the code so an attacker on the LAN can't brute-force the
     /// 6-digit space. The admin must issue a new code after a lockout.
     pub async fn enroll(&self, submitted: &str, label: &str) -> Result<String> {
+        let normalized_label =
+            TokenStore::normalize_label(label).map_err(|_| PairingError::EmptyLabel)?;
         let mut guard = self.active.lock().await;
         let active = guard.as_mut().ok_or(PairingError::InvalidCode)?;
         if active.issued_at.elapsed() > self.ttl {
@@ -138,7 +143,11 @@ impl PairingState {
             }
             return Err(PairingError::InvalidCode);
         }
-        let issued = self.store.issue(label).map_err(PairingError::from)?;
+        let store = Arc::clone(&self.store);
+        let issued = tokio::task::spawn_blocking(move || store.issue(&normalized_label))
+            .await
+            .map_err(|_| PairingError::Store(TokenStoreError::LockPoisoned))?
+            .map_err(PairingError::from)?;
         *guard = None; // one-shot
         Ok(issued.token)
     }

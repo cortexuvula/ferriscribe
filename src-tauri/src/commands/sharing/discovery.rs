@@ -34,6 +34,45 @@ fn build_discovery_client(
         .build()
 }
 
+async fn probe_tailscale_peer_https(
+    url: &str,
+    peer: &TailscalePeer,
+    timeout: std::time::Duration,
+) -> Result<Option<DiscoveredServer>, ()> {
+    let (captured_fp, resp) = medical_core::tls_pin::probe_tls_leaf_fingerprint_and_get(
+        url,
+        std::time::Duration::from_millis(800),
+        timeout,
+    )
+    .await
+    .map_err(|_| ())?;
+    if !resp.status().is_success() {
+        return Ok(None);
+    }
+    let Ok(info) = resp.json::<InfoSnapshotWire>().await else {
+        return Ok(None);
+    };
+    // Fail closed if the server did not advertise a matching TLS fingerprint in /info.
+    let Some(advertised_fp) = info
+        .tls_fingerprint
+        .as_deref()
+        .and_then(|raw| medical_core::tls_pin::normalize_fingerprint(raw).ok())
+    else {
+        return Ok(None);
+    };
+    if advertised_fp != captured_fp {
+        tracing::warn!(
+            "discovery: Tailscale HTTPS peer /info tls_fingerprint did not match handshake certificate; ignoring peer"
+        );
+        return Ok(None);
+    }
+    Ok(Some(discovered_server_from_info(
+        peer.clone(),
+        info,
+        Some(captured_fp),
+    )))
+}
+
 async fn probe_tailscale_peer(
     client: &reqwest::Client,
     url: &str,
@@ -44,7 +83,31 @@ async fn probe_tailscale_peer(
         return None;
     }
     let info: InfoSnapshotWire = resp.json().await.ok()?;
-    Some(discovered_server_from_info(peer.clone(), info))
+    // HTTP compatibility is only for servers that advertise no TLS identity.
+    // Never erase a present (even malformed) pin after an HTTPS probe failed.
+    if info.tls_fingerprint.is_some() {
+        return None;
+    }
+    Some(discovered_server_from_info(peer.clone(), info, None))
+}
+
+/// Probe one Tailscale peer on `port`, trying HTTPS (with leaf-certificate
+/// fingerprint verification against `/info.tls_fingerprint`) first and falling
+/// back to plaintext HTTP only for legacy servers.
+async fn probe_tailscale_peer_https_or_http(
+    http_client: &reqwest::Client,
+    peer: &TailscalePeer,
+    port: u16,
+    timeout: std::time::Duration,
+) -> Option<DiscoveredServer> {
+    let https_url = format!("{}/info", medical_core::types::https_url(&peer.dial, port));
+    // Once TLS answered, an invalid /info is a rejection, not permission to
+    // retry enrollment discovery in plaintext with a discarded identity.
+    if let Ok(found) = probe_tailscale_peer_https(&https_url, peer, timeout).await {
+        return found;
+    }
+    let http_url = format!("{}/info", medical_core::types::http_url(&peer.dial, port));
+    probe_tailscale_peer(http_client, &http_url, peer).await
 }
 
 /// Discover FerriScribe office servers among the local Tailscale tailnet's
@@ -74,19 +137,17 @@ pub async fn discover_via_tailscale(timeout_ms: u64) -> AppResult<Vec<Discovered
 
     let probes = peers.into_iter().map(|peer| {
         let client = client.clone();
-        async move {
-            // http_url brackets IPv6 literals — a raw format! makes reqwest
-            // fail URL parsing with an opaque "Builder error" (the same trap
-            // the pair handshake documents).
-            let url = format!("{}/info", medical_core::types::http_url(&peer.dial, 11436));
-            probe_tailscale_peer(&client, &url, &peer).await
-        }
+        async move { probe_tailscale_peer_https_or_http(&client, &peer, 11436, remaining).await }
     });
     let results: Vec<Option<DiscoveredServer>> = futures_util::future::join_all(probes).await;
     Ok(results.into_iter().flatten().collect())
 }
 
-fn discovered_server_from_info(peer: TailscalePeer, info: InfoSnapshotWire) -> DiscoveredServer {
+fn discovered_server_from_info(
+    peer: TailscalePeer,
+    info: InfoSnapshotWire,
+    verified_tls_fingerprint: Option<String>,
+) -> DiscoveredServer {
     // Prefer the server-reported MagicDNS name (stable, resolvable)
     // over the peer-dial address (may be a raw 100.x IP). Fall back
     // to peer.dial when the server is an older version that doesn't
@@ -110,6 +171,7 @@ fn discovered_server_from_info(peer: TailscalePeer, info: InfoSnapshotWire) -> D
             vocab: info.ports.vocab,
         },
         version: info.version,
+        tls_fingerprint: verified_tls_fingerprint,
     }
 }
 
@@ -178,6 +240,9 @@ struct InfoSnapshotWire {
     /// back to the peer-dial address in that case.
     #[serde(default)]
     tailscale: Option<String>,
+    /// Server-reported TLS leaf-certificate fingerprint (`"sha256:..."`).
+    #[serde(default)]
+    tls_fingerprint: Option<String>,
 }
 
 #[derive(Debug, Deserialize)]
@@ -278,6 +343,101 @@ mod tests {
         origin.verify().await;
     }
 
+    #[tokio::test]
+    async fn discovery_http_fallback_rejects_advertised_tls_fingerprint() {
+        let client = build_discovery_client(std::time::Duration::from_secs(2)).unwrap();
+        let peer = TailscalePeer {
+            dial: "100.64.0.10".into(),
+            host: "office".into(),
+        };
+        for fingerprint in [
+            format!("sha256:{}", "ab".repeat(32)),
+            "malformed".into(),
+            String::new(),
+        ] {
+            let origin = MockServer::start().await;
+            Mock::given(method("GET"))
+                .and(path("/info"))
+                .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+                    "host": "office", "version": "1", "ports": { "pairing": 11436 },
+                    "tls_fingerprint": fingerprint
+                })))
+                .mount(&origin)
+                .await;
+            assert!(
+                probe_tailscale_peer(&client, &format!("{}/info", origin.uri()), &peer)
+                    .await
+                    .is_none(),
+                "a peer advertising TLS must not become a legacy plaintext pairing"
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn discovery_tls_mismatch_does_not_retry_plaintext() {
+        use std::sync::Arc;
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        let identity = medical_sharing::tls::TlsIdentity::generate_ephemeral().unwrap();
+        let acceptor = medical_sharing::tls::build_tls_acceptor(&identity).unwrap();
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let plaintext_calls = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let calls = Arc::clone(&plaintext_calls);
+        let server = tokio::spawn(async move {
+            loop {
+                let (tcp, _) = listener.accept().await.unwrap();
+                let mut first = [0u8; 1];
+                tcp.peek(&mut first).await.unwrap();
+                let tls = first[0] == 22;
+                // Keep the response write and request read on one stream.
+                async fn respond<S: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin>(
+                    mut stream: S,
+                    tls: bool,
+                ) {
+                    let mut buf = [0u8; 4096];
+                    let _ = stream.read(&mut buf).await.unwrap();
+                    let mut body = serde_json::json!({"host":"office","version":"1","ports":{"pairing":11436}});
+                    if tls {
+                        body["tls_fingerprint"] =
+                            serde_json::json!(format!("sha256:{}", "00".repeat(32)));
+                    }
+                    let body = body.to_string();
+                    let reply = format!(
+                        "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                        body.len()
+                    );
+                    stream.write_all(reply.as_bytes()).await.unwrap();
+                    stream.shutdown().await.unwrap();
+                }
+                if tls {
+                    respond(acceptor.accept(tcp).await.unwrap(), true).await;
+                } else {
+                    calls.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                    respond(tcp, false).await;
+                }
+            }
+        });
+        let peer = TailscalePeer {
+            dial: "127.0.0.1".into(),
+            host: "office".into(),
+        };
+        let client = build_discovery_client(std::time::Duration::from_secs(2)).unwrap();
+        let result = probe_tailscale_peer_https_or_http(
+            &client,
+            &peer,
+            port,
+            std::time::Duration::from_secs(2),
+        )
+        .await;
+        server.abort();
+        let _ = server.await;
+        assert!(
+            result.is_none(),
+            "a verified TLS connection with a mismatched advertised identity must be rejected"
+        );
+        assert_eq!(plaintext_calls.load(std::sync::atomic::Ordering::SeqCst), 0);
+    }
+
     #[test]
     fn parse_tailscale_status_filters_offline_and_prefers_stripped_dns() {
         let json = serde_json::json!({
@@ -373,7 +533,7 @@ mod tests {
             dial: "100.64.0.10".into(),
             host: "clinic-hub".into(),
         };
-        let discovered = discovered_server_from_info(peer.clone(), full);
+        let discovered = discovered_server_from_info(peer.clone(), full, None);
         assert_eq!(
             discovered.instance_name,
             "clinic-hub._ferriscribe._tcp.local."
@@ -404,7 +564,7 @@ mod tests {
             }"#,
         )
         .unwrap();
-        let fallback = discovered_server_from_info(peer, legacy);
+        let fallback = discovered_server_from_info(peer, legacy, None);
         assert!(fallback.addresses.is_empty());
         assert_eq!(
             fallback.tailscale_addresses,

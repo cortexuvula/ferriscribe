@@ -734,3 +734,301 @@ async fn ai_capabilities_e2e_rate_limits_failed_auth_but_allows_valid_bearer() {
     let valid = client.get(&url).bearer_auth(&token).send().await.unwrap();
     assert_eq!(valid.status(), 200);
 }
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn pinned_https_round_trip_across_pairing_and_auth_proxy_via_remote_endpoint() {
+    use axum::serve::ListenerExt as _;
+    use medical_core::types::RemoteEndpoint;
+    use medical_sharing::auth_proxy::{
+        ProxyConfig, bind_proxy_listener, spawn_auth_proxy_on_listener_with_tls,
+    };
+    use medical_sharing::orchestrator::{InfoSnapshot, ServerDefaults, build_pairing_router};
+    use medical_sharing::pairing::PairingState;
+    use medical_sharing::tls::{TlsIdentity, TlsListener, build_tls_acceptor};
+    use medical_sharing::token_store::TokenStore;
+    use std::net::SocketAddr;
+
+    let tmp = TempDir::new().unwrap();
+    let mut key = [0u8; 32];
+    rand::rng().fill_bytes(&mut key);
+
+    let tls_identity = TlsIdentity::load_or_generate(&tmp.path().join("tls")).unwrap();
+    let fp = tls_identity.fingerprint().to_string();
+    let acceptor = build_tls_acceptor(&tls_identity).unwrap();
+
+    let store = Arc::new(TokenStore::open(tmp.path().join("tokens.db"), &key).unwrap());
+    let pairing = Arc::new(PairingState::new(store.clone()));
+    let code = pairing.issue_code().await;
+
+    // 1. Pairing service over real TlsListener.
+    let pairing_tcp = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let pairing_port = pairing_tcp.local_addr().unwrap().port();
+    let pairing_tls = TlsListener::new(pairing_tcp, acceptor.clone())
+        .unwrap()
+        .tap_io(|_| {});
+    let pairing_app = build_pairing_router(
+        pairing,
+        store.clone(),
+        Arc::new(tokio::sync::RwLock::new(InfoSnapshot {
+            host: "office-tls".into(),
+            version: "9.9.9".into(),
+            ports: Default::default(),
+            tailscale: None,
+            tls_fingerprint: Some(fp.clone()),
+        })),
+        Arc::new(tokio::sync::RwLock::new(ServerDefaults::default())),
+    );
+    tokio::spawn(async move {
+        axum::serve(
+            pairing_tls,
+            pairing_app.into_make_service_with_connect_info::<SocketAddr>(),
+        )
+        .await
+        .unwrap();
+    });
+
+    // 2. Fake Ollama + TLS auth proxy.
+    let ollama_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let ollama_port = ollama_listener.local_addr().unwrap().port();
+    tokio::spawn(fake_ollama(ollama_listener));
+
+    let proxy_tcp = bind_proxy_listener(0).await.unwrap();
+    let proxy_port = proxy_tcp.local_addr().unwrap().port();
+    let _proxy_handle = spawn_auth_proxy_on_listener_with_tls(
+        proxy_tcp,
+        ProxyConfig {
+            listen_port: proxy_port,
+            backend_url: format!("http://127.0.0.1:{ollama_port}"),
+            path_prefix: "/".to_string(),
+            inject_api_key: None,
+            synthetic_models: None,
+            stt_engine: None,
+            stt_router: None,
+            max_concurrent: None,
+            max_queue_depth: None,
+        },
+        store.clone(),
+        Some(acceptor),
+    )
+    .await
+    .unwrap();
+
+    // 3. Leaf-capturing discovery probe over HTTPS returns matching fingerprint + /info payload.
+    let info_url = format!(
+        "{}/info",
+        medical_core::types::https_url("127.0.0.1", pairing_port)
+    );
+    let (captured_fp, info_resp) = medical_core::tls_pin::probe_tls_leaf_fingerprint_and_get(
+        &info_url,
+        Duration::from_secs(3),
+        Duration::from_secs(5),
+    )
+    .await
+    .expect("HTTPS /info probe must succeed");
+    assert_eq!(captured_fp, fp);
+    let info_json: serde_json::Value = info_resp.json().await.unwrap();
+    assert_eq!(info_json["tls_fingerprint"].as_str(), Some(fp.as_str()));
+
+    // 4. Enroll via pinned RemoteEndpoint over HTTPS.
+    let pairing_ep = RemoteEndpoint {
+        lan: Some("127.0.0.1".into()),
+        tailscale: None,
+        port: pairing_port,
+        bearer: None,
+        tls_fingerprint: Some(fp.clone()),
+    };
+    let pairing_base = pairing_ep.resolve_base_url().await.unwrap();
+    assert!(
+        pairing_base.starts_with("https://"),
+        "pinned endpoint must resolve https://, got {pairing_base}"
+    );
+    let pairing_client = pairing_ep
+        .build_http_client(Some(Duration::from_secs(5)))
+        .unwrap();
+    let enroll_resp: serde_json::Value = pairing_client
+        .post(format!("{pairing_base}/pair/enroll"))
+        .json(&serde_json::json!({ "code": code, "label": "tls-laptop" }))
+        .send()
+        .await
+        .expect("pinned HTTPS enroll must succeed")
+        .error_for_status()
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    let token = enroll_resp["token"].as_str().unwrap().to_string();
+
+    // 5. Call auth proxy via pinned RemoteEndpoint with matching fingerprint -> succeeds.
+    let proxy_ep = RemoteEndpoint {
+        lan: Some("127.0.0.1".into()),
+        tailscale: None,
+        port: proxy_port,
+        bearer: Some(token.clone()),
+        tls_fingerprint: Some(fp.clone()),
+    };
+    let proxy_base = proxy_ep.resolve_base_url().await.unwrap();
+    assert!(proxy_base.starts_with("https://"));
+    let proxy_client = proxy_ep
+        .build_http_client(Some(Duration::from_secs(5)))
+        .unwrap();
+    let body = proxy_client
+        .post(format!("{proxy_base}/api/chat"))
+        .bearer_auth(&token)
+        .body("hello-tls")
+        .send()
+        .await
+        .expect("pinned HTTPS proxy call must succeed")
+        .error_for_status()
+        .unwrap()
+        .text()
+        .await
+        .unwrap();
+    assert_eq!(body, "ollama:hello-tls");
+
+    // 6. Wrong/mismatched fingerprint fails closed.
+    let wrong_fp = format!("sha256:{}", "00".repeat(32));
+    let wrong_ep = RemoteEndpoint {
+        lan: Some("127.0.0.1".into()),
+        tailscale: None,
+        port: proxy_port,
+        bearer: Some(token.clone()),
+        tls_fingerprint: Some(wrong_fp),
+    };
+    let wrong_client = wrong_ep
+        .build_http_client(Some(Duration::from_secs(5)))
+        .unwrap();
+    let err = wrong_client
+        .post(format!("{proxy_base}/api/chat"))
+        .bearer_auth(&token)
+        .body("should-fail")
+        .send()
+        .await
+        .expect_err("mismatched TLS pin must fail closed");
+    assert!(
+        err.is_connect() || err.is_request(),
+        "expected TLS handshake/connect failure, got: {err}"
+    );
+
+    // 7. Legacy plaintext proxy still works when tls_fingerprint is None.
+    let plain_proxy_tcp = bind_proxy_listener(0).await.unwrap();
+    let plain_proxy_port = plain_proxy_tcp.local_addr().unwrap().port();
+    let _plain_handle = spawn_auth_proxy_on_listener_with_tls(
+        plain_proxy_tcp,
+        ProxyConfig {
+            listen_port: plain_proxy_port,
+            backend_url: format!("http://127.0.0.1:{ollama_port}"),
+            path_prefix: "/".to_string(),
+            inject_api_key: None,
+            synthetic_models: None,
+            stt_engine: None,
+            stt_router: None,
+            max_concurrent: None,
+            max_queue_depth: None,
+        },
+        store,
+        None,
+    )
+    .await
+    .unwrap();
+    let legacy_ep = RemoteEndpoint {
+        lan: Some("127.0.0.1".into()),
+        tailscale: None,
+        port: plain_proxy_port,
+        bearer: Some(token.clone()),
+        tls_fingerprint: None,
+    };
+    let legacy_base = legacy_ep.resolve_base_url().await.unwrap();
+    assert!(legacy_base.starts_with("http://"));
+    let legacy_client = legacy_ep
+        .build_http_client(Some(Duration::from_secs(5)))
+        .unwrap();
+    let legacy_body = legacy_client
+        .post(format!("{legacy_base}/api/chat"))
+        .bearer_auth(&token)
+        .body("hello-legacy")
+        .send()
+        .await
+        .expect("legacy HTTP proxy call must still succeed")
+        .error_for_status()
+        .unwrap()
+        .text()
+        .await
+        .unwrap();
+    assert_eq!(legacy_body, "ollama:hello-legacy");
+}
+
+#[tokio::test]
+async fn pair_enroll_validates_and_truncates_client_labels() {
+    use medical_sharing::orchestrator::{InfoSnapshot, ServerDefaults, build_pairing_router};
+    use medical_sharing::pairing::PairingState;
+    use medical_sharing::token_store::TokenStore;
+
+    let tmp = TempDir::new().unwrap();
+    let mut key = [0u8; 32];
+    rand::rng().fill_bytes(&mut key);
+
+    let store = Arc::new(TokenStore::open(tmp.path().join("tokens.db"), &key).unwrap());
+    let pairing = Arc::new(PairingState::new(store.clone()));
+    let code = pairing.issue_code().await;
+
+    let tcp = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let port = tcp.local_addr().unwrap().port();
+    let app = build_pairing_router(
+        pairing,
+        store.clone(),
+        Arc::new(tokio::sync::RwLock::new(InfoSnapshot {
+            host: "office-test".into(),
+            version: "9.9.9".into(),
+            ports: Default::default(),
+            tailscale: None,
+            tls_fingerprint: None,
+        })),
+        Arc::new(tokio::sync::RwLock::new(ServerDefaults::default())),
+    );
+    tokio::spawn(async move {
+        axum::serve(
+            tcp,
+            app.into_make_service_with_connect_info::<std::net::SocketAddr>(),
+        )
+        .await
+        .unwrap();
+    });
+
+    let client = reqwest::Client::new();
+    let base = format!("http://127.0.0.1:{port}");
+
+    // 1. Whitespace-only label -> 400 Bad Request, and code remains usable.
+    let bad_resp = client
+        .post(format!("{base}/pair/enroll"))
+        .json(&serde_json::json!({ "code": code, "label": "   \t  " }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(bad_resp.status(), reqwest::StatusCode::BAD_REQUEST);
+
+    // 2. Oversized multi-byte Unicode label -> 200 OK, trimmed and truncated to 80 chars.
+    let long_label = format!("  Dr. Café {}  ", "é".repeat(120));
+    let ok_resp = client
+        .post(format!("{base}/pair/enroll"))
+        .json(&serde_json::json!({ "code": code, "label": long_label }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(ok_resp.status(), reqwest::StatusCode::OK);
+
+    let clients: Vec<serde_json::Value> = client
+        .get(format!("{base}/pair/clients"))
+        .send()
+        .await
+        .unwrap()
+        .error_for_status()
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(clients.len(), 1);
+    let stored = clients[0]["label"].as_str().unwrap();
+    assert_eq!(stored.chars().count(), TokenStore::MAX_CLIENT_LABEL_CHARS);
+    assert!(stored.starts_with("Dr. Café "));
+    assert!(!stored.starts_with(' ') && !stored.ends_with(' '));
+}

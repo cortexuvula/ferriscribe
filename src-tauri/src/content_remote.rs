@@ -360,6 +360,7 @@ mod tests {
                 vocab: Some(11437),
             },
             label: "office".into(),
+            tls_fingerprint: None,
         };
         let client = Arc::new(reqwest::Client::new());
 
@@ -433,6 +434,7 @@ mod tests {
                 vocab: Some(port),
             },
             label: "office".into(),
+            tls_fingerprint: None,
         };
         let remote = ContentRemote::from_test_loopback(
             &conn,
