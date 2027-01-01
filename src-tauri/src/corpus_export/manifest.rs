@@ -34,10 +34,12 @@ pub fn estimate_tokens(s: &str) -> u64 {
     (s.chars().count() as f64 / 4.0).ceil() as u64
 }
 
+use std::io::Write as _;
+
 pub fn write_manifest(manifest: &Manifest, path: &std::path::Path) -> std::io::Result<()> {
     let json = serde_json::to_string_pretty(manifest)
         .map_err(|e| std::io::Error::new(std::io::ErrorKind::InvalidData, e))?;
-    std::fs::write(path, json)
+    super::write_file_atomic(path, |file| file.write_all(json.as_bytes()))
 }
 
 #[cfg(test)]
@@ -71,5 +73,39 @@ mod tests {
         let json = serde_json::to_string_pretty(&m).unwrap();
         assert!(json.contains("\"schema_version\""));
         assert!(json.contains("\"pairs\": 10"));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn write_manifest_writes_atomically_with_0600_permissions() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let dir = tempfile::tempdir_in("/tmp").unwrap();
+        let dest = dir.path().join("manifest.json");
+        let m = Manifest {
+            schema_version: 1,
+            exported_at: "2026-05-11T22:30:00Z".to_string(),
+            ferri_scribe_version: "0.78.0".to_string(),
+            corpus_size: CorpusSize {
+                pairs: 1,
+                input_tokens_est: 100,
+                output_tokens_est: 50,
+            },
+            base_model_filter: vec![],
+            prompt_template_filter: vec![],
+            redaction_strictness: "standard".to_string(),
+            redaction_rules_applied: vec!["SSN".to_string()],
+            warnings: vec![],
+        };
+        write_manifest(&m, &dest).unwrap();
+
+        let mode = std::fs::metadata(&dest).unwrap().permissions().mode() & 0o777;
+        assert_eq!(mode, 0o600);
+        let leftovers: Vec<_> = std::fs::read_dir(dir.path())
+            .unwrap()
+            .filter_map(Result::ok)
+            .filter(|e| e.file_name().to_string_lossy().ends_with(".tmp"))
+            .collect();
+        assert!(leftovers.is_empty());
     }
 }

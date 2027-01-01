@@ -30,7 +30,7 @@ Each line of `train.jsonl` is a JSON object with this shape:
 
 ```json
 {{"messages": [
-  {{"role": "system", "content": "<prompt template identifier>"}},
+  {{"role": "system", "content": "<clinical system prompt>"}},
   {{"role": "user", "content": "<redacted transcript + context>"}},
   {{"role": "assistant", "content": "<redacted final SOAP note>"}}
 ]}}
@@ -48,8 +48,9 @@ confused model — the export already filters to your chosen base.
 
 Redaction is rule-based, not ML-based. Known limitations:
 
-- Patient names not stored in the recording's `patient_name` column
-  are NOT redacted (e.g., second/third parties mentioned in the note).
+- Patient names not stored in the recording's `patient_name` column or
+  `patient_context.patient_name` metadata are NOT redacted (e.g.,
+  second/third parties mentioned in the note).
 - Provider names are only partially covered (depends on the
   `saved_recipients` list; aggressive mode covers more).
 - Free-text re-identification through context (rare diagnosis + small
