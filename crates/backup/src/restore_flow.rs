@@ -155,12 +155,47 @@ pub struct RestoreSnapshotSummary {
     pub qualification: String,
 }
 
+/// PHI-safe summary of an individual snapshot that could not be unlocked or
+/// read during multi-snapshot inspection (so one bad backup never locks the
+/// Restore Wizard out of all healthy backups).
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct UnreadableSnapshotSummary {
+    pub snapshot_id: String,
+    pub created_at: Option<chrono::DateTime<chrono::Utc>>,
+    pub reason: String,
+}
+
 /// Result of read-only [`inspect_restore_source`].
 #[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct RestoreSourcePreview {
     pub source_kind: RestoreSourceKind,
     pub snapshots: Vec<RestoreSnapshotSummary>,
+    #[serde(default)]
+    pub skipped_snapshots: Vec<UnreadableSnapshotSummary>,
+    /// True when one or more committed entries in a folder store lacked a
+    /// trusted `receipt.json` (and therefore have `created_at: None`), so
+    /// strict drills cannot prove that the newest committed backup is healthy.
+    #[serde(default)]
+    pub has_unorderable_skipped: bool,
+}
+
+/// Map a snapshot inspection error to a fixed, PHI-safe user-facing reason
+/// string (never embedding raw OS paths, filenames, or crypto internals).
+pub fn classify_unreadable_snapshot_reason(err: &crate::BackupError) -> &'static str {
+    match err {
+        crate::BackupError::Verification(msg) if msg.contains("snapshot_id") => {
+            "Backup metadata does not match its receipt"
+        }
+        crate::BackupError::Verification(_) => {
+            "Could not decrypt backup metadata with this recovery key"
+        }
+        crate::BackupError::Format(_) => "Backup metadata is corrupted or unreadable",
+        crate::BackupError::Io(_) => "Backup metadata file is missing or unreadable",
+        crate::BackupError::Transport(_) => "Could not download backup metadata from server",
+        _ => "Backup metadata could not be verified",
+    }
 }
 
 fn is_control_entry_name(name: &str) -> bool {
@@ -296,32 +331,89 @@ pub fn inspect_restore_source(
     }
     let direct_receipt = source_path.join(snapshot::RECEIPT_FILE);
     let direct_manifest = source_path.join(snapshot::MANIFEST_FILE);
-    if direct_receipt.is_file() && direct_manifest.is_file() {
-        let receipt: snapshot::SnapshotReceipt =
-            serde_json::from_slice(&std::fs::read(&direct_receipt)?)?;
-        let manifest_bytes = std::fs::read(&direct_manifest)?;
+    if let (Ok(r_meta), Ok(m_meta)) = (
+        std::fs::symlink_metadata(&direct_receipt),
+        std::fs::symlink_metadata(&direct_manifest),
+    ) {
+        let is_regular_nofollow =
+            |meta: &std::fs::Metadata| !meta.file_type().is_symlink() && meta.is_file();
+        if !is_regular_nofollow(&r_meta) || !is_regular_nofollow(&m_meta) {
+            return Err(crate::BackupError::Io(std::io::Error::new(
+                std::io::ErrorKind::InvalidInput,
+                "refusing symlink or non-regular snapshot metadata file",
+            )));
+        }
+        let receipt_bytes = medical_security::secure_fs::read_file_nofollow(&direct_receipt)?;
+        let receipt: snapshot::SnapshotReceipt = serde_json::from_slice(&receipt_bytes)?;
+        let manifest_bytes = medical_security::secure_fs::read_file_nofollow(&direct_manifest)?;
         let summary = summarize_snapshot_metadata(&receipt, &manifest_bytes, wrapping_key)?;
         return Ok(RestoreSourcePreview {
             source_kind: RestoreSourceKind::SnapshotDir,
             snapshots: vec![summary],
+            skipped_snapshots: Vec::new(),
+            has_unorderable_skipped: false,
         });
     }
 
-    let entries = crate::store::list_folder_snapshot_entries(source_path)?;
-    if entries.is_empty() {
+    let scan = crate::store::scan_folder_snapshot_entries(source_path)?;
+    if scan.valid.is_empty() && scan.damaged.is_empty() {
         return Err(crate::BackupError::Verification(
             "no completed FerriScribe backups were found in that folder".into(),
         ));
     }
-    let mut snapshots = Vec::with_capacity(entries.len());
-    for (dir, receipt) in entries {
-        let manifest_bytes = std::fs::read(dir.join(snapshot::MANIFEST_FILE))?;
-        let summary = summarize_snapshot_metadata(&receipt, &manifest_bytes, wrapping_key)?;
-        snapshots.push(summary);
+    let has_unorderable_skipped = !scan.damaged.is_empty();
+    let mut skipped_snapshots: Vec<UnreadableSnapshotSummary> = scan
+        .damaged
+        .into_iter()
+        .map(|d| UnreadableSnapshotSummary {
+            snapshot_id: d.snapshot_id,
+            created_at: None,
+            reason: d.reason.to_string(),
+        })
+        .collect();
+
+    let mut snapshots = Vec::with_capacity(scan.valid.len());
+    let mut representative_verification_err: Option<crate::BackupError> = None;
+    let mut representative_other_err: Option<crate::BackupError> = None;
+    for (dir, receipt) in scan.valid {
+        let inspect_res =
+            medical_security::secure_fs::read_file_nofollow(&dir.join(snapshot::MANIFEST_FILE))
+                .map_err(crate::BackupError::from)
+                .and_then(|manifest_bytes| {
+                    summarize_snapshot_metadata(&receipt, &manifest_bytes, wrapping_key)
+                });
+        match inspect_res {
+            Ok(summary) => snapshots.push(summary),
+            Err(err) => {
+                skipped_snapshots.push(UnreadableSnapshotSummary {
+                    snapshot_id: receipt.snapshot_id,
+                    created_at: Some(receipt.created_at),
+                    reason: classify_unreadable_snapshot_reason(&err).to_string(),
+                });
+                if matches!(err, crate::BackupError::Verification(_)) {
+                    if representative_verification_err.is_none() {
+                        representative_verification_err = Some(err);
+                    }
+                } else if representative_other_err.is_none() {
+                    representative_other_err = Some(err);
+                }
+            }
+        }
+    }
+    if snapshots.is_empty() {
+        return Err(representative_verification_err
+            .or(representative_other_err)
+            .unwrap_or_else(|| {
+                crate::BackupError::Verification(
+                    "no readable backups could be unlocked in that folder".into(),
+                )
+            }));
     }
     Ok(RestoreSourcePreview {
         source_kind: RestoreSourceKind::FolderStore,
         snapshots,
+        skipped_snapshots,
+        has_unorderable_skipped,
     })
 }
 
@@ -336,6 +428,13 @@ pub struct RestoreSummary {
     pub db_key_recovered: bool,
     pub remapped: u64,
     pub qualification: String,
+    /// True when a legacy snapshot carried a machine-bound `config/keys.json`
+    /// that could not be decrypted on this destination and was therefore
+    /// omitted so `KeyStorage` boots cleanly without AES-GCM corruption.
+    pub keystore_skipped: bool,
+    /// True when the restored DB carried a custom `app_config.storage_path`
+    /// that was reset to `None` so restored audio matches `<dest>/recordings`.
+    pub storage_path_reset: bool,
 }
 
 /// Restore a snapshot through the FamilyTransition coordinator for safe,
@@ -625,11 +724,52 @@ where
         }
     }
 
+    // 5c. Guard against placing a legacy machine-bound `config/keys.json` onto
+    //     a destination whose `(config/salt.bin, credential-store-key)` cannot
+    //     decrypt it (clean machine or different computer). For `KeyInstall::Skip`
+    //     (scratch/inspection restores), never touch the OS keychain (D5/D6).
+    const KEYSTORE_REL_PATH: &str = "config/keys.json";
+    let has_extracted_keystore = extraction
+        .manifest
+        .entries
+        .iter()
+        .any(|e| e.relative_path == KEYSTORE_REL_PATH);
+    let keystore_skipped = if key_mode != snapshot::KeyInstall::Skip && has_extracted_keystore {
+        verify_no_symlink_ancestors(dest, KEYSTORE_REL_PATH)?;
+        let staged_keystore = staging.join(KEYSTORE_REL_PATH);
+        let dest_config_dir = dest.join("config");
+        if !medical_security::key_storage::can_decrypt_keystore_readonly(
+            &dest_config_dir,
+            &staged_keystore,
+        ) {
+            let _ = std::fs::remove_file(&staged_keystore);
+            true
+        } else {
+            false
+        }
+    } else {
+        false
+    };
+
     // 6. Bind destination members (record what exists) and preserve originals.
-    //    Under `--replace-destination`, also bind every existing file under
-    //    `recordings/` and `config/` plus any other colliding manifest target
+    //    First verify that no existing intermediate parent directory component
+    //    under `dest` for any manifest member being placed is a symlink (e.g.
+    //    `dest/config` for `config/keys.json` or `dest/recordings` for
+    //    `recordings/...`) so `park_and_place` can never traverse outside `dest`.
+    //    Under `--replace-destination`, bind every existing file under
+    //    `recordings/` plus any colliding manifest target actually being placed
     //    so `park_and_place` parks them cleanly before placing replacements.
+    //    Never blanket-walk `config/` — that would park `config/salt.bin` and
+    //    break same-machine `KeyStorage` decryption.
     {
+        for entry in &extraction.manifest.entries {
+            if entry.relative_path == snapshot::DB_KEY_ENTRY_PATH
+                || (keystore_skipped && entry.relative_path == KEYSTORE_REL_PATH)
+            {
+                continue;
+            }
+            verify_no_symlink_ancestors(dest, &entry.relative_path)?;
+        }
         let mut to_bind: Vec<(String, MemberRole)> = vec![
             ("medical.db".into(), MemberRole::Main),
             ("medical.db-wal".into(), MemberRole::Wal),
@@ -637,14 +777,16 @@ where
         ];
         let mut seen: HashSet<String> = to_bind.iter().map(|(p, _)| p.clone()).collect();
         if replace_dest {
-            for (subdir, role) in [
-                ("recordings", MemberRole::Audio),
-                ("config", MemberRole::Other),
-            ] {
-                collect_existing_subdir_members(dest, subdir, role, &mut seen, &mut to_bind)?;
-            }
+            collect_existing_subdir_members(
+                dest,
+                "recordings",
+                MemberRole::Audio,
+                &mut seen,
+                &mut to_bind,
+            )?;
             for entry in &extraction.manifest.entries {
                 if entry.relative_path == snapshot::DB_KEY_ENTRY_PATH
+                    || (keystore_skipped && entry.relative_path == KEYSTORE_REL_PATH)
                     || seen.contains(&entry.relative_path)
                 {
                     continue;
@@ -689,7 +831,7 @@ where
     //    BEFORE staged verification, `record_replacement_member`, and
     //    `park_and_place`. That way the placed DB is never mutated in place
     //    and `rollback()` digest checks stay valid.
-    let remapped = if let Some(ref key) = db_key {
+    let remap_outcome = if let Some(ref key) = db_key {
         snapshot::remap_audio_bindings_in_db(&staging, &canonical_dest, key, &extraction.manifest)
             .map_err(|e| {
             let msg = format!("staged audio remap failed: {e}");
@@ -697,8 +839,10 @@ where
             crate::BackupError::Verification(msg)
         })?
     } else {
-        0u64
+        snapshot::RemapOutcome::default()
     };
+    let remapped = remap_outcome.remapped;
+    let storage_path_reset = remap_outcome.storage_path_reset;
 
     // 7b. Verify the staged tree BEFORE marking verified (D3/D6/Q4):
     //     validate DB key, schema, integrity, FKs, payloads, audio on the
@@ -726,8 +870,10 @@ where
     // 8. Record replacement members from the staged data (after remap so
     //    `medical.db`'s recorded digest matches the exact placed bytes).
     for entry in &extraction.manifest.entries {
-        if entry.relative_path == snapshot::DB_KEY_ENTRY_PATH {
-            continue; // extracted inline above, never a filesystem member
+        if entry.relative_path == snapshot::DB_KEY_ENTRY_PATH
+            || (keystore_skipped && entry.relative_path == KEYSTORE_REL_PATH)
+        {
+            continue; // extracted inline or skipped as undecryptable legacy keystore
         }
         let role = if entry.relative_path == "medical.db" {
             MemberRole::Main
@@ -833,22 +979,79 @@ where
         return Err(crate::BackupError::Setup(msg));
     }
 
+    let files_restored = if keystore_skipped {
+        extraction.files_restored.saturating_sub(1)
+    } else {
+        extraction.files_restored
+    };
     tracing::info!(
         snapshot_id = %extraction.manifest.snapshot_id,
-        files_restored = extraction.files_restored,
+        files_restored = files_restored,
         recording_files = extraction.recording_files,
         db_key_recovered = db_key.is_some(),
         remapped = remapped,
+        keystore_skipped = keystore_skipped,
+        storage_path_reset = storage_path_reset,
         "coordinator restore complete"
     );
     Ok(RestoreSummary {
         snapshot_id: extraction.manifest.snapshot_id.clone(),
-        files_restored: extraction.files_restored,
+        files_restored,
         recording_files: extraction.recording_files,
         db_key_recovered: db_key.is_some(),
         remapped,
         qualification: staged_verification.qualification.clone(),
+        keystore_skipped,
+        storage_path_reset,
     })
+}
+
+/// Verify via `symlink_metadata` that no existing intermediate parent
+/// directory component of `relative_path` under `dest` is a symlink (and
+/// that every existing intermediate component is a real directory). Called
+/// before binding/placing manifest members so `park_and_place` can never
+/// follow a symlinked subdirectory (such as `dest/config` or
+/// `dest/recordings`) and write outside `dest`.
+fn verify_no_symlink_ancestors(dest: &Path, relative_path: &str) -> BackupResult<()> {
+    let full = snapshot::safe_join(dest, relative_path)?;
+    let rel = full.strip_prefix(dest).map_err(|_| {
+        crate::BackupError::Setup("manifest target path escapes destination".into())
+    })?;
+    let mut cur = dest.to_path_buf();
+    if let Some(parent) = rel.parent() {
+        for comp in parent.components() {
+            match comp {
+                Component::Normal(name) => {
+                    cur.push(name);
+                    match std::fs::symlink_metadata(&cur) {
+                        Ok(meta) => {
+                            if meta.file_type().is_symlink() {
+                                return Err(crate::BackupError::Setup(
+                                    "refusing symlink destination parent directory".into(),
+                                ));
+                            }
+                            if !meta.is_dir() {
+                                return Err(crate::BackupError::Setup(
+                                    "destination parent path is not a directory".into(),
+                                ));
+                            }
+                        }
+                        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+                            break;
+                        }
+                        Err(e) => return Err(e.into()),
+                    }
+                }
+                Component::CurDir => {}
+                _ => {
+                    return Err(crate::BackupError::Setup(
+                        "manifest target contains disallowed path component".into(),
+                    ));
+                }
+            }
+        }
+    }
+    Ok(())
 }
 
 /// Recursively collect existing non-directory members under `dest/<subdir>`
@@ -2499,5 +2702,515 @@ mod tests {
         let (db_r, db_m) = make_inputs(crate::coverage::SCOPE_DB_ONLY, 0);
         let db_sum = summarize_snapshot_metadata(&db_r, &db_m, &wrapping).unwrap();
         assert_eq!(db_sum.qualification, "DB_ONLY_LIMITED");
+    }
+
+    struct LegacyKeystoreFixture {
+        _keep_alive: (tempfile::TempDir, tempfile::TempDir),
+        snap_dir: PathBuf,
+        wrapping: [u8; 32],
+        salt_bytes: Vec<u8>,
+    }
+
+    /// Build a real v4 snapshot whose `config/keys.json` was encrypted with
+    /// `KeyStorage` under `cred_root_key` + `src_config_dir/salt.bin`.
+    fn legacy_snapshot_with_real_keystore(cred_root_key: [u8; 32]) -> LegacyKeystoreFixture {
+        let src = tempfile::tempdir().expect("src");
+        let snap_root = tempfile::tempdir().expect("snap root");
+        let db_key = [0x44u8; 32];
+        let wrapping = [0x55u8; 32];
+
+        let db_path = src.path().join("medical.db");
+        let rec_dir = src.path().join("recordings");
+        let config_dir = src.path().join("config");
+        std::fs::create_dir_all(&rec_dir).unwrap();
+        std::fs::create_dir_all(&config_dir).unwrap();
+
+        let db = medical_db::Database::open(&db_path, Some(db_key)).expect("open src db");
+        drop(db);
+
+        let src_provider = TestProvider::with_secrets(std::collections::HashMap::from([(
+            medical_security::keychain::KEYCHAIN_CREDENTIAL_KEY_ACCOUNT.to_string(),
+            cred_root_key,
+        )]));
+        with_test_provider(src_provider, || {
+            let ks = medical_security::key_storage::KeyStorage::open(&config_dir)
+                .expect("open source keystore");
+            ks.store_key("ollama", "legacy-secret-key")
+                .expect("store legacy key");
+        });
+        let salt_bytes = std::fs::read(config_dir.join("salt.bin")).expect("read salt.bin");
+        let keystore_path = config_dir.join("keys.json");
+
+        let lease = medical_db::ownership::try_acquire_exclusive(
+            src.path(),
+            medical_db::ownership::LeaseMode::AppOwner,
+        )
+        .expect("source lease");
+        let receipt = snapshot::build_snapshot(
+            &snapshot::BuildOptions {
+                db_path,
+                recordings_dir: rec_dir,
+                keystore_path: Some(keystore_path),
+                dest_dir: snap_root.path().to_path_buf(),
+                db_key,
+                wrapping_key: wrapping,
+                staging: snapshot::StagingMode::PrivateCopy,
+                scope: crate::coverage::BackupScope::Device,
+                staging_root: None,
+                capacity_probe: None,
+                capture_observer: None,
+            },
+            &lease,
+        )
+        .expect("build legacy snapshot with real keystore");
+        let snap_dir = snap_root.path().join(&receipt.snapshot_id);
+        LegacyKeystoreFixture {
+            _keep_alive: (src, snap_root),
+            snap_dir,
+            wrapping,
+            salt_bytes,
+        }
+    }
+
+    #[test]
+    fn clean_machine_live_restore_skips_undecryptable_legacy_keystore_and_boots_cleanly() {
+        let _guard = serial_test_lock();
+        let src_cred_key = [0xAAu8; 32];
+        let fixture = legacy_snapshot_with_real_keystore(src_cred_key);
+        let snap = &fixture.snap_dir;
+        let wrapping = fixture.wrapping;
+
+        let dest = tempfile::tempdir().expect("clean dest");
+        let summary = with_test_provider(TestProvider::empty(), || {
+            let summary = block_on(restore_with_transition(
+                snap,
+                &wrapping,
+                dest.path(),
+                snapshot::KeyInstall::IfAbsentOrEqual,
+                false,
+                &|_d| Ok(true),
+            ))
+            .expect("clean-machine restore succeeds");
+            assert!(
+                summary.keystore_skipped,
+                "foreign legacy config/keys.json must be skipped on clean machine"
+            );
+            assert!(
+                !dest.path().join("config/keys.json").exists(),
+                "undecryptable keys.json must not be placed on clean machine"
+            );
+            assert!(
+                !dest.path().join("config/salt.bin").exists(),
+                "restore must not mint salt.bin during readonly check"
+            );
+
+            // KeyStorage on the restored clean machine must open and store/read keys cleanly.
+            let ks = medical_security::key_storage::KeyStorage::open(&dest.path().join("config"))
+                .expect("KeyStorage::open on clean restored machine");
+            assert_eq!(ks.get_key("ollama").expect("get_key empty"), None);
+            ks.store_key("ollama", "fresh-machine-key")
+                .expect("store fresh key");
+            assert_eq!(
+                ks.get_key("ollama").expect("get_key fresh").as_deref(),
+                Some("fresh-machine-key")
+            );
+            summary
+        });
+        assert!(summary.db_key_recovered);
+    }
+
+    #[test]
+    fn same_machine_replace_restore_preserves_salt_bin_and_decryptable_keystore() {
+        let _guard = serial_test_lock();
+        let cred_key = [0xBBu8; 32];
+        let fixture = legacy_snapshot_with_real_keystore(cred_key);
+        let snap = &fixture.snap_dir;
+        let wrapping = fixture.wrapping;
+        let salt_bytes = &fixture.salt_bytes;
+
+        let dest = tempfile::tempdir().expect("same-machine dest");
+        std::fs::create_dir_all(dest.path().join("config")).unwrap();
+        std::fs::write(dest.path().join("medical.db"), b"old-db-bytes").unwrap();
+        std::fs::write(dest.path().join("config/salt.bin"), salt_bytes).unwrap();
+
+        let provider = TestProvider::with_secrets(std::collections::HashMap::from([(
+            medical_security::keychain::KEYCHAIN_CREDENTIAL_KEY_ACCOUNT.to_string(),
+            cred_key,
+        )]));
+        with_test_provider(provider, || {
+            let summary = block_on(restore_with_transition(
+                snap,
+                &wrapping,
+                dest.path(),
+                snapshot::KeyInstall::Overwrite,
+                true,
+                &|_d| Ok(true),
+            ))
+            .expect("same-machine replace restore succeeds");
+            assert!(
+                !summary.keystore_skipped,
+                "decryptable same-machine config/keys.json must be restored"
+            );
+            assert_eq!(
+                std::fs::read(dest.path().join("config/salt.bin")).unwrap(),
+                *salt_bytes,
+                "replace_dest must preserve existing config/salt.bin"
+            );
+            let ks = medical_security::key_storage::KeyStorage::open(&dest.path().join("config"))
+                .expect("KeyStorage::open after same-machine restore");
+            assert_eq!(
+                ks.get_key("ollama")
+                    .expect("decrypt restored key")
+                    .as_deref(),
+                Some("legacy-secret-key")
+            );
+        });
+    }
+
+    #[test]
+    fn restore_with_transition_resets_custom_storage_path_and_remaps_audio() {
+        let _guard = serial_test_lock();
+        let src = tempfile::tempdir().expect("src");
+        let custom_storage = tempfile::tempdir().expect("custom storage");
+        let snap_root = tempfile::tempdir().expect("snap root");
+        let db_key = [0xD1u8; 32];
+        let wrapping = [0xD2u8; 32];
+        let db_path = src.path().join("medical.db");
+
+        {
+            let db = medical_db::Database::open(&db_path, Some(db_key)).expect("open src db");
+            let conn = db.conn().expect("conn");
+            let mut cfg = medical_db::settings::SettingsRepo::load_config(&conn).unwrap();
+            cfg.storage_path = Some(custom_storage.path().to_string_lossy().into_owned());
+            medical_db::settings::SettingsRepo::save_config(&conn, &cfg).unwrap();
+        }
+
+        let lease = medical_db::ownership::try_acquire_exclusive(
+            src.path(),
+            medical_db::ownership::LeaseMode::AppOwner,
+        )
+        .expect("source lease");
+        let receipt = snapshot::build_snapshot(
+            &snapshot::BuildOptions {
+                db_path,
+                recordings_dir: custom_storage.path().to_path_buf(),
+                keystore_path: None,
+                dest_dir: snap_root.path().to_path_buf(),
+                db_key,
+                wrapping_key: wrapping,
+                staging: snapshot::StagingMode::PrivateCopy,
+                scope: crate::coverage::BackupScope::Device,
+                staging_root: None,
+                capacity_probe: None,
+                capture_observer: None,
+            },
+            &lease,
+        )
+        .expect("build custom storage_path snapshot");
+        let snap_dir = snap_root.path().join(&receipt.snapshot_id);
+
+        let dest = tempfile::tempdir().expect("dest");
+        let summary = with_test_provider(TestProvider::empty(), || {
+            block_on(restore_with_transition(
+                &snap_dir,
+                &wrapping,
+                dest.path(),
+                snapshot::KeyInstall::IfAbsentOrEqual,
+                false,
+                &|_d| Ok(true),
+            ))
+            .expect("restore succeeds")
+        });
+        assert!(
+            summary.storage_path_reset,
+            "RestoreSummary must report storage_path_reset=true for zero-audio custom storage_path snapshot"
+        );
+        let restored_db =
+            medical_db::Database::open(&dest.path().join("medical.db"), Some(db_key)).unwrap();
+        let cfg =
+            medical_db::settings::SettingsRepo::load_config(&restored_db.conn().unwrap()).unwrap();
+        assert_eq!(cfg.storage_path, None);
+    }
+
+    #[test]
+    fn inspect_restore_source_skips_bad_snapshots_and_damaged_receipts_but_fails_when_zero_unlock()
+    {
+        let _guard = serial_test_lock();
+        let store = tempfile::tempdir().expect("store");
+        let good_key = [0x31u8; 32];
+        let other_key = [0x32u8; 32];
+        let db_key = [0x33u8; 32];
+
+        let build_and_push = |wrap: [u8; 32]| {
+            let src = tempfile::tempdir().unwrap();
+            let snap_root = tempfile::tempdir().unwrap();
+            let db_path = src.path().join("medical.db");
+            let rec_dir = src.path().join("recordings");
+            std::fs::create_dir_all(&rec_dir).unwrap();
+            drop(medical_db::Database::open(&db_path, Some(db_key)).unwrap());
+            let lease = medical_db::ownership::try_acquire_exclusive(
+                src.path(),
+                medical_db::ownership::LeaseMode::AppOwner,
+            )
+            .unwrap();
+            let receipt = snapshot::build_snapshot(
+                &snapshot::BuildOptions {
+                    db_path,
+                    recordings_dir: rec_dir,
+                    keystore_path: None,
+                    dest_dir: snap_root.path().to_path_buf(),
+                    db_key,
+                    wrapping_key: wrap,
+                    staging: snapshot::StagingMode::PrivateCopy,
+                    scope: crate::coverage::BackupScope::Device,
+                    staging_root: None,
+                    capacity_probe: None,
+                    capture_observer: None,
+                },
+                &lease,
+            )
+            .unwrap();
+            let snap_dir = snap_root.path().join(&receipt.snapshot_id);
+            crate::store::push_to_folder(&snap_dir, store.path(), None, &wrap).unwrap();
+            receipt.snapshot_id
+        };
+
+        let healthy_id = build_and_push(good_key);
+        let wrong_key_id = build_and_push(other_key);
+        let corrupt_manifest_id = build_and_push(good_key);
+        let damaged_receipt_id = build_and_push(good_key);
+
+        // Corrupt one manifest (make writable first since store files are 0444).
+        let corrupt_manifest_path = store
+            .path()
+            .join(&corrupt_manifest_id)
+            .join(snapshot::MANIFEST_FILE);
+        crate::agent::make_writable_file(&corrupt_manifest_path);
+        std::fs::write(&corrupt_manifest_path, b"corrupted-manifest-bytes").unwrap();
+
+        // Damage one committed receipt.
+        let damaged_receipt_path = store
+            .path()
+            .join(&damaged_receipt_id)
+            .join(snapshot::RECEIPT_FILE);
+        crate::agent::make_writable_file(&damaged_receipt_path);
+        std::fs::write(&damaged_receipt_path, b"{truncated-receipt").unwrap();
+
+        // 1. Mixed store with good_key: unlocks healthy_id and reports 3 skipped entries.
+        let preview = inspect_restore_source(store.path(), &good_key)
+            .expect("healthy snapshot must still unlock when sibling snapshots are damaged");
+        assert_eq!(preview.snapshots.len(), 1);
+        assert_eq!(preview.snapshots[0].snapshot_id, healthy_id);
+        assert_eq!(preview.skipped_snapshots.len(), 3);
+        assert!(preview.has_unorderable_skipped);
+        assert!(
+            preview
+                .skipped_snapshots
+                .iter()
+                .any(|s| s.snapshot_id == wrong_key_id && s.created_at.is_some())
+        );
+        assert!(
+            preview
+                .skipped_snapshots
+                .iter()
+                .any(|s| s.snapshot_id == corrupt_manifest_id && s.created_at.is_some())
+        );
+        assert!(
+            preview
+                .skipped_snapshots
+                .iter()
+                .any(|s| s.snapshot_id == damaged_receipt_id && s.created_at.is_none())
+        );
+        // No raw filesystem paths leak into PHI-safe reasons.
+        let store_path_str = store.path().to_string_lossy();
+        for skipped in &preview.skipped_snapshots {
+            assert!(!skipped.reason.contains(store_path_str.as_ref()));
+        }
+
+        // 2. Wrong key for every snapshot fails closed with Verification error.
+        let err = inspect_restore_source(store.path(), &[0xFFu8; 32])
+            .expect_err("zero readable snapshots must fail closed");
+        assert!(
+            matches!(err, crate::BackupError::Verification(_)),
+            "expected Verification error when wrong key fails all snapshots, got: {err:?}"
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn inspect_restore_source_refuses_symlinked_metadata_in_snapshot_dir_and_folder_store() {
+        use std::os::unix::fs::symlink;
+
+        let ((_src, _snap_root), real_snap, wrapping, _db_key) = empty_v4_snapshot();
+        let real_receipt = real_snap.join(snapshot::RECEIPT_FILE);
+        let real_manifest = real_snap.join(snapshot::MANIFEST_FILE);
+        let real_id = real_snap
+            .file_name()
+            .and_then(|n| n.to_str())
+            .unwrap()
+            .to_string();
+
+        // 1. SnapshotDir with symlinked manifest.json.enc must fail closed.
+        let sym_manifest_snap = tempfile::tempdir().unwrap();
+        std::fs::copy(
+            &real_receipt,
+            sym_manifest_snap.path().join(snapshot::RECEIPT_FILE),
+        )
+        .unwrap();
+        symlink(
+            &real_manifest,
+            sym_manifest_snap.path().join(snapshot::MANIFEST_FILE),
+        )
+        .unwrap();
+        assert!(
+            inspect_restore_source(sym_manifest_snap.path(), &wrapping).is_err(),
+            "SnapshotDir with symlinked manifest.json.enc must be refused"
+        );
+
+        // 2. SnapshotDir with symlinked receipt.json must fail closed.
+        let sym_receipt_snap = tempfile::tempdir().unwrap();
+        symlink(
+            &real_receipt,
+            sym_receipt_snap.path().join(snapshot::RECEIPT_FILE),
+        )
+        .unwrap();
+        std::fs::copy(
+            &real_manifest,
+            sym_receipt_snap.path().join(snapshot::MANIFEST_FILE),
+        )
+        .unwrap();
+        assert!(
+            inspect_restore_source(sym_receipt_snap.path(), &wrapping).is_err(),
+            "SnapshotDir with symlinked receipt.json must be refused"
+        );
+
+        // 3. FolderStore: symlinked snapshot dir is ignored; committed snapshot with
+        //    symlinked manifest.json.enc is skipped as unreadable (never followed).
+        let store = tempfile::tempdir().unwrap();
+        crate::store::push_to_folder(&real_snap, store.path(), None, &wrapping).unwrap();
+
+        // Add a second committed entry whose manifest.json.enc is a symlink.
+        let sym_entry_id = "snap-20260909T120500Z-symm01";
+        let sym_entry_dir = store.path().join(sym_entry_id);
+        std::fs::create_dir_all(&sym_entry_dir).unwrap();
+        let mut fake_receipt: snapshot::SnapshotReceipt =
+            serde_json::from_slice(&std::fs::read(&real_receipt).unwrap()).unwrap();
+        fake_receipt.snapshot_id = sym_entry_id.into();
+        std::fs::write(
+            sym_entry_dir.join(snapshot::RECEIPT_FILE),
+            serde_json::to_vec(&fake_receipt).unwrap(),
+        )
+        .unwrap();
+        std::fs::write(sym_entry_dir.join(crate::agent::COMMITTED_MARKER), b"1").unwrap();
+        symlink(&real_manifest, sym_entry_dir.join(snapshot::MANIFEST_FILE)).unwrap();
+
+        let preview = inspect_restore_source(store.path(), &wrapping)
+            .expect("healthy sibling snapshot must still unlock");
+        assert_eq!(preview.source_kind, RestoreSourceKind::FolderStore);
+        assert_eq!(preview.snapshots.len(), 1);
+        assert_eq!(preview.snapshots[0].snapshot_id, real_id);
+        assert_eq!(preview.skipped_snapshots.len(), 1);
+        assert_eq!(preview.skipped_snapshots[0].snapshot_id, sym_entry_id);
+        assert_eq!(
+            preview.skipped_snapshots[0].reason,
+            "Backup metadata file is missing or unreadable"
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn replace_dest_refuses_symlinked_intermediate_parent_directories() {
+        use std::os::unix::fs::symlink;
+
+        let _guard = serial_test_lock();
+        let cred_key = [0xCCu8; 32];
+        let fixture = legacy_snapshot_with_real_keystore(cred_key);
+        let snap = &fixture.snap_dir;
+        let wrapping = fixture.wrapping;
+
+        // External target directory containing a matching salt.bin (so readonly
+        // decrypt check would otherwise report decryptable if it followed dest/config).
+        let outside = tempfile::tempdir().expect("outside dir");
+        std::fs::write(outside.path().join("salt.bin"), &fixture.salt_bytes).unwrap();
+
+        // 1. Live replace_dest with symlinked `dest/config` must fail closed before placing keys.json.
+        {
+            let dest = tempfile::tempdir().expect("dest");
+            std::fs::write(dest.path().join("medical.db"), b"old-db").unwrap();
+            symlink(outside.path(), dest.path().join("config")).unwrap();
+
+            let provider = TestProvider::with_secrets(std::collections::HashMap::from([(
+                medical_security::keychain::KEYCHAIN_CREDENTIAL_KEY_ACCOUNT.to_string(),
+                cred_key,
+            )]));
+            let err = with_test_provider(provider, || {
+                block_on(restore_with_transition(
+                    snap,
+                    &wrapping,
+                    dest.path(),
+                    snapshot::KeyInstall::Overwrite,
+                    true,
+                    &|_d| Ok(true),
+                ))
+            })
+            .expect_err("symlinked dest/config must be refused under live replace_dest");
+            assert!(
+                err.to_string().contains("symlink"),
+                "expected symlink refusal error, got: {err}"
+            );
+            assert!(
+                !outside.path().join("keys.json").exists(),
+                "keys.json must never be placed outside dest through symlinked dest/config"
+            );
+        }
+
+        // 2. Skip + replace_dest with symlinked `dest/config` must ALSO fail closed.
+        {
+            let dest = tempfile::tempdir().expect("dest skip");
+            std::fs::write(dest.path().join("medical.db"), b"old-db").unwrap();
+            symlink(outside.path(), dest.path().join("config")).unwrap();
+
+            let err = with_test_provider(TestProvider::empty(), || {
+                block_on(restore_with_transition(
+                    snap,
+                    &wrapping,
+                    dest.path(),
+                    snapshot::KeyInstall::Skip,
+                    true,
+                    &|_d| Err("resolver must not be consulted for Skip".into()),
+                ))
+            })
+            .expect_err("symlinked dest/config must be refused under Skip + replace_dest");
+            assert!(
+                err.to_string().contains("symlink"),
+                "expected symlink refusal error, got: {err}"
+            );
+            assert!(
+                !outside.path().join("keys.json").exists(),
+                "keys.json must never escape dest through symlinked dest/config"
+            );
+        }
+
+        // 3. Nested intermediate symlink component (e.g. `dest/recordings` or `dest/a/b`)
+        //    is caught directly by `verify_no_symlink_ancestors`.
+        {
+            let dest = tempfile::tempdir().expect("dest nested");
+            std::fs::create_dir_all(dest.path().join("a")).unwrap();
+            symlink(outside.path(), dest.path().join("a").join("b")).unwrap();
+            symlink(outside.path(), dest.path().join("recordings")).unwrap();
+
+            assert!(
+                verify_no_symlink_ancestors(dest.path(), "a/b/c.bin").is_err(),
+                "nested symlink ancestor a/b must be refused"
+            );
+            assert!(
+                verify_no_symlink_ancestors(dest.path(), "recordings/rec-1.enc").is_err(),
+                "symlinked recordings ancestor must be refused"
+            );
+            assert!(
+                verify_no_symlink_ancestors(dest.path(), "nonexistent/sub/file.bin").is_ok(),
+                "non-existent intermediate dirs are valid"
+            );
+        }
     }
 }

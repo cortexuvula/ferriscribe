@@ -950,13 +950,10 @@ pub async fn backup_escrow_init(out_dir: String) -> AppResult<EscrowArtifacts> {
                 out.display()
             )));
         }
-        let wrapping = keys::load_or_create_wrapping_key().map_err(backup_err)?;
         let sheet = out.join(escrow::SHEET_FILENAME);
         let usb = out.join(escrow::USB_FILENAME);
-        escrow::write_recovery_sheet(&sheet, &wrapping)
-            .map_err(|e| AppError::Config(format!("escrow: {e}")))?;
-        escrow::write_usb_file(&usb, &wrapping)
-            .map_err(|e| AppError::Config(format!("escrow: {e}")))?;
+        let wrapping =
+            keys::init_or_load_escrowed_wrapping_key(&sheet, &usb).map_err(backup_err)?;
         Ok(EscrowArtifacts {
             sheet_path: sheet.to_string_lossy().into_owned(),
             usb_path: usb.to_string_lossy().into_owned(),
@@ -1241,19 +1238,97 @@ pub(crate) fn parse_plist_schedule_time(xml: &str) -> Option<(u32, u32)> {
     (hour <= 23 && minute <= 59).then_some((hour, minute))
 }
 
-/// Extract the first `ProgramArguments` string (the staged sidecar path) from
-/// an installed FerriScribe launchd plist.
-fn parse_plist_binary_path(xml: &str) -> Option<PathBuf> {
-    let section = xml.split_once("<key>ProgramArguments</key>")?.1;
-    let arr = section.split_once("<array>")?.1;
-    let first = arr.split_once("<string>")?.1.split_once("</string>")?.0;
-    let unescaped = first
-        .replace("&lt;", "<")
+fn xml_unescape(raw: &str) -> String {
+    raw.replace("&lt;", "<")
         .replace("&gt;", ">")
         .replace("&quot;", "\"")
         .replace("&apos;", "'")
-        .replace("&amp;", "&");
-    (!unescaped.trim().is_empty()).then(|| PathBuf::from(unescaped))
+        .replace("&amp;", "&")
+}
+
+/// Extract all `<string>` entries from `<key>ProgramArguments</key><array>…</array>`
+/// in a launchd plist rendered by `schedule::render_plist`.
+fn parse_plist_program_args(xml: &str) -> Option<Vec<String>> {
+    let section = xml.split_once("<key>ProgramArguments</key>")?.1;
+    let after_open = section.split_once("<array>")?.1;
+    let array_body = after_open.split_once("</array>")?.0;
+    let mut args = Vec::new();
+    let mut rest = array_body;
+    while let Some((_, after_tag)) = rest.split_once("<string>") {
+        let (raw, tail) = after_tag.split_once("</string>")?;
+        args.push(xml_unescape(raw));
+        rest = tail;
+    }
+    Some(args)
+}
+
+fn plist_flag_value(args: &[String], flag: &str) -> Option<String> {
+    let prefix = format!("{flag}=");
+    let mut i = 0;
+    while i < args.len() {
+        if args[i] == flag {
+            return args.get(i + 1).cloned();
+        }
+        if let Some(val) = args[i].strip_prefix(&prefix) {
+            return Some(val.to_string());
+        }
+        i += 1;
+    }
+    None
+}
+
+fn plist_has_flag(args: &[String], flag: &str) -> bool {
+    let prefix = format!("{flag}=");
+    args.iter().any(|a| a == flag || a.starts_with(&prefix))
+}
+
+/// Extract an environment variable string value from `<key>EnvironmentVariables</key>`
+/// in a launchd plist.
+fn parse_plist_env_var(xml: &str, key: &str) -> Option<String> {
+    let section = xml.split_once("<key>EnvironmentVariables</key>")?.1;
+    let after_dict = section.split_once("<dict>")?.1;
+    let dict_body = after_dict.split_once("</dict>")?.0;
+    let key_tag = format!("<key>{key}</key>");
+    let after_key = dict_body.split_once(&key_tag)?.1;
+    let trimmed = after_key.trim_start();
+    let after_open = trimmed.strip_prefix("<string>")?;
+    let raw = after_open.split_once("</string>")?.0;
+    Some(xml_unescape(raw))
+}
+
+/// Parse the existing off-machine (or local-only) destination from a launchd
+/// plist so a `storage_path`-only refresh can preserve CLI-installed `--dest`
+/// or `--url` + `FERRISCRIBE_BACKUP_APPEND_TOKEN` destinations when SQLite
+/// `app_config` has no backup destination configured.
+fn parse_plist_destination(xml: &str) -> Option<EffectiveDestination> {
+    let args = parse_plist_program_args(xml)?;
+    if let Some(dest) = plist_flag_value(&args, "--dest").filter(|s| !s.trim().is_empty()) {
+        return Some(EffectiveDestination::Folder { path: dest });
+    }
+    if let Some(url) = plist_flag_value(&args, "--url").filter(|s| !s.trim().is_empty()) {
+        let token = parse_plist_env_var(xml, "FERRISCRIBE_BACKUP_APPEND_TOKEN")
+            .or_else(|| plist_flag_value(&args, "--token"))
+            .unwrap_or_default();
+        return Some(EffectiveDestination::Agent { url, token });
+    }
+    Some(EffectiveDestination::LocalOnly)
+}
+
+fn paths_match(a: &std::path::Path, b: &std::path::Path) -> bool {
+    if a == b {
+        return true;
+    }
+    match (std::fs::canonicalize(a), std::fs::canonicalize(b)) {
+        (Ok(ca), Ok(cb)) => ca == cb,
+        _ => false,
+    }
+}
+
+/// Extract the first `ProgramArguments` string (the staged sidecar path) from
+/// an installed FerriScribe launchd plist.
+fn parse_plist_binary_path(xml: &str) -> Option<PathBuf> {
+    let first = parse_plist_program_args(xml)?.into_iter().next()?;
+    (!first.trim().is_empty()).then(|| PathBuf::from(first))
 }
 
 /// Atomically write raw plist bytes with owner-only (0600) permissions on Unix,
@@ -1354,7 +1429,7 @@ fn reload_launchd_plist(path: &std::path::Path) -> AppResult<()> {
 
 /// Roll back a plist file after a DB commit failure: restore previous bytes if
 /// a plist existed beforehand, otherwise remove the newly installed plist.
-fn restore_plist_at_path(
+pub(crate) fn restore_plist_at_path(
     plist_path: &std::path::Path,
     prev_bytes: Option<Vec<u8>>,
     run_launchctl: bool,
@@ -1380,13 +1455,15 @@ fn restore_plist_at_path(
 }
 
 /// Build a `ScheduleConfig` from an `EffectiveDestination` and app paths.
+/// Scheduled launchd plists intentionally omit `--recordings-dir` (`None`) so
+/// `ferriscribe-backup backup-and-push` always resolves the live `storage_path`
+/// read-only from `medical.db`.
 fn build_schedule_config(
     binary_path: PathBuf,
     hour: u32,
     minute: u32,
     destination: &EffectiveDestination,
     data_dir: &std::path::Path,
-    recordings_dir: PathBuf,
 ) -> schedule::ScheduleConfig {
     schedule::ScheduleConfig {
         binary_path,
@@ -1405,23 +1482,43 @@ fn build_schedule_config(
             _ => None,
         },
         snapshots_dir: data_dir.join("backups"),
-        recordings_dir,
+        data_dir: data_dir.to_path_buf(),
+        recordings_dir: None,
         log_dir: data_dir.join("logs"),
     }
 }
 
 /// If a launchd schedule plist already exists at `plist_path`, rewrite it to
-/// reflect the updated destination/credentials while preserving the scheduled
-/// `(hour, minute)`. Returns `Ok(Some(previous_bytes))` when an existing plist
-/// was updated (so the caller can roll back on DB failure), or `Ok(None)` when
-/// no plist was installed (never installs a new schedule).
+/// reflect the updated destination/credentials (and strip any legacy baked
+/// `--recordings-dir`) while preserving the scheduled `(hour, minute)`.
+/// Returns `Ok(Some(previous_bytes))` when an existing plist was updated (so
+/// the caller can roll back on DB failure), or `Ok(None)` when no plist was
+/// installed (never installs a new schedule).
 fn sync_plist_at_path(
     plist_path: &std::path::Path,
     data_dir: &std::path::Path,
-    config: &medical_core::types::settings::AppConfig,
+    _config: &medical_core::types::settings::AppConfig,
     destination: &EffectiveDestination,
     run_launchctl: bool,
 ) -> AppResult<Option<Vec<u8>>> {
+    sync_plist_at_path_with_reload(plist_path, data_dir, destination, |p| {
+        if run_launchctl {
+            reload_launchd_plist(p)
+        } else {
+            Ok(())
+        }
+    })
+}
+
+fn sync_plist_at_path_with_reload<R>(
+    plist_path: &std::path::Path,
+    data_dir: &std::path::Path,
+    destination: &EffectiveDestination,
+    reload_fn: R,
+) -> AppResult<Option<Vec<u8>>>
+where
+    R: Fn(&std::path::Path) -> AppResult<()>,
+{
     match std::fs::symlink_metadata(plist_path) {
         Ok(meta) if meta.file_type().is_symlink() => {
             return Err(AppError::Config(
@@ -1450,29 +1547,104 @@ fn sync_plist_at_path(
         .ok()
         .or_else(|| parse_plist_binary_path(&xml))
         .unwrap_or_else(|| data_dir.join("bin").join("ferriscribe-backup"));
-    let recordings_dir = recordings_dir_for(config, data_dir);
-    let cfg = build_schedule_config(
-        binary_path,
-        hour,
-        minute,
-        destination,
-        data_dir,
-        recordings_dir,
-    );
+    let cfg = build_schedule_config(binary_path, hour, minute, destination, data_dir);
     let rendered = schedule::render_plist(&cfg);
     write_plist_bytes_private(plist_path, rendered.as_bytes())?;
-    if run_launchctl && let Err(e) = reload_launchd_plist(plist_path) {
+    if let Err(e) = reload_fn(plist_path) {
         if let Err(rb_err) = write_plist_bytes_private(plist_path, &prev_bytes) {
             warn!(
                 error = %rb_err,
                 "failed to roll back backup schedule plist after launchctl load failure"
             );
         } else {
-            let _ = reload_launchd_plist(plist_path);
+            let _ = reload_fn(plist_path);
         }
         return Err(e);
     }
     Ok(Some(prev_bytes))
+}
+
+/// Reload an installed launchd plist on macOS (exposed for `commands::settings`
+/// coordinated plist sync on `storage_path` change).
+pub(crate) fn sync_plist_reload_for_settings(plist_path: &std::path::Path) -> AppResult<()> {
+    reload_launchd_plist(plist_path)
+}
+
+/// Refresh any installed macOS launchd plist when `storage_path` changes so
+/// legacy plists carrying an explicit `--recordings-dir` (or missing
+/// `--data-dir`) are updated before SQLite commits the new `storage_path`.
+///
+/// - Checks plist existence BEFORE inspecting SQLite backup config so legacy or
+///   incomplete backup config never blocks `storage_path` saves when no plist
+///   is installed.
+/// - Skips rewriting (`Ok(None)`) when an existing plist already omits
+///   `--recordings-dir` and already carries a matching `--data-dir` (leaving
+///   freshly installed CLI/GUI schedules untouched).
+/// - When rewriting IS needed, falls back to the existing plist's destination
+///   (`--dest`, or `--url` + `FERRISCRIBE_BACKUP_APPEND_TOKEN`) if SQLite
+///   `app_config` resolves to `LocalOnly` or fails `merge_destination`, so
+///   CLI-installed off-machine schedules are never silently downgraded.
+pub(crate) fn sync_plist_for_storage_path_change_with_reload<R>(
+    data_dir: &std::path::Path,
+    config: &medical_core::types::settings::AppConfig,
+    plist_override: Option<&std::path::Path>,
+    reload_fn: R,
+) -> AppResult<Option<(PathBuf, Vec<u8>)>>
+where
+    R: Fn(&std::path::Path) -> AppResult<()>,
+{
+    let plist_path = match plist_override {
+        Some(p) => p.to_path_buf(),
+        None => {
+            if !cfg!(target_os = "macos") {
+                return Ok(None);
+            }
+            schedule::plist_path().map_err(backup_err)?
+        }
+    };
+    match std::fs::symlink_metadata(&plist_path) {
+        Ok(meta) if meta.file_type().is_symlink() => {
+            return Err(AppError::Config(
+                "refusing to sync launchd plist through a symlink".into(),
+            ));
+        }
+        Ok(_) => {}
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+        Err(e) => {
+            return Err(AppError::Config(format!(
+                "failed to inspect installed backup schedule: {e}"
+            )));
+        }
+    }
+    let prev_bytes = std::fs::read(&plist_path)
+        .map_err(|e| AppError::Config(format!("failed to read installed backup schedule: {e}")))?;
+    let xml = String::from_utf8_lossy(&prev_bytes);
+    if let Some(args) = parse_plist_program_args(&xml) {
+        let has_recordings_dir = plist_has_flag(&args, "--recordings-dir");
+        let has_matching_data_dir = plist_flag_value(&args, "--data-dir")
+            .is_some_and(|v| paths_match(std::path::Path::new(&v), data_dir));
+        if !has_recordings_dir && has_matching_data_dir {
+            return Ok(None);
+        }
+    }
+
+    let mut cfg_clone = config.clone();
+    cfg_clone.migrate();
+    let plist_dest = parse_plist_destination(&xml);
+    let destination = match merge_destination(&mut cfg_clone, None, None, None) {
+        Ok(EffectiveDestination::LocalOnly) => {
+            plist_dest.unwrap_or(EffectiveDestination::LocalOnly)
+        }
+        Ok(dest) => dest,
+        Err(merge_err) => match plist_dest {
+            Some(dest) => dest,
+            None => return Err(merge_err),
+        },
+    };
+    match sync_plist_at_path_with_reload(&plist_path, data_dir, &destination, reload_fn)? {
+        Some(prev) => Ok(Some((plist_path, prev))),
+        None => Ok(None),
+    }
 }
 
 /// macOS-only production wrapper around [`sync_plist_at_path`]. No-op on
@@ -1517,6 +1689,10 @@ where
             "time must be a valid 24h hour/minute".into(),
         ));
     }
+    // Require an already-escrowed wrapping key BEFORE staging/installing a
+    // launchd schedule so scheduled nightly backups can never run without an
+    // escrowed recovery copy.
+    let _wrapping = require_existing_wrapping_key()?;
     let validated_dest = match dest_path
         .as_deref()
         .map(str::trim)
@@ -1554,7 +1730,6 @@ where
         minute,
         &destination,
         data_dir,
-        recordings_dir,
     );
     let (binary_path, plist_name) = match install_fn(&placeholder_cfg) {
         Ok(res) => res,
@@ -1580,6 +1755,50 @@ where
     Ok((binary_path, plist_name))
 }
 
+/// Run [`install_schedule_inner`] serialized behind `cohere_settings_lock` on
+/// Tokio's blocking pool so OS keychain access (`require_existing_wrapping_key`),
+/// filesystem staging, and `launchctl` never block an async worker thread.
+#[allow(clippy::too_many_arguments)]
+async fn install_schedule_blocking<P, F, R>(
+    db: std::sync::Arc<medical_db::Database>,
+    data_dir: PathBuf,
+    hour: u32,
+    minute: u32,
+    url: Option<String>,
+    token: Option<String>,
+    dest_path: Option<String>,
+    prepare_hooks: P,
+) -> AppResult<(PathBuf, String)>
+where
+    P: FnOnce(&std::path::Path) -> AppResult<(F, R)> + Send + 'static,
+    F: FnOnce(&schedule::ScheduleConfig) -> AppResult<(PathBuf, String)>,
+    R: FnOnce(),
+{
+    if hour > 23 || minute > 59 {
+        return Err(AppError::InvalidInput(
+            "time must be a valid 24h hour/minute".into(),
+        ));
+    }
+    let mutation = medical_stt_providers::models::cohere_settings_lock().await;
+    tokio::task::spawn_blocking(move || -> AppResult<(PathBuf, String)> {
+        let _mutation = mutation;
+        let (install_fn, rollback_fn) = prepare_hooks(&data_dir)?;
+        install_schedule_inner(
+            &db,
+            &data_dir,
+            hour,
+            minute,
+            url,
+            token,
+            dest_path,
+            install_fn,
+            rollback_fn,
+        )
+    })
+    .await
+    .map_err(|e| AppError::Config(format!("schedule task: {e}")))?
+}
+
 /// Install the daily launchd agent (macOS only). Stages the bundled
 /// sidecar to the stable `bin/` copy the plist points at, writes + loads
 /// the plist BEFORE committing the target URL + append token to AppConfig
@@ -1599,54 +1818,39 @@ pub async fn backup_install_schedule(
             "scheduled backups are macOS-only in this build (launchd); see the README for Linux systemd instructions".into(),
         ));
     }
-    if hour > 23 || minute > 59 {
-        return Err(AppError::InvalidInput(
-            "time must be a valid 24h hour/minute".into(),
-        ));
-    }
 
     let db = std::sync::Arc::clone(&state.db);
     let data_dir = state.data_dir.clone();
-    let mutation = medical_stt_providers::models::cohere_settings_lock().await;
     let (binary_path, plist_name) =
-        tokio::task::spawn_blocking(move || -> AppResult<(PathBuf, String)> {
-            let _mutation = mutation;
+        install_schedule_blocking(db, data_dir, hour, minute, url, token, dest_path, |dir| {
             let plist_target = schedule::plist_path().map_err(backup_err)?;
             let prev_plist_bytes = std::fs::read(&plist_target).ok();
-            install_schedule_inner(
-                &db,
-                &data_dir,
-                hour,
-                minute,
-                url,
-                token,
-                dest_path,
-                |template| {
-                    let binary =
-                        schedule::ensure_binary_copy(&data_dir.join("bin")).map_err(backup_err)?;
-                    let cfg = schedule::ScheduleConfig {
-                        binary_path: binary.clone(),
-                        hour: template.hour,
-                        minute: template.minute,
-                        url: template.url.clone(),
-                        token: template.token.clone(),
-                        dest_dir: template.dest_dir.clone(),
-                        snapshots_dir: template.snapshots_dir.clone(),
-                        recordings_dir: template.recordings_dir.clone(),
-                        log_dir: template.log_dir.clone(),
-                    };
-                    let plist = schedule::install(&cfg).map_err(backup_err)?;
-                    let name = plist
-                        .file_name()
-                        .map(|n| n.to_string_lossy().into_owned())
-                        .unwrap_or_default();
-                    Ok((binary, name))
-                },
-                || restore_plist_at_path(&plist_target, prev_plist_bytes, true),
-            )
+            let bin_dir = dir.join("bin");
+            let install_fn = move |template: &schedule::ScheduleConfig| {
+                let binary = schedule::ensure_binary_copy(&bin_dir).map_err(backup_err)?;
+                let cfg = schedule::ScheduleConfig {
+                    binary_path: binary.clone(),
+                    hour: template.hour,
+                    minute: template.minute,
+                    url: template.url.clone(),
+                    token: template.token.clone(),
+                    dest_dir: template.dest_dir.clone(),
+                    data_dir: template.data_dir.clone(),
+                    snapshots_dir: template.snapshots_dir.clone(),
+                    recordings_dir: template.recordings_dir.clone(),
+                    log_dir: template.log_dir.clone(),
+                };
+                let plist = schedule::install(&cfg).map_err(backup_err)?;
+                let name = plist
+                    .file_name()
+                    .map(|n| n.to_string_lossy().into_owned())
+                    .unwrap_or_default();
+                Ok((binary, name))
+            };
+            let rollback_fn = move || restore_plist_at_path(&plist_target, prev_plist_bytes, true);
+            Ok((install_fn, rollback_fn))
         })
-        .await
-        .map_err(|e| AppError::Config(format!("schedule task: {e}")))??;
+        .await?;
 
     Ok(format!(
         "Daily backup scheduled at {hour:02}:{minute:02} ({plist_name}); tool staged at {}",
@@ -1779,7 +1983,8 @@ pub async fn backup_run_now(
         data_dir: data_dir.clone(),
         db_path: data_dir.join("medical.db"),
         recordings_dir: recordings_dir_for(&config, &data_dir),
-        keystore_path: Some(data_dir.join("config").join("keys.json")),
+        // Machine-bound config/keys.json is never copied into new production snapshots.
+        keystore_path: None,
         target,
         keep_local: 14,
         staging_root: None,
@@ -1924,9 +2129,27 @@ fn run_restore_drill_inner(
             let preview =
                 medical_backup::restore_flow::inspect_restore_source(&store_root, wrapping)
                     .map_err(backup_err)?;
+            if preview.has_unorderable_skipped {
+                return Err(AppError::Config(
+                    "The latest backup in your backup folder could not be verified because one or \
+                     more committed backup receipts are missing or damaged."
+                        .into(),
+                ));
+            }
             let newest = preview.snapshots.first().cloned().ok_or_else(|| {
                 AppError::Config("No completed backups found in your backup folder yet.".into())
             })?;
+            if preview
+                .skipped_snapshots
+                .iter()
+                .any(|s| s.created_at.is_some_and(|t| t >= newest.created_at))
+            {
+                return Err(AppError::Config(
+                    "The newest backup snapshot in your backup folder could not be read or \
+                     decrypted — restore drill failed."
+                        .into(),
+                ));
+            }
             let assembled = medical_backup::store::assemble_from_folder(
                 &store_root,
                 Some(&newest.snapshot_id),
@@ -1938,26 +2161,112 @@ fn run_restore_drill_inner(
         }
         EffectiveDestination::LocalOnly => {
             let backups_dir = data_dir.join("backups");
+            let entries = match std::fs::read_dir(&backups_dir) {
+                Ok(entries) => entries,
+                Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+                    return Err(AppError::Config(
+                        "No local backups exist yet — run a backup first.".into(),
+                    ));
+                }
+                Err(e) => {
+                    return Err(AppError::Config(format!(
+                        "Could not read local backups directory: {e}"
+                    )));
+                }
+            };
             let mut candidates: Vec<(
                 PathBuf,
                 medical_backup::restore_flow::RestoreSnapshotSummary,
             )> = Vec::new();
-            if let Ok(entries) = std::fs::read_dir(&backups_dir) {
-                for entry in entries.flatten() {
-                    let p = entry.path();
-                    if p.is_dir()
-                        && let Ok(prev) =
-                            medical_backup::restore_flow::inspect_restore_source(&p, wrapping)
-                        && let Some(first) = prev.snapshots.into_iter().next()
-                    {
-                        candidates.push((p, first));
-                    }
+            let mut unreadable_timestamps: Vec<chrono::DateTime<chrono::Utc>> = Vec::new();
+            let mut has_damaged_receipt = false;
+
+            for entry in entries {
+                let entry = entry.map_err(|e| {
+                    AppError::Config(format!("Could not read local backup entry: {e}"))
+                })?;
+                let file_type = entry.file_type().map_err(|e| {
+                    AppError::Config(format!("Could not inspect local backup entry: {e}"))
+                })?;
+                if file_type.is_symlink() || !file_type.is_dir() {
+                    continue;
+                }
+                let file_name = entry.file_name();
+                let Some(dir_name) = file_name.to_str() else {
+                    has_damaged_receipt = true;
+                    continue;
+                };
+                if dir_name.starts_with('.') {
+                    continue;
+                }
+                let p = entry.path();
+                let receipt_path = p.join(medical_backup::snapshot::RECEIPT_FILE);
+                let Ok(receipt_bytes) =
+                    medical_security::secure_fs::read_file_nofollow(&receipt_path)
+                else {
+                    has_damaged_receipt = true;
+                    continue;
+                };
+                let Ok(receipt) = serde_json::from_slice::<medical_backup::snapshot::SnapshotReceipt>(
+                    &receipt_bytes,
+                ) else {
+                    has_damaged_receipt = true;
+                    continue;
+                };
+                if receipt.snapshot_id != dir_name {
+                    has_damaged_receipt = true;
+                    continue;
+                }
+                let manifest_path = p.join(medical_backup::snapshot::MANIFEST_FILE);
+                let inspect_res = medical_security::secure_fs::read_file_nofollow(&manifest_path)
+                    .map_err(medical_backup::BackupError::from)
+                    .and_then(|manifest_bytes| {
+                        medical_backup::restore_flow::summarize_snapshot_metadata(
+                            &receipt,
+                            &manifest_bytes,
+                            wrapping,
+                        )
+                    });
+                match inspect_res {
+                    Ok(summary) => candidates.push((p, summary)),
+                    Err(_) => unreadable_timestamps.push(receipt.created_at),
                 }
             }
-            candidates.sort_by_key(|(_, s)| std::cmp::Reverse(s.created_at));
-            candidates.into_iter().next().ok_or_else(|| {
-                AppError::Config("No local backups exist yet — run a backup first.".into())
-            })?
+
+            if has_damaged_receipt {
+                return Err(AppError::Config(
+                    "The latest local backup could not be verified because one or more local \
+                     backup receipts are missing or damaged."
+                        .into(),
+                ));
+            }
+            candidates.sort_by(|(_, a), (_, b)| {
+                b.created_at
+                    .cmp(&a.created_at)
+                    .then_with(|| b.snapshot_id.cmp(&a.snapshot_id))
+            });
+            let (newest_dir, newest) = candidates.into_iter().next().ok_or_else(|| {
+                if !unreadable_timestamps.is_empty() {
+                    AppError::Config(
+                        "The newest local backup snapshot could not be read or decrypted — \
+                         restore drill failed."
+                            .into(),
+                    )
+                } else {
+                    AppError::Config("No local backups exist yet — run a backup first.".into())
+                }
+            })?;
+            if unreadable_timestamps
+                .iter()
+                .any(|&t| t >= newest.created_at)
+            {
+                return Err(AppError::Config(
+                    "The newest local backup snapshot could not be read or decrypted — \
+                     restore drill failed."
+                        .into(),
+                ));
+            }
+            (newest_dir, newest)
         }
         EffectiveDestination::Agent { .. } => {
             return Err(AppError::InvalidInput(
@@ -2516,7 +2825,7 @@ fn destination_overlaps_app_data(
     overlaps_data || overlaps_rec
 }
 
-fn reject_overlapping_backup_destination(
+pub(crate) fn reject_overlapping_backup_destination(
     dest: &std::path::Path,
     data_dir: &std::path::Path,
     recordings_dir: &std::path::Path,
@@ -4930,18 +5239,54 @@ mod tests {
         // 1. Failing plist installer leaves SQLite completely untouched.
         let folder = base.path().join("bk-folder");
         std::fs::create_dir_all(&folder).unwrap();
-        let err = install_schedule_inner(
-            &db,
-            &data_dir,
-            4,
-            15,
-            None,
-            None,
-            Some(folder.to_string_lossy().into_owned()),
-            |_cfg| Err(AppError::Config("simulated sidecar staging failure".into())),
-            || {},
-        )
-        .expect_err("failed installer must return error");
+        let err = {
+            let _serial = medical_security::keychain::serial_test_lock();
+            let provider = medical_security::keychain::TestProvider::with_secrets(
+                std::collections::HashMap::from([(
+                    medical_security::keychain::KEYCHAIN_BACKUP_KEY_ACCOUNT.to_string(),
+                    [0x41u8; 32],
+                )]),
+            );
+            medical_security::keychain::with_test_provider(provider, || {
+                let err = install_schedule_inner(
+                    &db,
+                    &data_dir,
+                    4,
+                    15,
+                    None,
+                    None,
+                    Some(folder.to_string_lossy().into_owned()),
+                    |_cfg| Err(AppError::Config("simulated sidecar staging failure".into())),
+                    || {},
+                )
+                .expect_err("failed installer must return error");
+                // 2. Non-existent folder fails BEFORE install_fn is invoked.
+                let missing = base.path().join("missing-bk");
+                let mut installer_called = false;
+                assert!(
+                    install_schedule_inner(
+                        &db,
+                        &data_dir,
+                        4,
+                        15,
+                        None,
+                        None,
+                        Some(missing.to_string_lossy().into_owned()),
+                        |_cfg| {
+                            installer_called = true;
+                            Ok((PathBuf::from("/bin/true"), "p.plist".into()))
+                        },
+                        || {},
+                    )
+                    .is_err()
+                );
+                assert!(
+                    !installer_called,
+                    "invalid folder must reject before staging/install"
+                );
+                err
+            })
+        };
         assert!(err.to_string().contains("simulated"));
         {
             let conn = db.conn().unwrap();
@@ -4957,31 +5302,6 @@ mod tests {
             );
             assert!(persisted.backup_dest_path.is_none());
         }
-
-        // 2. Non-existent folder fails BEFORE install_fn is invoked.
-        let missing = base.path().join("missing-bk");
-        let mut installer_called = false;
-        assert!(
-            install_schedule_inner(
-                &db,
-                &data_dir,
-                4,
-                15,
-                None,
-                None,
-                Some(missing.to_string_lossy().into_owned()),
-                |_cfg| {
-                    installer_called = true;
-                    Ok((PathBuf::from("/bin/true"), "p.plist".into()))
-                },
-                || {},
-            )
-            .is_err()
-        );
-        assert!(
-            !installer_called,
-            "invalid folder must reject before staging/install"
-        );
 
         // 3. `sync_plist_at_path`: no-op when no plist exists (never creates one).
         let plist_path = base.path().join("com.cortexuvula.ferriscribe.backup.plist");
@@ -5011,7 +5331,6 @@ mod tests {
                 token: "old-tok".into(),
             },
             &data_dir,
-            data_dir.join("recordings"),
         ));
         write_plist_bytes_private(&plist_path, initial_plist.as_bytes()).unwrap();
         assert_eq!(parse_plist_schedule_time(&initial_plist), Some((4, 15)));
@@ -5739,6 +6058,7 @@ mod tests {
 
     #[test]
     fn p1_23_install_schedule_rolls_back_plist_when_installer_fails_midway() {
+        let _serial = medical_security::keychain::serial_test_lock();
         let db = std::sync::Arc::new(medical_db::Database::open_in_memory().unwrap());
         #[cfg(unix)]
         let base = tempfile::tempdir_in("/tmp").unwrap();
@@ -5756,22 +6076,31 @@ mod tests {
 
         let plist_for_install = plist_path.clone();
         let plist_for_rollback = plist_path.clone();
-        let err = install_schedule_inner(
-            &db,
-            &data_dir,
-            3,
-            30,
-            None,
-            None,
-            Some(folder.to_string_lossy().into_owned()),
-            move |_cfg| {
-                // Simulate schedule::install overwriting the plist before launchctl load fails.
-                std::fs::write(&plist_for_install, b"<plist>uncommitted-broken</plist>").unwrap();
-                Err(AppError::Config("simulated launchctl load failure".into()))
-            },
-            move || restore_plist_at_path(&plist_for_rollback, prev_bytes, false),
-        )
-        .expect_err("mid-way schedule::install failure must return error");
+        let provider = medical_security::keychain::TestProvider::with_secrets(
+            std::collections::HashMap::from([(
+                medical_security::keychain::KEYCHAIN_BACKUP_KEY_ACCOUNT.to_string(),
+                [0x42u8; 32],
+            )]),
+        );
+        let err = medical_security::keychain::with_test_provider(provider, || {
+            install_schedule_inner(
+                &db,
+                &data_dir,
+                3,
+                30,
+                None,
+                None,
+                Some(folder.to_string_lossy().into_owned()),
+                move |_cfg| {
+                    // Simulate schedule::install overwriting the plist before launchctl load fails.
+                    std::fs::write(&plist_for_install, b"<plist>uncommitted-broken</plist>")
+                        .unwrap();
+                    Err(AppError::Config("simulated launchctl load failure".into()))
+                },
+                move || restore_plist_at_path(&plist_for_rollback, prev_bytes, false),
+            )
+            .expect_err("mid-way schedule::install failure must return error")
+        });
         assert!(err.to_string().contains("launchctl load"));
         assert_eq!(
             std::fs::read(&plist_path).unwrap(),
@@ -5879,26 +6208,35 @@ mod tests {
         assert!(err_rec.to_string().contains("data directory"));
 
         // Both overlaps rejected by install_schedule_inner BEFORE installer runs.
-        for bad_dest in [&backups_sub, &custom_recordings] {
-            let mut installer_called = false;
-            let err = install_schedule_inner(
-                &db,
-                &data_dir,
-                2,
-                0,
-                None,
-                None,
-                Some(bad_dest.to_string_lossy().into_owned()),
-                |_cfg| {
-                    installer_called = true;
-                    Ok((PathBuf::from("/bin/true"), "p.plist".into()))
-                },
-                || {},
-            )
-            .expect_err("overlapping destination must be rejected by install_schedule_inner");
-            assert!(err.to_string().contains("data directory"));
-            assert!(!installer_called);
-        }
+        let _serial = medical_security::keychain::serial_test_lock();
+        let provider = medical_security::keychain::TestProvider::with_secrets(
+            std::collections::HashMap::from([(
+                medical_security::keychain::KEYCHAIN_BACKUP_KEY_ACCOUNT.to_string(),
+                [0x43u8; 32],
+            )]),
+        );
+        medical_security::keychain::with_test_provider(provider, || {
+            for bad_dest in [&backups_sub, &custom_recordings] {
+                let mut installer_called = false;
+                let err = install_schedule_inner(
+                    &db,
+                    &data_dir,
+                    2,
+                    0,
+                    None,
+                    None,
+                    Some(bad_dest.to_string_lossy().into_owned()),
+                    |_cfg| {
+                        installer_called = true;
+                        Ok((PathBuf::from("/bin/true"), "p.plist".into()))
+                    },
+                    || {},
+                )
+                .expect_err("overlapping destination must be rejected by install_schedule_inner");
+                assert!(err.to_string().contains("data directory"));
+                assert!(!installer_called);
+            }
+        });
     }
 
     #[tokio::test]
@@ -5931,5 +6269,617 @@ mod tests {
             .expect("uninstall succeeds after lock release");
         assert!(ran.load(Ordering::SeqCst));
         assert!(msg.contains("removed"));
+    }
+
+    #[test]
+    fn restore_drill_fails_closed_when_newest_snapshot_manifest_or_receipt_is_damaged() {
+        let _serial = medical_security::keychain::serial_test_lock();
+        let data_dir = tempfile::tempdir().unwrap();
+        let store_root = tempfile::tempdir().unwrap();
+        let db_key = [0x81u8; 32];
+        let wrapping = [0x82u8; 32];
+
+        let build_and_push = |wrap: [u8; 32]| {
+            let src = tempfile::tempdir().unwrap();
+            let snap_root = tempfile::tempdir().unwrap();
+            let db_path = src.path().join("medical.db");
+            let rec_dir = src.path().join("recordings");
+            std::fs::create_dir_all(&rec_dir).unwrap();
+            drop(medical_db::Database::open(&db_path, Some(db_key)).unwrap());
+            let lease = medical_db::ownership::try_acquire_exclusive(
+                src.path(),
+                medical_db::ownership::LeaseMode::AppOwner,
+            )
+            .unwrap();
+            let receipt = medical_backup::snapshot::build_snapshot(
+                &medical_backup::snapshot::BuildOptions {
+                    db_path,
+                    recordings_dir: rec_dir,
+                    keystore_path: None,
+                    dest_dir: snap_root.path().to_path_buf(),
+                    db_key,
+                    wrapping_key: wrap,
+                    staging: medical_backup::snapshot::StagingMode::PrivateCopy,
+                    scope: medical_backup::coverage::BackupScope::Device,
+                    staging_root: None,
+                    capacity_probe: None,
+                    capture_observer: None,
+                },
+                &lease,
+            )
+            .unwrap();
+            let snap_dir = snap_root.path().join(&receipt.snapshot_id);
+            medical_backup::store::push_to_folder(&snap_dir, store_root.path(), None, &wrap)
+                .unwrap();
+            receipt.snapshot_id
+        };
+
+        let make_writable = |p: &std::path::Path| {
+            let mut perms = std::fs::metadata(p).unwrap().permissions();
+            #[allow(clippy::permissions_set_readonly_false)]
+            perms.set_readonly(false);
+            std::fs::set_permissions(p, perms).unwrap();
+        };
+
+        // 1. Seed older healthy snapshot, then sleep briefly so newer snapshot has strictly greater created_at.
+        let older_id = build_and_push(wrapping);
+        std::thread::sleep(std::time::Duration::from_millis(20));
+        let newest_id = build_and_push(wrapping);
+
+        // Corrupt newest snapshot's manifest.json.enc -> drill MUST fail closed (must not drill older_id).
+        let newest_manifest = store_root
+            .path()
+            .join(&newest_id)
+            .join(medical_backup::snapshot::MANIFEST_FILE);
+        let saved_manifest = std::fs::read(&newest_manifest).unwrap();
+        make_writable(&newest_manifest);
+        std::fs::write(&newest_manifest, b"corrupted-newest-manifest").unwrap();
+
+        let dest = EffectiveDestination::Folder {
+            path: store_root.path().to_string_lossy().into_owned(),
+        };
+        let err = run_restore_drill_inner(data_dir.path(), &dest, &wrapping)
+            .expect_err("drill must fail closed when newest snapshot manifest is corrupted");
+        assert!(err.to_string().contains("newest backup"), "{err}");
+
+        // Restore newest manifest, then damage newest receipt.json -> drill MUST fail closed!
+        std::fs::write(&newest_manifest, &saved_manifest).unwrap();
+        let newest_receipt = store_root
+            .path()
+            .join(&newest_id)
+            .join(medical_backup::snapshot::RECEIPT_FILE);
+        let saved_receipt = std::fs::read(&newest_receipt).unwrap();
+        make_writable(&newest_receipt);
+        std::fs::write(&newest_receipt, b"{broken-receipt").unwrap();
+
+        // Inspection still unlocks older_id so the Restore Wizard isn't locked out.
+        let preview =
+            medical_backup::restore_flow::inspect_restore_source(store_root.path(), &wrapping)
+                .expect("inspect still recovers older healthy snapshot");
+        assert_eq!(preview.snapshots.len(), 1);
+        assert_eq!(preview.snapshots[0].snapshot_id, older_id);
+        assert!(preview.has_unorderable_skipped);
+
+        let receipt_err = run_restore_drill_inner(data_dir.path(), &dest, &wrapping)
+            .expect_err("drill must fail closed when a committed receipt is damaged");
+        assert!(
+            receipt_err.to_string().contains("receipts"),
+            "{receipt_err}"
+        );
+
+        // Restore newest receipt and corrupt OLDER manifest -> drill MUST succeed on healthy newest_id!
+        std::fs::write(&newest_receipt, &saved_receipt).unwrap();
+        let older_manifest = store_root
+            .path()
+            .join(&older_id)
+            .join(medical_backup::snapshot::MANIFEST_FILE);
+        make_writable(&older_manifest);
+        std::fs::write(&older_manifest, b"corrupted-older-manifest").unwrap();
+
+        let drill_ok = run_restore_drill_inner(data_dir.path(), &dest, &wrapping)
+            .expect("drill succeeds on healthy newest snapshot even when older snapshot is bad");
+        assert!(drill_ok.passed);
+        assert_eq!(drill_ok.snapshot_id, newest_id);
+    }
+
+    #[test]
+    fn install_schedule_refuses_without_wrapping_key_and_escrow_init_writes_before_commit() {
+        let _serial = medical_security::keychain::serial_test_lock();
+        let rt = tokio::runtime::Runtime::new().expect("tokio runtime");
+        let db = std::sync::Arc::new(medical_db::Database::open_in_memory().unwrap());
+        #[cfg(unix)]
+        let base = tempfile::tempdir_in("/tmp").unwrap();
+        #[cfg(not(unix))]
+        let base = tempfile::tempdir().unwrap();
+        let data_dir = base.path().join("data");
+        let dest = base.path().join("dest");
+        std::fs::create_dir_all(&data_dir).unwrap();
+        std::fs::create_dir_all(&dest).unwrap();
+
+        medical_security::keychain::with_test_provider(
+            medical_security::keychain::TestProvider::empty(),
+            || {
+                // 1. GUI install_schedule_inner refuses without existing wrapping key and
+                //    invokes neither installer nor keychain write.
+                let mut installer_called = false;
+                let err = install_schedule_inner(
+                    &db,
+                    &data_dir,
+                    3,
+                    0,
+                    None,
+                    None,
+                    Some(dest.to_string_lossy().into_owned()),
+                    |_cfg| {
+                        installer_called = true;
+                        Ok((PathBuf::from("/bin/true"), "p.plist".into()))
+                    },
+                    || {},
+                )
+                .expect_err("install_schedule_inner must refuse without wrapping key");
+                assert!(err.to_string().to_lowercase().contains("recovery"));
+                assert!(!installer_called);
+                assert_eq!(
+                    medical_security::keychain::get_secret(
+                        medical_security::keychain::KEYCHAIN_BACKUP_KEY_ACCOUNT
+                    )
+                    .unwrap(),
+                    None
+                );
+
+                // 2. GUI backup_escrow_init refuses overwriting pre-existing recovery artifacts
+                //    when keychain is empty and leaves keychain empty.
+                let existing_dir = base.path().join("existing-escrow");
+                std::fs::create_dir_all(&existing_dir).unwrap();
+                let old_sheet = existing_dir.join(escrow::SHEET_FILENAME);
+                escrow::write_recovery_sheet(&old_sheet, &[0x99u8; 32]).unwrap();
+                let orig_bytes = std::fs::read(&old_sheet).unwrap();
+
+                assert!(
+                    rt.block_on(backup_escrow_init(
+                        existing_dir.to_string_lossy().into_owned()
+                    ))
+                    .is_err()
+                );
+                assert_eq!(std::fs::read(&old_sheet).unwrap(), orig_bytes);
+                assert_eq!(
+                    medical_security::keychain::get_secret(
+                        medical_security::keychain::KEYCHAIN_BACKUP_KEY_ACCOUNT
+                    )
+                    .unwrap(),
+                    None
+                );
+
+                // 3. GUI backup_escrow_init into a clean dir writes both files and commits key.
+                let fresh_dir = base.path().join("fresh-escrow");
+                std::fs::create_dir_all(&fresh_dir).unwrap();
+                let res = rt
+                    .block_on(backup_escrow_init(fresh_dir.to_string_lossy().into_owned()))
+                    .expect("fresh escrow init succeeds");
+                let persisted = medical_security::keychain::get_secret(
+                    medical_security::keychain::KEYCHAIN_BACKUP_KEY_ACCOUNT,
+                )
+                .unwrap()
+                .expect("wrapping key persisted");
+                assert_eq!(
+                    escrow::read_key_from_sheet(std::path::Path::new(&res.sheet_path)).unwrap(),
+                    persisted
+                );
+                assert_eq!(
+                    escrow::read_key_from_usb(std::path::Path::new(&res.usb_path)).unwrap(),
+                    persisted
+                );
+            },
+        );
+    }
+
+    #[test]
+    fn storage_path_sync_preserves_cli_schedules_and_ignores_incomplete_config_without_plist() {
+        #[cfg(unix)]
+        let base = tempfile::tempdir_in("/tmp").unwrap();
+        #[cfg(not(unix))]
+        let base = tempfile::tempdir().unwrap();
+        let data_dir = base.path().join("data");
+        std::fs::create_dir_all(&data_dir).unwrap();
+        let missing_plist = base.path().join("no-such.plist");
+
+        // 1. No plist installed: incomplete/legacy SQLite backup configs must NOT
+        //    block storage_path saves.
+        for bad_cfg in [
+            AppConfig {
+                backup_target_url: Some("http://insecure.clinic.local:8741".into()),
+                ..Default::default()
+            },
+            AppConfig {
+                backup_target_url: Some("https://backup.clinic.local:8443".into()),
+                backup_append_token: None,
+                ..Default::default()
+            },
+            AppConfig {
+                backup_target_url: Some("https://backup.clinic.local:8443".into()),
+                backup_append_token: Some(SecretString("tok".into())),
+                backup_dest_path: Some("/Volumes/ClinicUSB".into()),
+                ..Default::default()
+            },
+        ] {
+            let reloaded = std::sync::atomic::AtomicBool::new(false);
+            let res = sync_plist_for_storage_path_change_with_reload(
+                &data_dir,
+                &bad_cfg,
+                Some(&missing_plist),
+                |_| {
+                    reloaded.store(true, std::sync::atomic::Ordering::SeqCst);
+                    Ok(())
+                },
+            )
+            .expect("missing plist must return Ok(None) even with broken backup config");
+            assert!(res.is_none());
+            assert!(!reloaded.load(std::sync::atomic::Ordering::SeqCst));
+        }
+
+        // 2. Fresh CLI-installed plist (no --recordings-dir, matching --data-dir,
+        //    --dest /Volumes/ClinicUSB) with LocalOnly SQLite config: skipped
+        //    completely without touching bytes or calling reload_fn.
+        let fresh_plist_path = base.path().join("fresh-cli.plist");
+        let fresh_xml = schedule::render_plist(&schedule::ScheduleConfig {
+            binary_path: PathBuf::from("/usr/local/bin/ferriscribe-backup"),
+            hour: 1,
+            minute: 30,
+            url: String::new(),
+            token: String::new(),
+            dest_dir: Some(PathBuf::from("/Volumes/ClinicUSB")),
+            data_dir: data_dir.clone(),
+            snapshots_dir: data_dir.join("backups"),
+            recordings_dir: None,
+            log_dir: data_dir.join("logs"),
+        });
+        std::fs::write(&fresh_plist_path, fresh_xml.as_bytes()).unwrap();
+        let fresh_reloaded = std::sync::atomic::AtomicBool::new(false);
+        let fresh_res = sync_plist_for_storage_path_change_with_reload(
+            &data_dir,
+            &AppConfig::default(),
+            Some(&fresh_plist_path),
+            |_| {
+                fresh_reloaded.store(true, std::sync::atomic::Ordering::SeqCst);
+                Ok(())
+            },
+        )
+        .expect("fresh CLI plist skips rewrite cleanly");
+        assert!(fresh_res.is_none());
+        assert!(!fresh_reloaded.load(std::sync::atomic::Ordering::SeqCst));
+        assert_eq!(
+            std::fs::read_to_string(&fresh_plist_path).unwrap(),
+            fresh_xml
+        );
+
+        // 3. Legacy CLI-installed folder plist (with --recordings-dir and XML-escaped
+        //    --dest under /Volumes) while SQLite is LocalOnly: strips --recordings-dir
+        //    while preserving --dest, StartOnMount, and (hour, minute).
+        let legacy_folder_plist = base.path().join("legacy-cli-folder.plist");
+        let legacy_folder_xml = schedule::render_plist(&schedule::ScheduleConfig {
+            binary_path: PathBuf::from("/usr/local/bin/ferriscribe-backup"),
+            hour: 3,
+            minute: 15,
+            url: String::new(),
+            token: String::new(),
+            dest_dir: Some(PathBuf::from("/Volumes/Dr & Clinic")),
+            data_dir: data_dir.clone(),
+            snapshots_dir: data_dir.join("backups"),
+            recordings_dir: Some(base.path().join("old-recordings")),
+            log_dir: data_dir.join("logs"),
+        });
+        std::fs::write(&legacy_folder_plist, legacy_folder_xml.as_bytes()).unwrap();
+        let folder_reloaded = std::sync::atomic::AtomicBool::new(false);
+        let folder_res = sync_plist_for_storage_path_change_with_reload(
+            &data_dir,
+            &AppConfig::default(),
+            Some(&legacy_folder_plist),
+            |_| {
+                folder_reloaded.store(true, std::sync::atomic::Ordering::SeqCst);
+                Ok(())
+            },
+        )
+        .expect("legacy CLI folder plist refreshes cleanly");
+        assert!(folder_res.is_some());
+        assert!(folder_reloaded.load(std::sync::atomic::Ordering::SeqCst));
+        let updated_folder = std::fs::read_to_string(&legacy_folder_plist).unwrap();
+        assert!(!updated_folder.contains("--recordings-dir"));
+        assert!(updated_folder.contains("--dest"));
+        assert!(updated_folder.contains("/Volumes/Dr &amp; Clinic"));
+        assert!(updated_folder.contains("<key>StartOnMount</key>"));
+        assert!(updated_folder.contains("<integer>3</integer>"));
+        assert!(updated_folder.contains("<integer>15</integer>"));
+
+        // 4. Legacy CLI-installed agent plist (with --recordings-dir, --url, and
+        //    FERRISCRIBE_BACKUP_APPEND_TOKEN) while SQLite has incomplete config:
+        //    strips --recordings-dir while preserving --url, token, and (hour, minute).
+        let legacy_agent_plist = base.path().join("legacy-cli-agent.plist");
+        let legacy_agent_xml = schedule::render_plist(&schedule::ScheduleConfig {
+            binary_path: PathBuf::from("/usr/local/bin/ferriscribe-backup"),
+            hour: 4,
+            minute: 20,
+            url: "https://backup.clinic.test:8443".into(),
+            token: "cli-secret&<1>".into(),
+            dest_dir: None,
+            data_dir: data_dir.clone(),
+            snapshots_dir: data_dir.join("backups"),
+            recordings_dir: Some(base.path().join("old-recordings")),
+            log_dir: data_dir.join("logs"),
+        });
+        std::fs::write(&legacy_agent_plist, legacy_agent_xml.as_bytes()).unwrap();
+        let incomplete_cfg = AppConfig {
+            backup_target_url: Some("http://stale-broken.local".into()),
+            ..Default::default()
+        };
+        let agent_res = sync_plist_for_storage_path_change_with_reload(
+            &data_dir,
+            &incomplete_cfg,
+            Some(&legacy_agent_plist),
+            |_| Ok(()),
+        )
+        .expect("legacy CLI agent plist refreshes cleanly using plist destination fallback");
+        assert!(agent_res.is_some());
+        let updated_agent = std::fs::read_to_string(&legacy_agent_plist).unwrap();
+        assert!(!updated_agent.contains("--recordings-dir"));
+        assert!(updated_agent.contains("https://backup.clinic.test:8443"));
+        assert!(updated_agent.contains("<key>FERRISCRIBE_BACKUP_APPEND_TOKEN</key>"));
+        assert!(updated_agent.contains("cli-secret&amp;&lt;1&gt;"));
+        assert!(updated_agent.contains("<integer>4</integer>"));
+        assert!(updated_agent.contains("<integer>20</integer>"));
+    }
+
+    #[test]
+    fn restore_drill_local_only_fails_closed_on_damaged_receipt_or_unreadable_newest_snapshot() {
+        let _serial = medical_security::keychain::serial_test_lock();
+        let data_dir = tempfile::tempdir().unwrap();
+        let backups_dir = data_dir.path().join("backups");
+        std::fs::create_dir_all(&backups_dir).unwrap();
+        let db_key = [0x91u8; 32];
+        let wrapping = [0x92u8; 32];
+
+        let build_local = || {
+            let src = tempfile::tempdir().unwrap();
+            let db_path = src.path().join("medical.db");
+            let rec_dir = src.path().join("recordings");
+            std::fs::create_dir_all(&rec_dir).unwrap();
+            drop(medical_db::Database::open(&db_path, Some(db_key)).unwrap());
+            let lease = medical_db::ownership::try_acquire_exclusive(
+                src.path(),
+                medical_db::ownership::LeaseMode::AppOwner,
+            )
+            .unwrap();
+            medical_backup::snapshot::build_snapshot(
+                &medical_backup::snapshot::BuildOptions {
+                    db_path,
+                    recordings_dir: rec_dir,
+                    keystore_path: None,
+                    dest_dir: backups_dir.clone(),
+                    db_key,
+                    wrapping_key: wrapping,
+                    staging: medical_backup::snapshot::StagingMode::PrivateCopy,
+                    scope: medical_backup::coverage::BackupScope::Device,
+                    staging_root: None,
+                    capacity_probe: None,
+                    capture_observer: None,
+                },
+                &lease,
+            )
+            .unwrap()
+        };
+
+        let older_receipt = build_local();
+        std::thread::sleep(std::time::Duration::from_millis(20));
+        let newest_receipt = build_local();
+
+        // Dot-prefixed staging dirs and symlinks inside backups/ are ignored.
+        std::fs::create_dir_all(backups_dir.join(".tmp-in-progress")).unwrap();
+        #[cfg(unix)]
+        std::os::unix::fs::symlink(
+            backups_dir.join(&older_receipt.snapshot_id),
+            backups_dir.join("symlink-ignored"),
+        )
+        .unwrap();
+
+        let ok =
+            run_restore_drill_inner(data_dir.path(), &EffectiveDestination::LocalOnly, &wrapping)
+                .expect("healthy newest local snapshot drills cleanly");
+        assert!(ok.passed);
+        assert_eq!(ok.snapshot_id, newest_receipt.snapshot_id);
+
+        // 1. Corrupt newest manifest -> MUST fail closed (never drill older).
+        let newest_manifest = backups_dir
+            .join(&newest_receipt.snapshot_id)
+            .join(medical_backup::snapshot::MANIFEST_FILE);
+        let saved_newest_manifest = std::fs::read(&newest_manifest).unwrap();
+        std::fs::write(&newest_manifest, b"corrupt-local-manifest").unwrap();
+        let err_manifest =
+            run_restore_drill_inner(data_dir.path(), &EffectiveDestination::LocalOnly, &wrapping)
+                .expect_err("corrupt newest local manifest must fail closed");
+        assert!(err_manifest.to_string().contains("newest local backup"));
+        std::fs::write(&newest_manifest, &saved_newest_manifest).unwrap();
+
+        // 2. Timestamp tie with corrupt manifest -> MUST fail closed.
+        let older_receipt_path = backups_dir
+            .join(&older_receipt.snapshot_id)
+            .join(medical_backup::snapshot::RECEIPT_FILE);
+        let saved_older_receipt = std::fs::read(&older_receipt_path).unwrap();
+        let older_manifest = backups_dir
+            .join(&older_receipt.snapshot_id)
+            .join(medical_backup::snapshot::MANIFEST_FILE);
+        let saved_older_manifest = std::fs::read(&older_manifest).unwrap();
+        let mut tied_older = older_receipt.clone();
+        tied_older.created_at = newest_receipt.created_at;
+        std::fs::write(
+            &older_receipt_path,
+            serde_json::to_vec_pretty(&tied_older).unwrap(),
+        )
+        .unwrap();
+        std::fs::write(&older_manifest, b"corrupt-tied-local-manifest").unwrap();
+        assert!(
+            run_restore_drill_inner(data_dir.path(), &EffectiveDestination::LocalOnly, &wrapping)
+                .is_err(),
+            "timestamp-tied unreadable local snapshot must fail closed"
+        );
+        std::fs::write(&older_receipt_path, &saved_older_receipt).unwrap();
+
+        // 3. Corrupt strictly older manifest (strictly older timestamp) -> drill
+        //    succeeds on healthy newest snapshot.
+        let ok_older_bad =
+            run_restore_drill_inner(data_dir.path(), &EffectiveDestination::LocalOnly, &wrapping)
+                .expect("corrupt strictly older local snapshot must not block healthy newest");
+        assert!(ok_older_bad.passed);
+        assert_eq!(ok_older_bad.snapshot_id, newest_receipt.snapshot_id);
+        std::fs::write(&older_manifest, &saved_older_manifest).unwrap();
+
+        // 4. Malformed or missing local receipt -> MUST fail closed.
+        let newest_receipt_path = backups_dir
+            .join(&newest_receipt.snapshot_id)
+            .join(medical_backup::snapshot::RECEIPT_FILE);
+        let saved_newest_receipt = std::fs::read(&newest_receipt_path).unwrap();
+        std::fs::write(&newest_receipt_path, b"{not-json").unwrap();
+        let err_receipt =
+            run_restore_drill_inner(data_dir.path(), &EffectiveDestination::LocalOnly, &wrapping)
+                .expect_err("malformed local receipt must fail closed");
+        assert!(
+            err_receipt.to_string().contains("receipts"),
+            "{err_receipt}"
+        );
+
+        std::fs::remove_file(&newest_receipt_path).unwrap();
+        let err_missing_receipt =
+            run_restore_drill_inner(data_dir.path(), &EffectiveDestination::LocalOnly, &wrapping)
+                .expect_err("missing local receipt must fail closed");
+        assert!(
+            err_missing_receipt.to_string().contains("receipts"),
+            "{err_missing_receipt}"
+        );
+        std::fs::write(&newest_receipt_path, &saved_newest_receipt).unwrap();
+    }
+
+    #[test]
+    fn install_schedule_blocking_checks_wrapping_key_once_off_async_worker() {
+        use std::sync::{Arc, Mutex};
+
+        struct RecordingProvider {
+            key: [u8; 32],
+            call_threads: Arc<Mutex<Vec<std::thread::ThreadId>>>,
+        }
+
+        impl medical_security::keychain::SecretProvider for RecordingProvider {
+            fn get_secret(
+                &self,
+                account: &str,
+            ) -> Result<Option<[u8; 32]>, medical_security::keychain::KeychainError> {
+                self.call_threads
+                    .lock()
+                    .unwrap()
+                    .push(std::thread::current().id());
+                if account == medical_security::keychain::KEYCHAIN_BACKUP_KEY_ACCOUNT {
+                    Ok(Some(self.key))
+                } else {
+                    Ok(None)
+                }
+            }
+
+            fn set_secret(
+                &self,
+                _account: &str,
+                _key: [u8; 32],
+            ) -> Result<(), medical_security::keychain::KeychainError> {
+                Ok(())
+            }
+
+            fn delete_secret(
+                &self,
+                _account: &str,
+            ) -> Result<(), medical_security::keychain::KeychainError> {
+                Ok(())
+            }
+        }
+
+        let _serial = medical_security::keychain::serial_test_lock();
+        let call_threads = Arc::new(Mutex::new(Vec::new()));
+        let provider = RecordingProvider {
+            key: [0x5Au8; 32],
+            call_threads: Arc::clone(&call_threads),
+        };
+        let db = Arc::new(medical_db::Database::open_in_memory().unwrap());
+        #[cfg(unix)]
+        let base = tempfile::tempdir_in("/tmp").unwrap();
+        #[cfg(not(unix))]
+        let base = tempfile::tempdir().unwrap();
+        let data_dir = base.path().join("data");
+        let dest = base.path().join("dest");
+        std::fs::create_dir_all(&data_dir).unwrap();
+        std::fs::create_dir_all(&dest).unwrap();
+
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+
+        medical_security::keychain::with_test_provider(provider, || {
+            rt.block_on(async {
+                let async_worker_tid = std::thread::current().id();
+
+                // Invalid hour fails before any keychain access.
+                assert!(
+                    install_schedule_blocking(
+                        Arc::clone(&db),
+                        data_dir.clone(),
+                        25,
+                        0,
+                        None,
+                        None,
+                        None,
+                        |_| Ok((
+                            |_cfg: &schedule::ScheduleConfig| {
+                                Ok((PathBuf::from("/bin/true"), "p.plist".into()))
+                            },
+                            || {},
+                        )),
+                    )
+                    .await
+                    .is_err()
+                );
+                assert!(
+                    call_threads.lock().unwrap().is_empty(),
+                    "invalid schedule time must not touch the keychain"
+                );
+
+                // Valid call invokes require_existing_wrapping_key() exactly once,
+                // strictly on a blocking-pool thread (never the async worker).
+                install_schedule_blocking(
+                    Arc::clone(&db),
+                    data_dir.clone(),
+                    2,
+                    30,
+                    None,
+                    None,
+                    Some(dest.to_string_lossy().into_owned()),
+                    |_| {
+                        Ok((
+                            |_cfg: &schedule::ScheduleConfig| {
+                                Ok((PathBuf::from("/bin/true"), "p.plist".into()))
+                            },
+                            || {},
+                        ))
+                    },
+                )
+                .await
+                .expect("schedule install succeeds");
+
+                let threads = call_threads.lock().unwrap();
+                assert_eq!(
+                    threads.len(),
+                    1,
+                    "wrapping key must be checked exactly once (no redundant async-worker check)"
+                );
+                assert_ne!(
+                    threads[0], async_worker_tid,
+                    "wrapping key lookup must run on Tokio's blocking pool, not the async worker"
+                );
+            });
+        });
     }
 }

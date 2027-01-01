@@ -201,7 +201,15 @@ fn allowed_flags_for(cmd: &str) -> Option<&'static [&'static str]> {
             "check-code",
         ]),
         "serve" => Some(&["root", "bind"]),
-        "install-schedule" => Some(&["hour", "minute", "url", "token", "dest", "recordings-dir"]),
+        "install-schedule" => Some(&[
+            "hour",
+            "minute",
+            "url",
+            "token",
+            "dest",
+            "data-dir",
+            "recordings-dir",
+        ]),
         "uninstall-schedule" => Some(&[]),
         _ => None,
     }
@@ -353,6 +361,20 @@ fn resolve_wrapping_key(flags: &Flags) -> medical_backup::BackupResult<[u8; 32]>
     keys::load_wrapping_key()
 }
 
+/// Load the EXISTING backup wrapping key for CLI backup/schedule commands.
+/// Never silently mints an un-escrowed key in the OS keychain.
+fn require_existing_wrapping_key_cli() -> medical_backup::BackupResult<[u8; 32]> {
+    match keys::load_wrapping_key() {
+        Ok(k) => Ok(k),
+        Err(medical_backup::BackupError::MissingKey(_)) => Err(medical_backup::BackupError::MissingKey(
+            "no backup recovery key is set up yet — run `ferriscribe-backup escrow init --out-dir <DIR>` \
+             or generate and print your recovery key in Settings → Backup first"
+                .into(),
+        )),
+        Err(e) => Err(e),
+    }
+}
+
 // ── subcommands ──────────────────────────────────────────────────────────
 
 fn cmd_escrow(flags: &Flags) -> CmdResult {
@@ -362,11 +384,9 @@ fn cmd_escrow(flags: &Flags) -> CmdResult {
                 .get("out-dir")
                 .map(PathBuf::from)
                 .unwrap_or_else(|| std::env::current_dir().expect("cwd"));
-            let wrapping = keys::load_or_create_wrapping_key()?;
             let sheet = out_dir.join(escrow::SHEET_FILENAME);
             let usb = out_dir.join(escrow::USB_FILENAME);
-            escrow::write_recovery_sheet(&sheet, &wrapping)?;
-            escrow::write_usb_file(&usb, &wrapping)?;
+            let _wrapping = keys::init_or_load_escrowed_wrapping_key(&sheet, &usb)?;
             println!("recovery sheet : {}", sheet.display());
             println!("  → PRINT it and store it in a safe, off-machine, fire-protected place.");
             println!("usb escrow file: {}", usb.display());
@@ -610,10 +630,12 @@ fn build_options_from(flags: &Flags) -> medical_backup::BackupResult<BuildOption
     Ok(BuildOptions {
         db_path,
         recordings_dir,
-        keystore_path: Some(data_dir.join("config").join("keys.json")),
+        // Machine-bound config/keys.json is never copied into new production
+        // snapshots; it is encrypted with destination-local salt.bin + keychain.
+        keystore_path: None,
         dest_dir: out,
         db_key,
-        wrapping_key: keys::load_or_create_wrapping_key()?,
+        wrapping_key: require_existing_wrapping_key_cli()?,
         // Stage03 B1b1: qualified private-copy staging by default; the
         // legacy Hardlink/Stream modes remain internal fixtures.
         staging: StagingMode::PrivateCopy,
@@ -751,7 +773,8 @@ async fn cmd_backup_and_push(flags: &Flags) -> CmdResult {
     let cfg = medical_backup::job::JobConfig {
         recordings_dir,
         db_path,
-        keystore_path: Some(data_dir.join("config").join("keys.json")),
+        // Machine-bound config/keys.json is never copied into new production snapshots.
+        keystore_path: None,
         data_dir,
         target: if let Some(dest) = flags.get("dest") {
             if flags.get("url").is_some() {
@@ -804,7 +827,7 @@ async fn cmd_backup_and_push(flags: &Flags) -> CmdResult {
                 "no database key in the keychain; a backup requires the existing key (never mints one)".into(),
             )
         })?;
-    let wrapping = keys::load_or_create_wrapping_key()?;
+    let wrapping = require_existing_wrapping_key_cli()?;
 
     let out_dir = flags.get("out").map(PathBuf::from);
     // The job is sync, so it must run on a blocking thread, not this
@@ -1165,6 +1188,18 @@ async fn cmd_restore(flags: &Flags) -> CmdResult {
         "restored tree verified (qualification: {})",
         summary.qualification
     );
+    if summary.keystore_skipped {
+        println!(
+            "notice: machine-bound API keystore (config/keys.json) from this legacy backup was \
+             not copied onto this computer; re-enter any provider API keys in Settings if needed."
+        );
+    }
+    if summary.storage_path_reset {
+        println!(
+            "notice: custom Recording Storage path was reset to FerriScribe's default folder; \
+             update Recording Storage in Settings if you want a custom folder again."
+        );
+    }
     Ok(())
 }
 
@@ -1232,13 +1267,46 @@ async fn cmd_drill(flags: &Flags) -> CmdResult {
     let snapshot_dir = match source {
         DrillSource::SnapshotDir(dir) => dir,
         DrillSource::StoreDir(store) => {
+            // A damaged committed receipt has no trustworthy ordering, and an
+            // unreadable snapshot whose timestamp is >= the newest readable
+            // snapshot must fail closed rather than silently certifying an
+            // older (or timestamp-tied) recovery point. Pin the exact newest
+            // snapshot ID when assembling to avoid any TOCTOU re-scan.
+            let preview = medical_backup::restore_flow::inspect_restore_source(&store, &wrapping)?;
+            if preview.has_unorderable_skipped {
+                return Err(medical_backup::BackupError::Verification(
+                    "committed snapshot receipts are damaged; cannot determine the newest backup for drilling"
+                        .into(),
+                ));
+            }
+            let newest = preview.snapshots.first().ok_or_else(|| {
+                medical_backup::BackupError::Verification(
+                    "no completed backups found in store for drilling".into(),
+                )
+            })?;
+            if preview
+                .skipped_snapshots
+                .iter()
+                .any(|s| s.created_at.is_some_and(|t| t >= newest.created_at))
+            {
+                return Err(medical_backup::BackupError::Verification(
+                    "the newest backup snapshot in the store could not be read or decrypted — \
+                     restore drill failed"
+                        .into(),
+                ));
+            }
             let staging = drill_scratch.path().join(format!(
                 "ferriscribe-drill-store-{}",
                 uuid::Uuid::new_v4().simple()
             ));
             _staging_guard = Some(TempDirOnDrop(staging.clone()));
             medical_security::secure_fs::ensure_private_dir(&staging)?;
-            medical_backup::store::assemble_from_folder(&store, None, &staging, &wrapping)?
+            medical_backup::store::assemble_from_folder(
+                &store,
+                Some(&newest.snapshot_id),
+                &staging,
+                &wrapping,
+            )?
         }
         DrillSource::RemoteUrl { url, token } => {
             // Drill the FULL path: pull the latest from the target, then drill.
@@ -1300,7 +1368,59 @@ async fn cmd_serve(flags: &Flags) -> CmdResult {
     Ok(())
 }
 
-fn cmd_install_schedule(flags: &Flags) -> CmdResult {
+/// Resolve a directory path passed to `install-schedule` so the launchd plist
+/// always carries an absolute path (`launchd` executes jobs with cwd `/`).
+/// Existing relative directories are canonicalized; non-existent relative paths
+/// and non-directory targets are rejected with an actionable error.
+fn resolve_schedule_path(flag: &str, raw: &Path) -> medical_backup::BackupResult<PathBuf> {
+    if raw.as_os_str().is_empty() {
+        return Err(medical_backup::BackupError::Setup(format!(
+            "{flag} must not be empty"
+        )));
+    }
+    if raw.is_absolute() {
+        if raw.components().any(|c| {
+            matches!(
+                c,
+                std::path::Component::ParentDir | std::path::Component::CurDir
+            )
+        }) {
+            let canon = std::fs::canonicalize(raw).map_err(|e| {
+                medical_backup::BackupError::Setup(format!(
+                    "{flag} '{}' contains '.' or '..' components and could not be canonicalized \
+                     (launchd runs with working directory '/'): {e}",
+                    raw.display()
+                ))
+            })?;
+            if !canon.is_dir() {
+                return Err(medical_backup::BackupError::Setup(format!(
+                    "{flag} '{}' is not a directory",
+                    raw.display()
+                )));
+            }
+            return Ok(canon);
+        }
+        return Ok(raw.to_path_buf());
+    }
+    let canon = std::fs::canonicalize(raw).map_err(|_| {
+        medical_backup::BackupError::Setup(format!(
+            "{flag} '{}' is a relative path that does not exist (launchd runs scheduled backups \
+             with working directory '/'); pass an absolute path",
+            raw.display()
+        ))
+    })?;
+    if !canon.is_dir() {
+        return Err(medical_backup::BackupError::Setup(format!(
+            "{flag} '{}' is not a directory",
+            raw.display()
+        )));
+    }
+    Ok(canon)
+}
+
+fn build_schedule_config_from_flags(
+    flags: &Flags,
+) -> medical_backup::BackupResult<schedule::ScheduleConfig> {
     let hour: u32 = flags
         .req("hour")?
         .parse()
@@ -1324,8 +1444,36 @@ fn cmd_install_schedule(flags: &Flags) -> CmdResult {
             "choose one destination: --url or --dest, not both".into(),
         ));
     }
-    let data_dir = default_data_dir();
-    let cfg = schedule::ScheduleConfig {
+    let raw_data_dir = flags
+        .get("data-dir")
+        .map(PathBuf::from)
+        .unwrap_or_else(default_data_dir);
+    let data_dir = resolve_schedule_path("--data-dir", &raw_data_dir)?;
+    let dest_dir = match flags.get("dest") {
+        Some(raw) => Some(resolve_schedule_path("--dest", Path::new(raw))?),
+        None => None,
+    };
+    let explicit_recordings_dir = match flags.get("recordings-dir") {
+        Some(raw) => Some(resolve_schedule_path("--recordings-dir", Path::new(raw))?),
+        None => None,
+    };
+    // Require an already-escrowed wrapping key BEFORE installing any schedule
+    // so unattended nightly backups can never fail or silently mint an
+    // un-escrowed key.
+    let _wrapping = require_existing_wrapping_key_cli()?;
+    if explicit_recordings_dir.is_none() {
+        // Validate at install time that the live source resolves cleanly so a
+        // broken install fails loudly, WITHOUT baking the resolved path into
+        // the launchd plist (backup-and-push resolves storage_path dynamically
+        // from medical.db on each scheduled run).
+        resolve_recordings_dir_truthful(&data_dir.join("medical.db"), &data_dir).map_err(|e| {
+            medical_backup::BackupError::Setup(format!(
+                "cannot resolve the recordings source for the schedule: {e}; \
+                 pass --recordings-dir explicitly or install on the machine holding the source"
+            ))
+        })?;
+    }
+    Ok(schedule::ScheduleConfig {
         binary_path: std::env::current_exe()?,
         hour,
         minute,
@@ -1335,35 +1483,16 @@ fn cmd_install_schedule(flags: &Flags) -> CmdResult {
             .map(|t| t.to_string())
             .or_else(|| std::env::var("FERRISCRIBE_BACKUP_APPEND_TOKEN").ok())
             .unwrap_or_default(),
-        dest_dir: flags.get("dest").map(PathBuf::from),
+        dest_dir,
+        data_dir: data_dir.clone(),
         snapshots_dir: data_dir.join("backups"),
-        recordings_dir: flags
-            .get("recordings-dir")
-            .map(PathBuf::from)
-            .unwrap_or_else(|| {
-                // Same truthful resolution as `backup`/`backup-and-push`
-                // (the schedule is the PRIMARY backup path — baking a
-                // fallback path here would silently back up the wrong
-                // directory every night on installs with a custom
-                // storage_path). At INSTALL time the source must already
-                // resolve; an unresolved source refuses the install
-                // rather than scheduling a wrong-directory backup.
-                match resolve_recordings_dir_truthful(
-                    &default_data_dir().join("medical.db"),
-                    &default_data_dir(),
-                ) {
-                    Ok(ResolvedSource::Configured(p)) | Ok(ResolvedSource::Default(p)) => p,
-                    Err(e) => {
-                        eprintln!(
-                            "error: cannot resolve the recordings source for the schedule: {e}\n\
-                             pass --recordings-dir explicitly or install on the machine holding the source"
-                        );
-                        std::process::exit(1);
-                    }
-                }
-            }),
+        recordings_dir: explicit_recordings_dir,
         log_dir: data_dir.join("logs"),
-    };
+    })
+}
+
+fn cmd_install_schedule(flags: &Flags) -> CmdResult {
+    let cfg = build_schedule_config_from_flags(flags)?;
     let path = schedule::install(&cfg)?;
     println!(
         "installed launchd agent ({}) → {}",
@@ -1371,7 +1500,9 @@ fn cmd_install_schedule(flags: &Flags) -> CmdResult {
         path.display()
     );
     println!(
-        "fires daily at {hour:02}:{minute:02}; logs in {}",
+        "fires daily at {:02}:{:02}; logs in {}",
+        cfg.hour,
+        cfg.minute,
         cfg.log_dir.display()
     );
     Ok(())
@@ -2099,5 +2230,541 @@ mod tests {
             !data.path().join(drill::DRILL_SCRATCH_DIR_NAME).exists(),
             "--url without --token must not create .drill-scratch"
         );
+    }
+
+    #[test]
+    fn cli_drill_refuses_damaged_committed_receipt_instead_of_passing_an_older_backup() {
+        let _guard = serial_test_lock();
+        let src = tempfile::tempdir().unwrap();
+        let snapshots = tempfile::tempdir().unwrap();
+        let store = tempfile::tempdir().unwrap();
+        let scratch = tempfile::tempdir().unwrap();
+        let db_key = [0x91; 32];
+        let wrapping = [0x92; 32];
+        let db_path = src.path().join("medical.db");
+        let recordings_dir = src.path().join("recordings");
+        std::fs::create_dir(&recordings_dir).unwrap();
+        drop(medical_db::Database::open(&db_path, Some(db_key)).unwrap());
+        let lease = medical_db::ownership::try_acquire_exclusive(
+            src.path(),
+            medical_db::ownership::LeaseMode::AppOwner,
+        )
+        .unwrap();
+        let opts = BuildOptions {
+            db_path,
+            recordings_dir,
+            keystore_path: None,
+            dest_dir: snapshots.path().to_path_buf(),
+            db_key,
+            wrapping_key: wrapping,
+            staging: StagingMode::PrivateCopy,
+            scope: medical_backup::coverage::BackupScope::Device,
+            staging_root: None,
+            capacity_probe: None,
+            capture_observer: None,
+        };
+        let mut newest = String::new();
+        for _ in 0..2 {
+            let receipt = snapshot::build_snapshot(&opts, &lease).unwrap();
+            medical_backup::store::push_to_folder(
+                &snapshots.path().join(&receipt.snapshot_id),
+                store.path(),
+                None,
+                &wrapping,
+            )
+            .unwrap();
+            newest = receipt.snapshot_id;
+        }
+        let args = vec![
+            "drill".into(),
+            "--store-dir".into(),
+            store.path().display().to_string(),
+            "--data-dir".into(),
+            scratch.path().display().to_string(),
+            "--key-hex".into(),
+            hex::encode(wrapping),
+        ];
+        assert_eq!(run_cli(&args), ExitCode::SUCCESS);
+        std::fs::remove_file(store.path().join(newest).join(snapshot::RECEIPT_FILE)).unwrap();
+        assert_eq!(
+            run_cli(&args),
+            ExitCode::FAILURE,
+            "a damaged committed receipt must not produce DRILL PASSED for an older backup"
+        );
+    }
+
+    #[test]
+    fn scheduled_backup_uses_selected_data_dir_and_updated_storage_path() {
+        let _guard = serial_test_lock();
+        let rt = tokio::runtime::Runtime::new().expect("tokio runtime");
+        let base = tempfile::tempdir().unwrap();
+        let data_dir = base.path().join("data");
+        let storage_a = base.path().join("storage-a");
+        let storage_b = base.path().join("storage-b");
+        let dest_dir = base.path().join("dest");
+        let out_dir = base.path().join("out");
+        std::fs::create_dir_all(&data_dir).unwrap();
+        std::fs::create_dir_all(&storage_a).unwrap();
+        std::fs::create_dir_all(&storage_b).unwrap();
+        std::fs::create_dir_all(&dest_dir).unwrap();
+        std::fs::create_dir_all(&out_dir).unwrap();
+
+        let db_key = [0xE1u8; 32];
+        let wrapping = [0xE2u8; 32];
+        let wav_key = medical_security::file_crypto::derive_file_key(&db_key);
+        let db_path = data_dir.join("medical.db");
+
+        // Initially point storage_path to storage_a, then move to storage_b with a recording.
+        let rec_audio_b = storage_b.join("visit-b.enc");
+        let audio_bytes =
+            medical_security::file_crypto::encrypt_bytes_with_key(&wav_key, b"RIFF moved audio")
+                .unwrap();
+        std::fs::write(&rec_audio_b, &audio_bytes).unwrap();
+        {
+            let db = medical_db::Database::open(&db_path, Some(db_key)).unwrap();
+            let conn = db.conn().unwrap();
+            let mut cfg = medical_db::settings::SettingsRepo::load_config(&conn).unwrap();
+            cfg.storage_path = Some(storage_a.to_string_lossy().into_owned());
+            medical_db::settings::SettingsRepo::save_config(&conn, &cfg).unwrap();
+
+            // Simulate user changing storage_path to storage_b later.
+            cfg.storage_path = Some(storage_b.to_string_lossy().into_owned());
+            medical_db::settings::SettingsRepo::save_config(&conn, &cfg).unwrap();
+
+            let rec =
+                medical_core::types::recording::Recording::new("visit-b.enc", rec_audio_b.clone());
+            medical_db::recordings::RecordingsRepo::insert(&conn, &rec).unwrap();
+            let res = medical_db::audio_artifacts::AudioArtifactsRepo::reserve(
+                &conn,
+                &rec.id,
+                medical_db::audio_artifacts::AudioObligation::Required,
+                medical_db::audio_artifacts::AudioPlacement::RequiredHere,
+                medical_db::audio_artifacts::EvidenceCategory::LocalCapture,
+                None,
+            )
+            .unwrap();
+            let binding_gen = medical_db::audio_artifacts::AudioArtifactsRepo::publish_binding(
+                &conn,
+                &rec.id,
+                &rec_audio_b,
+                Some(audio_bytes.len() as u64),
+                &res.generation,
+                medical_db::audio_artifacts::EvidenceCategory::LocalCapture,
+                None,
+            )
+            .unwrap();
+            medical_db::audio_artifacts::AudioArtifactsRepo::finalize(
+                &conn,
+                &rec.id,
+                &binding_gen,
+                &medical_db::audio_artifacts::VerifiedAeadEvidence::from_fully_authenticated_ciphertext(
+                    &audio_bytes,
+                ),
+                medical_db::audio_artifacts::EvidenceCategory::LocalCapture,
+            )
+            .unwrap();
+        }
+
+        let provider = TestProvider::with_secrets(std::collections::HashMap::from([
+            (
+                medical_security::keychain::KEYCHAIN_DB_KEY_ACCOUNT.to_string(),
+                db_key,
+            ),
+            (
+                medical_security::keychain::KEYCHAIN_BACKUP_KEY_ACCOUNT.to_string(),
+                wrapping,
+            ),
+        ]));
+        let scheduled_args = schedule::schedule_args(&schedule::ScheduleConfig {
+            binary_path: base.path().join("ferriscribe-backup"),
+            snapshots_dir: out_dir,
+            dest_dir: Some(dest_dir.clone()),
+            data_dir,
+            url: String::new(),
+            token: String::new(),
+            recordings_dir: None,
+            hour: 2,
+            minute: 30,
+            log_dir: base.path().join("logs"),
+        });
+        let flags = Flags::parse_for_command("backup-and-push", &scheduled_args[2..])
+            .expect("generated schedule flags parse");
+
+        // No --recordings-dir flag: cmd_backup_and_push must dynamically resolve storage_b.
+        with_test_provider(provider, || rt.block_on(cmd_backup_and_push(&flags)))
+            .expect("backup-and-push dynamically captures updated storage_path");
+
+        let preview =
+            medical_backup::restore_flow::inspect_restore_source(&dest_dir, &wrapping).unwrap();
+        assert_eq!(preview.snapshots.len(), 1);
+        assert_eq!(preview.snapshots[0].recording_count, 1);
+        assert_eq!(preview.snapshots[0].audio_file_count, 1);
+    }
+
+    #[test]
+    fn cli_backup_and_schedule_refuse_without_existing_wrapping_key_and_mint_zero_entries() {
+        let _guard = serial_test_lock();
+        let rt = tokio::runtime::Runtime::new().expect("tokio runtime");
+        let base = tempfile::tempdir().unwrap();
+        let data_dir = base.path().join("data");
+        let rec_dir = data_dir.join("recordings");
+        let out_dir = base.path().join("out");
+        let dest_dir = base.path().join("dest");
+        for d in [&data_dir, &rec_dir, &out_dir, &dest_dir] {
+            std::fs::create_dir_all(d).unwrap();
+        }
+        let db_key = [0xF1u8; 32];
+        drop(medical_db::Database::open(&data_dir.join("medical.db"), Some(db_key)).unwrap());
+
+        with_test_provider(TestProvider::fixed_db_key(db_key), || {
+            // 1. cmd_backup refuses without wrapping key.
+            let backup_flags = Flags::parse_for_command(
+                "backup",
+                &[
+                    "--data-dir".into(),
+                    data_dir.display().to_string(),
+                    "--out".into(),
+                    out_dir.display().to_string(),
+                ],
+            )
+            .unwrap();
+            let err_backup = rt
+                .block_on(cmd_backup(&backup_flags))
+                .expect_err("cmd_backup must refuse when no wrapping key exists");
+            assert!(
+                err_backup.to_string().contains("escrow init"),
+                "{err_backup}"
+            );
+
+            // 2. cmd_backup_and_push refuses without wrapping key.
+            let push_flags = Flags::parse_for_command(
+                "backup-and-push",
+                &[
+                    "--data-dir".into(),
+                    data_dir.display().to_string(),
+                    "--out".into(),
+                    out_dir.display().to_string(),
+                    "--dest".into(),
+                    dest_dir.display().to_string(),
+                ],
+            )
+            .unwrap();
+            let err_push = rt
+                .block_on(cmd_backup_and_push(&push_flags))
+                .expect_err("cmd_backup_and_push must refuse when no wrapping key exists");
+            assert!(err_push.to_string().contains("escrow init"), "{err_push}");
+
+            // 3. cmd_install_schedule refuses without wrapping key.
+            let sched_flags = Flags::parse_for_command(
+                "install-schedule",
+                &[
+                    "--hour".into(),
+                    "3".into(),
+                    "--minute".into(),
+                    "0".into(),
+                    "--data-dir".into(),
+                    data_dir.display().to_string(),
+                    "--dest".into(),
+                    dest_dir.display().to_string(),
+                ],
+            )
+            .unwrap();
+            let err_sched = cmd_install_schedule(&sched_flags)
+                .expect_err("cmd_install_schedule must refuse when no wrapping key exists");
+            assert!(err_sched.to_string().contains("escrow init"), "{err_sched}");
+
+            // Keychain MUST still have ZERO backup wrapping key.
+            assert_eq!(
+                medical_security::keychain::get_secret(
+                    medical_security::keychain::KEYCHAIN_BACKUP_KEY_ACCOUNT
+                )
+                .unwrap(),
+                None,
+                "refused CLI backup/schedule commands must mint zero wrapping keys"
+            );
+
+            // 4. cmd_escrow init into a non-existent dir fails and leaves keychain empty.
+            let missing_escrow_dir = base.path().join("no-such-dir");
+            let bad_escrow_flags = Flags::parse_for_command(
+                "escrow",
+                &[
+                    "init".into(),
+                    "--out-dir".into(),
+                    missing_escrow_dir.display().to_string(),
+                ],
+            )
+            .unwrap();
+            assert!(cmd_escrow(&bad_escrow_flags).is_err());
+            assert_eq!(
+                medical_security::keychain::get_secret(
+                    medical_security::keychain::KEYCHAIN_BACKUP_KEY_ACCOUNT
+                )
+                .unwrap(),
+                None,
+                "failed cmd_escrow init must leave keychain empty"
+            );
+
+            // 5. cmd_escrow init into a valid dir writes both artifacts AND commits key.
+            let escrow_dir = base.path().join("escrow-ok");
+            std::fs::create_dir_all(&escrow_dir).unwrap();
+            let ok_escrow_flags = Flags::parse_for_command(
+                "escrow",
+                &[
+                    "init".into(),
+                    "--out-dir".into(),
+                    escrow_dir.display().to_string(),
+                ],
+            )
+            .unwrap();
+            cmd_escrow(&ok_escrow_flags).expect("cmd_escrow init succeeds");
+            let committed = medical_security::keychain::get_secret(
+                medical_security::keychain::KEYCHAIN_BACKUP_KEY_ACCOUNT,
+            )
+            .unwrap()
+            .expect("key committed after artifacts written");
+            assert_eq!(
+                escrow::read_key_from_sheet(&escrow_dir.join(escrow::SHEET_FILENAME)).unwrap(),
+                committed
+            );
+            assert_eq!(
+                escrow::read_key_from_usb(&escrow_dir.join(escrow::USB_FILENAME)).unwrap(),
+                committed
+            );
+        });
+    }
+
+    #[test]
+    fn cli_drill_store_dir_fails_closed_on_timestamp_tie_and_corrupt_newest_manifest() {
+        let _guard = serial_test_lock();
+        let src = tempfile::tempdir().unwrap();
+        let snapshots = tempfile::tempdir().unwrap();
+        let store = tempfile::tempdir().unwrap();
+        let scratch = tempfile::tempdir().unwrap();
+        let db_key = [0x93; 32];
+        let wrapping = [0x94; 32];
+        let db_path = src.path().join("medical.db");
+        let recordings_dir = src.path().join("recordings");
+        std::fs::create_dir(&recordings_dir).unwrap();
+        drop(medical_db::Database::open(&db_path, Some(db_key)).unwrap());
+        let lease = medical_db::ownership::try_acquire_exclusive(
+            src.path(),
+            medical_db::ownership::LeaseMode::AppOwner,
+        )
+        .unwrap();
+        let opts = BuildOptions {
+            db_path,
+            recordings_dir,
+            keystore_path: None,
+            dest_dir: snapshots.path().to_path_buf(),
+            db_key,
+            wrapping_key: wrapping,
+            staging: StagingMode::PrivateCopy,
+            scope: medical_backup::coverage::BackupScope::Device,
+            staging_root: None,
+            capacity_probe: None,
+            capture_observer: None,
+        };
+
+        let make_writable = |p: &Path| {
+            let mut perms = std::fs::metadata(p).unwrap().permissions();
+            #[allow(clippy::permissions_set_readonly_false)]
+            perms.set_readonly(false);
+            std::fs::set_permissions(p, perms).unwrap();
+        };
+
+        let older_receipt = snapshot::build_snapshot(&opts, &lease).unwrap();
+        medical_backup::store::push_to_folder(
+            &snapshots.path().join(&older_receipt.snapshot_id),
+            store.path(),
+            None,
+            &wrapping,
+        )
+        .unwrap();
+        std::thread::sleep(std::time::Duration::from_millis(20));
+        let newer_receipt = snapshot::build_snapshot(&opts, &lease).unwrap();
+        medical_backup::store::push_to_folder(
+            &snapshots.path().join(&newer_receipt.snapshot_id),
+            store.path(),
+            None,
+            &wrapping,
+        )
+        .unwrap();
+
+        let args = vec![
+            "drill".into(),
+            "--store-dir".into(),
+            store.path().display().to_string(),
+            "--data-dir".into(),
+            scratch.path().display().to_string(),
+            "--key-hex".into(),
+            hex::encode(wrapping),
+        ];
+        assert_eq!(run_cli(&args), ExitCode::SUCCESS);
+
+        let older_manifest = store
+            .path()
+            .join(&older_receipt.snapshot_id)
+            .join(snapshot::MANIFEST_FILE);
+        let newer_manifest = store
+            .path()
+            .join(&newer_receipt.snapshot_id)
+            .join(snapshot::MANIFEST_FILE);
+        let saved_older_manifest = std::fs::read(&older_manifest).unwrap();
+        let saved_newer_manifest = std::fs::read(&newer_manifest).unwrap();
+
+        // 1. Corrupt strictly newer manifest -> MUST fail closed (never drill older).
+        make_writable(&newer_manifest);
+        std::fs::write(&newer_manifest, b"corrupt-newer-manifest").unwrap();
+        assert_eq!(
+            run_cli(&args),
+            ExitCode::FAILURE,
+            "corrupt newest manifest must fail closed instead of drilling older snapshot"
+        );
+        std::fs::write(&newer_manifest, &saved_newer_manifest).unwrap();
+
+        // 2. Corrupt strictly older manifest -> MUST pass on healthy newest snapshot.
+        make_writable(&older_manifest);
+        std::fs::write(&older_manifest, b"corrupt-older-manifest").unwrap();
+        assert_eq!(
+            run_cli(&args),
+            ExitCode::SUCCESS,
+            "corrupt older manifest must not block drilling healthy newest snapshot"
+        );
+        std::fs::write(&older_manifest, &saved_older_manifest).unwrap();
+
+        // 3. Equal created_at timestamps: corrupting EITHER snapshot's manifest
+        //    must fail closed regardless of read_dir order.
+        let older_receipt_path = store
+            .path()
+            .join(&older_receipt.snapshot_id)
+            .join(snapshot::RECEIPT_FILE);
+        let mut tied_older = older_receipt.clone();
+        tied_older.created_at = newer_receipt.created_at;
+        make_writable(&older_receipt_path);
+        std::fs::write(
+            &older_receipt_path,
+            serde_json::to_vec_pretty(&tied_older).unwrap(),
+        )
+        .unwrap();
+
+        std::fs::write(&older_manifest, b"corrupt-tied-a").unwrap();
+        assert_eq!(
+            run_cli(&args),
+            ExitCode::FAILURE,
+            "timestamp-tied corrupt snapshot A must fail closed"
+        );
+        std::fs::write(&older_manifest, &saved_older_manifest).unwrap();
+
+        std::fs::write(&newer_manifest, b"corrupt-tied-b").unwrap();
+        assert_eq!(
+            run_cli(&args),
+            ExitCode::FAILURE,
+            "timestamp-tied corrupt snapshot B must fail closed"
+        );
+    }
+
+    #[test]
+    fn cli_install_schedule_resolves_existing_relative_dirs_and_rejects_missing_relative_paths() {
+        let _guard = serial_test_lock();
+        let base = tempfile::tempdir().unwrap();
+        let data_dir = base.path().join("data");
+        std::fs::create_dir_all(&data_dir).unwrap();
+        let db_key = [0xA1u8; 32];
+        let wrapping = [0xA2u8; 32];
+        drop(medical_db::Database::open(&data_dir.join("medical.db"), Some(db_key)).unwrap());
+
+        let provider = TestProvider::with_secrets(std::collections::HashMap::from([
+            (
+                medical_security::keychain::KEYCHAIN_DB_KEY_ACCOUNT.to_string(),
+                db_key,
+            ),
+            (
+                medical_security::keychain::KEYCHAIN_BACKUP_KEY_ACCOUNT.to_string(),
+                wrapping,
+            ),
+        ]));
+
+        with_test_provider(provider, || {
+            // 1. Non-existent relative paths for --dest, --data-dir, and --recordings-dir
+            //    are all rejected with an actionable error.
+            for (flag, val) in [
+                ("--dest", "relative-missing-dest-dir"),
+                ("--data-dir", "relative-missing-data-dir"),
+                ("--recordings-dir", "relative-missing-rec-dir"),
+            ] {
+                let mut cli_args =
+                    vec!["--hour".into(), "2".into(), "--minute".into(), "30".into()];
+                if flag != "--data-dir" {
+                    cli_args.push("--data-dir".into());
+                    cli_args.push(data_dir.display().to_string());
+                }
+                cli_args.push(flag.into());
+                cli_args.push(val.into());
+                let flags = Flags::parse_for_command("install-schedule", &cli_args).unwrap();
+                let err = build_schedule_config_from_flags(&flags)
+                    .err()
+                    .expect("non-existent relative path must be rejected");
+                assert!(
+                    err.to_string().contains("absolute path"),
+                    "expected absolute-path guidance for {flag}, got: {err}"
+                );
+            }
+
+            // 2. Relative path that resolves to a non-directory file is rejected.
+            let cargo_toml = Path::new("Cargo.toml");
+            if cargo_toml.is_file() {
+                let err = resolve_schedule_path("--dest", cargo_toml)
+                    .expect_err("regular file must be rejected");
+                assert!(err.to_string().contains("not a directory"), "{err}");
+            }
+
+            // 3. Existing relative directory (".") canonicalizes to an absolute path.
+            let rel_flags = Flags::parse_for_command(
+                "install-schedule",
+                &[
+                    "--hour".into(),
+                    "2".into(),
+                    "--minute".into(),
+                    "15".into(),
+                    "--data-dir".into(),
+                    data_dir.display().to_string(),
+                    "--dest".into(),
+                    ".".into(),
+                ],
+            )
+            .unwrap();
+            let cfg = build_schedule_config_from_flags(&rel_flags)
+                .expect("existing relative --dest canonicalizes cleanly");
+            let dest = cfg.dest_dir.as_ref().expect("dest_dir populated");
+            assert!(dest.is_absolute(), "dest_dir must be absolute: {dest:?}");
+            assert_eq!(dest, &std::fs::canonicalize(".").unwrap());
+            assert!(cfg.data_dir.is_absolute());
+
+            // 4. Clean absolute path for an unmounted /Volumes target is preserved
+            //    verbatim and renders StartOnMount cleanly.
+            let vol_flags = Flags::parse_for_command(
+                "install-schedule",
+                &[
+                    "--hour".into(),
+                    "3".into(),
+                    "--minute".into(),
+                    "45".into(),
+                    "--data-dir".into(),
+                    data_dir.display().to_string(),
+                    "--dest".into(),
+                    "/Volumes/UnmountedClinicUSB".into(),
+                ],
+            )
+            .unwrap();
+            let vol_cfg = build_schedule_config_from_flags(&vol_flags)
+                .expect("absolute /Volumes path accepted even when unmounted");
+            assert_eq!(
+                vol_cfg.dest_dir.as_deref(),
+                Some(Path::new("/Volumes/UnmountedClinicUSB"))
+            );
+            let plist = schedule::render_plist(&vol_cfg);
+            assert!(plist.contains("<key>StartOnMount</key>"));
+            assert!(plist.contains("/Volumes/UnmountedClinicUSB"));
+        });
     }
 }

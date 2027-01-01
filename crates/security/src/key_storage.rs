@@ -364,6 +364,92 @@ fn derive_master_key(salt: &[u8]) -> SecurityResult<SecretKey> {
     )
 }
 
+/// Read-only check verifying whether every entry in `candidate_keys_json` can
+/// be decrypted using `config_dir`'s existing `salt.bin` and the destination
+/// machine's existing credential root (either `MEDICAL_ASSISTANT_MASTER_KEY`
+/// or `KEYCHAIN_CREDENTIAL_KEY_ACCOUNT` via `keychain::get_secret`).
+///
+/// Strictly read-only: NEVER creates `config_dir`, `salt.bin`, or any keychain
+/// secret. Returns `true` for a valid empty `keys` map, and `false` for
+/// missing/unreadable/symlinked/invalid files or any entry decryption failure.
+pub fn can_decrypt_keystore_readonly(config_dir: &Path, candidate_keys_json: &Path) -> bool {
+    let Ok(cand_meta) = std::fs::symlink_metadata(candidate_keys_json) else {
+        return false;
+    };
+    if cand_meta.file_type().is_symlink() || !cand_meta.is_file() {
+        return false;
+    }
+    let Ok(raw_json) = secure_fs::read_file_nofollow(candidate_keys_json) else {
+        return false;
+    };
+    let Ok(key_file) = serde_json::from_slice::<KeyFile>(&raw_json) else {
+        return false;
+    };
+    if key_file.keys.is_empty() {
+        return true;
+    }
+
+    let salt_path = config_dir.join(SALT_FILE_NAME);
+    let Ok(salt_meta) = std::fs::symlink_metadata(&salt_path) else {
+        return false;
+    };
+    if salt_meta.file_type().is_symlink() || !salt_meta.is_file() {
+        return false;
+    }
+    let Ok(salt) = secure_fs::read_file_nofollow(&salt_path) else {
+        return false;
+    };
+    if salt.len() != SALT_LENGTH {
+        return false;
+    }
+
+    let master_cipher = derive_master_key_from(
+        &salt,
+        || std::env::var("MEDICAL_ASSISTANT_MASTER_KEY").ok(),
+        resolve_keychain_root_secret_readonly,
+    )
+    .ok()
+    .map(|k| Aes256Gcm::new(Key::<Aes256Gcm>::from_slice(k.expose())));
+
+    let mut legacy_cipher: Option<Option<Aes256Gcm>> = None;
+    for (provider, entry) in &key_file.keys {
+        if let Some(ref cipher) = master_cipher
+            && decrypt_stored_entry(cipher, provider, entry).is_ok()
+        {
+            continue;
+        }
+        if entry.version < ENTRY_VERSION_V2 {
+            let lc = legacy_cipher.get_or_insert_with(|| {
+                derive_legacy_machine_key(&salt)
+                    .ok()
+                    .map(|k| Aes256Gcm::new(Key::<Aes256Gcm>::from_slice(k.expose())))
+            });
+            if let Some(lc_ref) = lc.as_ref()
+                && decrypt_stored_entry(lc_ref, provider, entry).is_ok()
+            {
+                continue;
+            }
+        }
+        return false;
+    }
+    true
+}
+
+fn resolve_keychain_root_secret_readonly() -> SecurityResult<SecretKey> {
+    if keychain::is_test_provider_active() || !keychain::is_test_harness_context() {
+        return match keychain::get_secret(KEYCHAIN_CREDENTIAL_KEY_ACCOUNT) {
+            Ok(Some(bytes)) => Ok(SecretKey::from_bytes(bytes)),
+            Ok(None) => Err(SecurityError::MasterKeyUnavailable {
+                reason: "OS keychain credential root not yet initialized".into(),
+            }),
+            Err(e) => Err(SecurityError::MasterKeyUnavailable {
+                reason: format!("OS keychain credential root lookup failed: {e}"),
+            }),
+        };
+    }
+    Ok(SecretKey::from_bytes([0x5Au8; 32]))
+}
+
 fn resolve_keychain_root_secret() -> SecurityResult<SecretKey> {
     // In production (or whenever a test keychain provider is installed),
     // always source an independent 32-byte random root from the OS keychain
@@ -534,6 +620,7 @@ mod tests {
     use tempfile::TempDir;
 
     fn open_temp_store() -> (TempDir, KeyStorage) {
+        let _guard = keychain::serial_test_lock();
         let dir = TempDir::new().unwrap();
         let ks = KeyStorage::open(dir.path()).unwrap();
         (dir, ks)
@@ -590,6 +677,7 @@ mod tests {
 
     #[test]
     fn salt_persists_across_instances() {
+        let _guard = keychain::serial_test_lock();
         let dir = TempDir::new().unwrap();
         {
             let ks = KeyStorage::open(dir.path()).unwrap();
@@ -802,5 +890,74 @@ mod tests {
         // And the disk holds that same salt for the next open.
         let on_disk = load_or_create_salt(&config_dir).unwrap();
         assert!(salts.contains(&on_disk));
+    }
+
+    #[test]
+    fn can_decrypt_keystore_readonly_verifies_without_minting_salt_or_keychain() {
+        let _guard = keychain::serial_test_lock();
+        let src_dir = TempDir::new().unwrap();
+        let src_key = [0x11u8; 32];
+        let src_provider = keychain::TestProvider::with_secrets(HashMap::from([(
+            KEYCHAIN_CREDENTIAL_KEY_ACCOUNT.to_string(),
+            src_key,
+        )]));
+
+        keychain::with_test_provider(src_provider, || {
+            let ks = KeyStorage::open(src_dir.path()).expect("open source keystore");
+            ks.store_key("ollama", "secret-token-123")
+                .expect("store key");
+        });
+        let candidate = src_dir.path().join(KEY_FILE_NAME);
+
+        // 1. Clean machine (missing salt.bin and empty keychain): returns false
+        //    and MUST NOT create salt.bin or mint any keychain entry.
+        let clean_dest = TempDir::new().unwrap();
+        let empty_provider = keychain::TestProvider::empty();
+        let (ok, minted_key) = keychain::with_test_provider(empty_provider, || {
+            let ok = can_decrypt_keystore_readonly(clean_dest.path(), &candidate);
+            let k = keychain::get_secret(KEYCHAIN_CREDENTIAL_KEY_ACCOUNT).unwrap();
+            (ok, k)
+        });
+        assert!(!ok, "clean machine must reject foreign keys.json");
+        assert!(
+            !clean_dest.path().join(SALT_FILE_NAME).exists(),
+            "readonly check must never create salt.bin"
+        );
+        assert!(
+            minted_key.is_none(),
+            "readonly check must never mint keychain credential root"
+        );
+
+        // 2. Same machine (matching salt.bin + matching keychain root): returns true.
+        let same_provider = keychain::TestProvider::with_secrets(HashMap::from([(
+            KEYCHAIN_CREDENTIAL_KEY_ACCOUNT.to_string(),
+            src_key,
+        )]));
+        let same_ok = keychain::with_test_provider(same_provider, || {
+            can_decrypt_keystore_readonly(src_dir.path(), &candidate)
+        });
+        assert!(same_ok, "same machine must accept decryptable keys.json");
+
+        // 3. Same salt.bin but wrong keychain root: returns false.
+        let wrong_provider = keychain::TestProvider::with_secrets(HashMap::from([(
+            KEYCHAIN_CREDENTIAL_KEY_ACCOUNT.to_string(),
+            [0x22u8; 32],
+        )]));
+        let wrong_ok = keychain::with_test_provider(wrong_provider, || {
+            can_decrypt_keystore_readonly(src_dir.path(), &candidate)
+        });
+        assert!(!wrong_ok, "wrong keychain root must fail decrypt check");
+
+        // 4. Valid empty keys map returns true; corrupt JSON returns false.
+        let empty_json = clean_dest.path().join("empty.json");
+        std::fs::write(&empty_json, br#"{"keys":{}}"#).unwrap();
+        assert!(can_decrypt_keystore_readonly(
+            clean_dest.path(),
+            &empty_json
+        ));
+
+        let bad_json = clean_dest.path().join("bad.json");
+        std::fs::write(&bad_json, b"not-json").unwrap();
+        assert!(!can_decrypt_keystore_readonly(clean_dest.path(), &bad_json));
     }
 }

@@ -39,6 +39,7 @@
   let trustOrCaKind = $state<'none' | 'json' | 'pem'>('none');
   let trustFileInput: HTMLInputElement | undefined = $state();
   let sourceError = $state<string | null>(null);
+  let sourceNotice = $state<string | null>(null);
 
   // Step 2: Unlock
   let unlockMode = $state<UnlockMode>('file');
@@ -155,6 +156,8 @@
 
   async function pickFolderSource() {
     sourceError = null;
+    sourceNotice = null;
+    restartError = null;
     try {
       const picked = await openDialog({ directory: true });
       if (typeof picked === 'string' && picked.trim()) {
@@ -188,6 +191,9 @@
 
   function continueFromSource() {
     sourceError = null;
+    sourceNotice = null;
+    restartError = null;
+    inspectError = null;
     if (sourceKind === 'server') {
       const trimmedUrl = serverUrl.trim();
       if (trimmedUrl.toLowerCase().startsWith('http://')) {
@@ -321,6 +327,9 @@
       if (!disposed) {
         restartError = formatError(e) || 'Could not restart FerriScribe automatically.';
         restarting = false;
+        if (step === 'preview' && !inspection) {
+          step = 'source';
+        }
       }
     }
   }
@@ -329,7 +338,14 @@
     if (restoring) return;
     dropActiveSession();
     restoreError = null;
-    step = 'unlock';
+    inspectError = null;
+    if (sourceKind === 'server' && !serverToken.trim()) {
+      sourceNotice =
+        'Your Backup Server access token was cleared for security after previewing. Re-enter your access token before inspecting again.';
+      step = 'source';
+    } else {
+      step = 'unlock';
+    }
   }
 
   function handleCancelWizard() {
@@ -371,6 +387,10 @@
       <div class="alert warn" role="alert" data-testid="exit-blocked-notice">
         {exitBlockedNotice}
       </div>
+    {/if}
+
+    {#if restartError}
+      <p class="alert err" role="alert" data-testid="restore-restart-error">{restartError}</p>
     {/if}
 
     {#if step === 'source'}
@@ -419,6 +439,7 @@
             id="restore-token"
             type="password"
             bind:value={serverToken}
+            oninput={() => (sourceNotice = null)}
             placeholder="Paste access token"
             autocomplete="off"
           />
@@ -468,6 +489,12 @@
             Recovery verifies backup encryption and database integrity directly using your recovery
             key (separate from remote retention qualification).
           </p>
+        </div>
+      {/if}
+
+      {#if sourceNotice}
+        <div class="info-box" role="status" data-testid="restore-source-notice">
+          {sourceNotice}
         </div>
       {/if}
 
@@ -580,8 +607,12 @@
         <button
           type="button"
           class="btn-secondary"
-          onclick={() => (step = 'source')}
+          onclick={() => {
+            inspectError = null;
+            step = 'source';
+          }}
           disabled={inspecting}
+          data-testid="unlock-back-btn"
         >
           Back
         </button>
@@ -597,6 +628,26 @@
       </div>
     {:else if step === 'preview' && inspection}
       <div class="form-stack">
+        {#if (inspection.skippedSnapshots?.length ?? 0) > 0}
+          {@const skipped = inspection.skippedSnapshots ?? []}
+          <div class="alert warn" role="alert" data-testid="restore-skipped-snapshots-warning">
+            <p>
+              <strong>{skipped.length} {skipped.length === 1 ? 'backup snapshot was' : 'backup snapshots were'} skipped:</strong>
+              You can still restore any healthy backup listed below.
+            </p>
+            <ul class="skipped-list">
+              {#each skipped as bad, idx (`${bad.snapshotId}-${idx}`)}
+                <li>
+                  {#if bad.createdAt}
+                    <span>{formatDate(bad.createdAt)} · </span>
+                  {/if}
+                  <code>{bad.snapshotId}</code> — {bad.reason}
+                </li>
+              {/each}
+            </ul>
+          </div>
+        {/if}
+
         {#if inspection.snapshots.length > 1}
           <label for="restore-snap-select" class="field-label">Choose backup point</label>
           <select
@@ -643,9 +694,13 @@
                   This computer already has data in its FerriScribe folder.
                 {/if}
                 Restoring will park the current files and replace them with this backup.
-              {:else}
+              {:else if inspection.liveDataState === 'locked_or_unreadable'}
                 <strong>Existing unreadable database on this computer:</strong> Restoring will park
                 the current unreadable database and replace it with this verified backup.
+              {:else}
+                <strong>Existing data or encryption key detected:</strong> Existing data or a saved
+                encryption key was detected on this computer. Restoring will park any existing
+                files and replace them with this backup.
               {/if}
             </p>
             <label class="confirm-check">
@@ -715,8 +770,20 @@
         </p>
       </div>
 
-      {#if restartError}
-        <p class="alert err" role="alert">{restartError}</p>
+      {#if result.keystoreSkipped}
+        <div class="info-box" role="status" data-testid="restore-keystore-skipped-notice">
+          <strong>API keys were not transferred:</strong> Saved provider API keys from this older
+          backup were tied to the previous computer and were not copied. Re-enter any provider API
+          keys in Settings if needed.
+        </div>
+      {/if}
+
+      {#if result.storagePathReset}
+        <div class="info-box" role="status" data-testid="restore-storage-path-reset-notice">
+          <strong>Recording storage reset to default:</strong> Your recordings were restored into
+          FerriScribe's default storage folder. Update Recording Storage in Settings if you want to
+          use a custom folder again.
+        </div>
       {/if}
 
       <div class="actions">
@@ -735,15 +802,19 @@
 </div>
 
 <style>
-  .restore-shell.standalone {
+  .restore-shell {
     position: fixed;
     inset: 0;
-    background: var(--bg-primary);
+    z-index: 9999;
+    background: var(--scrim, rgba(0, 0, 0, 0.55));
     display: flex;
-    align-items: center;
+    align-items: flex-start;
     justify-content: center;
     padding: 24px;
     overflow: auto;
+  }
+  .restore-shell.standalone {
+    background: var(--bg-primary);
   }
   .restore-card {
     background: var(--bg-card);
@@ -753,6 +824,7 @@
     padding: 24px;
     max-width: 580px;
     width: 100%;
+    margin: auto;
     box-shadow: var(--shadow-lg);
     display: flex;
     flex-direction: column;
@@ -877,6 +949,24 @@
   .alert.warn {
     border: 1px solid var(--warning, #d97706);
     background: color-mix(in srgb, var(--warning, #d97706) 12%, transparent);
+    color: var(--text-primary);
+  }
+  .skipped-list {
+    margin: 6px 0 0;
+    padding-left: 18px;
+    display: flex;
+    flex-direction: column;
+    gap: 4px;
+    font-size: 12px;
+    max-height: 160px;
+    overflow-y: auto;
+  }
+  .info-box {
+    padding: 10px 12px;
+    border-radius: var(--radius-sm);
+    border: 1px solid var(--border);
+    background: var(--bg-secondary);
+    font-size: 12.5px;
     color: var(--text-primary);
   }
   .confirm-check {

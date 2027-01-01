@@ -2753,24 +2753,26 @@ pub fn restore_snapshot(
         }
     }
 
-    // v4: remap the restored (disposable) DB copy's audio bindings to
-    // the actual recovered opaque paths under this fresh destination,
-    // with the exact encrypted mapping to the captured DB row. Only
-    // audio_path is rewritten — sync content revisions/updated_at are
-    // deliberately NOT bumped for a pure location remap.
+    // Remap the restored DB copy's audio bindings (v4) to the recovered
+    // opaque paths under this destination AND reset any custom
+    // `app_config.storage_path` back to `None` so post-restore audio reads
+    // and future backups match `<dest>/recordings`. Only `audio_path` and
+    // `storage_path` are touched — sync content revisions are untouched.
     let mut remapped_bindings: u64 = 0;
     let mut coverage_summary: Option<CoverageSummary> = None;
     if let Some(coverage) = manifest.coverage.as_ref() {
         coverage_summary = Some(coverage.summary.clone());
-        let Some(ref key) = db_key else {
+        if db_key.is_none() {
             return Err(BackupError::Verification(
                 "v4 restore: DB key not recovered before remapping".into(),
             ));
-        };
+        }
+    }
+    if let Some(ref key) = db_key {
         let canonical_dest =
             fs::canonicalize(dest_data_dir).unwrap_or_else(|_| dest_data_dir.to_path_buf());
-        remapped_bindings =
-            remap_audio_bindings_in_db(dest_data_dir, &canonical_dest, key, &manifest)?;
+        let outcome = remap_audio_bindings_in_db(dest_data_dir, &canonical_dest, key, &manifest)?;
+        remapped_bindings = outcome.remapped;
     }
 
     // D3/D6: verify the restored tree BEFORE any keychain effect, and
@@ -2935,8 +2937,18 @@ pub fn extract_payloads(
     })
 }
 
+/// Outcome of [`remap_audio_bindings_in_db`]: how many `recordings.audio_path`
+/// rows were remapped to `<dest>/recordings/...`, and whether a custom
+/// `app_config.storage_path` was cleared back to `None`.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub(crate) struct RemapOutcome {
+    pub remapped: u64,
+    pub storage_path_reset: bool,
+}
+
 /// Apply audio-binding remap on a restored DB at `dest_data_dir`, rewriting
-/// coverage-derived audio paths to point at the canonical `dest_data_dir`.
+/// coverage-derived audio paths to point at the canonical `dest_data_dir` and
+/// resetting any custom `app_config.storage_path` back to `None`.
 ///
 /// Returns the number of remapped bindings. This function does NOT
 /// touch the keychain and does NOT final-verify the tree.
@@ -2947,46 +2959,46 @@ pub fn remap_audio_bindings(
 ) -> BackupResult<u64> {
     let canonical_target =
         fs::canonicalize(dest_data_dir).unwrap_or_else(|_| dest_data_dir.to_path_buf());
-    remap_audio_bindings_in_db(dest_data_dir, &canonical_target, db_key, manifest)
+    Ok(remap_audio_bindings_in_db(dest_data_dir, &canonical_target, db_key, manifest)?.remapped)
 }
 
 /// Remap audio bindings inside `db_dir/medical.db` so each captured
 /// recording's `audio_path` points under `target_data_dir` (canonical final
-/// destination). Allows the transition coordinator to remap the STAGED DB
-/// BEFORE `record_replacement_member` / `verify_restored_tree` /
-/// `park_and_place` so placement never mutates the placed DB in place and
-/// rollback digest checks remain intact.
+/// destination), and reset any non-empty `app_config.storage_path` back to
+/// `None` so restored audio and future backups stay aligned with
+/// `<target_data_dir>/recordings`. Runs on the STAGED DB BEFORE
+/// `record_replacement_member` / `verify_restored_tree` / `park_and_place`
+/// so placement never mutates the placed DB in place and rollback digest
+/// checks remain intact.
 pub(crate) fn remap_audio_bindings_in_db(
     db_dir: &Path,
     target_data_dir: &Path,
     db_key: &[u8; 32],
     manifest: &SnapshotManifest,
-) -> BackupResult<u64> {
-    let Some(coverage) = manifest.coverage.as_ref() else {
-        return Ok(0);
-    };
-
+) -> BackupResult<RemapOutcome> {
     let mut bindings: Vec<(String, &str)> = Vec::new();
-    for entry in &coverage.entries {
-        if entry.disposition != RowDisposition::Captured.as_wire() {
-            continue;
-        }
-        let Some(restored_rel) = entry.restored_path.as_deref() else {
-            return Err(BackupError::Verification(
-                "captured coverage entry lacks restored path during remap".into(),
+    if let Some(coverage) = manifest.coverage.as_ref() {
+        for entry in &coverage.entries {
+            if entry.disposition != RowDisposition::Captured.as_wire() {
+                continue;
+            }
+            let Some(restored_rel) = entry.restored_path.as_deref() else {
+                return Err(BackupError::Verification(
+                    "captured coverage entry lacks restored path during remap".into(),
+                ));
+            };
+            let new_path = safe_join(target_data_dir, restored_rel)?;
+            bindings.push((
+                new_path.to_string_lossy().to_string(),
+                entry.recording_uuid.as_str(),
             ));
-        };
-        let new_path = safe_join(target_data_dir, restored_rel)?;
-        bindings.push((
-            new_path.to_string_lossy().to_string(),
-            entry.recording_uuid.as_str(),
-        ));
-    }
-    if bindings.is_empty() {
-        return Ok(0);
+        }
     }
 
     let restored_db = db_dir.join("medical.db");
+    if !restored_db.exists() {
+        return Ok(RemapOutcome::default());
+    }
     let mut conn = rusqlite::Connection::open(&restored_db)?;
     medical_db::encryption::apply_pragma_key(&conn, db_key)?;
 
@@ -3007,38 +3019,70 @@ pub(crate) fn remap_audio_bindings_in_db(
     // - preserves the snapshot's exact original trigger DDL; and
     // - rolls back DDL and row updates atomically on any failure.
     let tx = conn.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
-    let fts_update_trigger_sql: Option<String> = {
-        use rusqlite::OptionalExtension;
-        tx.query_row(
-            "SELECT sql FROM sqlite_master \
-             WHERE type = 'trigger' AND tbl_name = 'recordings' AND name = 'recordings_fts_update'",
-            [],
-            |row| row.get::<_, Option<String>>(0),
-        )
-        .optional()?
-        .flatten()
-    };
-    if fts_update_trigger_sql.is_some() {
-        tx.execute("DROP TRIGGER recordings_fts_update", [])?;
-    }
-
     let mut remapped_bindings: u64 = 0;
-    {
-        let mut stmt = tx.prepare("UPDATE recordings SET audio_path = ?1 WHERE id = ?2")?;
-        for (new_path, recording_uuid) in &bindings {
-            let updated = stmt.execute(rusqlite::params![new_path, recording_uuid])?;
-            remapped_bindings += updated as u64;
+    if !bindings.is_empty() {
+        let fts_update_trigger_sql: Option<String> = {
+            use rusqlite::OptionalExtension;
+            tx.query_row(
+                "SELECT sql FROM sqlite_master \
+                 WHERE type = 'trigger' AND tbl_name = 'recordings' AND name = 'recordings_fts_update'",
+                [],
+                |row| row.get::<_, Option<String>>(0),
+            )
+            .optional()?
+            .flatten()
+        };
+        if fts_update_trigger_sql.is_some() {
+            tx.execute("DROP TRIGGER recordings_fts_update", [])?;
+        }
+
+        {
+            let mut stmt = tx.prepare("UPDATE recordings SET audio_path = ?1 WHERE id = ?2")?;
+            for (new_path, recording_uuid) in &bindings {
+                let updated = stmt.execute(rusqlite::params![new_path, recording_uuid])?;
+                remapped_bindings += updated as u64;
+            }
+        }
+
+        if let Some(ref trigger_sql) = fts_update_trigger_sql {
+            tx.execute(trigger_sql, [])?;
         }
     }
 
-    if let Some(ref trigger_sql) = fts_update_trigger_sql {
-        tx.execute(trigger_sql, [])?;
+    // Always clear any custom `app_config.storage_path` inside the restored
+    // DB (including snapshots with zero audio bindings) because restored
+    // audio is placed under `<target_data_dir>/recordings` and an old custom
+    // mount point may not exist on the target computer.
+    let mut storage_path_reset = false;
+    let has_settings_table: bool = tx
+        .query_row(
+            "SELECT EXISTS(SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'settings')",
+            [],
+            |row| row.get(0),
+        )
+        .unwrap_or(false);
+    if has_settings_table
+        && let Some(raw_config) = medical_db::settings::SettingsRepo::get(&tx, "app_config")?
+        && let Ok(serde_json::Value::Object(mut map)) =
+            serde_json::from_str::<serde_json::Value>(&raw_config)
+        && matches!(
+            map.get("storage_path"),
+            Some(serde_json::Value::String(s)) if !s.is_empty()
+        )
+    {
+        map.insert("storage_path".to_string(), serde_json::Value::Null);
+        let patched = serde_json::to_string(&serde_json::Value::Object(map))?;
+        medical_db::settings::SettingsRepo::set(&tx, "app_config", &patched)?;
+        storage_path_reset = true;
     }
     tx.commit()?;
 
     let _ = conn.query_row("PRAGMA wal_checkpoint(TRUNCATE)", [], |_| Ok(()));
     drop(conn);
-    Ok(remapped_bindings)
+    Ok(RemapOutcome {
+        remapped: remapped_bindings,
+        storage_path_reset,
+    })
 }
 
 fn parse_recovered_db_key(plain: &[u8]) -> BackupResult<Zeroizing<[u8; 32]>> {
@@ -7521,19 +7565,149 @@ mod stage03_tests {
         let extracted = extract_payloads(&snap_dir, &wrapping_key, staging_dir.path())
             .expect("extract_payloads");
         let recovered_key = extracted.db_key.expect("recovered db key");
-        let remapped = remap_audio_bindings_in_db(
+        let outcome = remap_audio_bindings_in_db(
             staging_dir.path(),
             &canonical_final_dest,
             &recovered_key,
             &extracted.manifest,
         )
         .expect("remap_audio_bindings_in_db must succeed with soft-deleted & FTS-deindexed rows");
-        assert_eq!(remapped, 11);
+        assert_eq!(outcome.remapped, 11);
+        assert!(!outcome.storage_path_reset);
         assert_restored_db_invariants(
             &staging_dir.path().join("medical.db"),
             &canonical_final_dest,
             false,
         );
+    }
+
+    #[test]
+    fn remap_resets_custom_storage_path_with_and_without_audio_bindings() {
+        for with_audio in [true, false] {
+            let src = tempfile::tempdir().unwrap();
+            let custom_storage = tempfile::tempdir().unwrap();
+            let db_path = src.path().join("medical.db");
+            let db_key = [0xC1u8; 32];
+            let wrapping_key = [0xC2u8; 32];
+            let wav_key = file_crypto::derive_file_key(&db_key);
+            let mut rec_id_opt = None;
+
+            {
+                let database = medical_db::Database::open(&db_path, Some(db_key)).unwrap();
+                let conn = database.conn().unwrap();
+                let mut cfg = medical_db::settings::SettingsRepo::load_config(&conn).unwrap();
+                cfg.storage_path = Some(custom_storage.path().to_string_lossy().into_owned());
+                cfg.ai_model = "pinned-custom-model".into();
+                medical_db::settings::SettingsRepo::save_config(&conn, &cfg).unwrap();
+
+                if with_audio {
+                    let audio_path = custom_storage.path().join("visit-custom.enc");
+                    let blob = file_crypto::encrypt_bytes_with_key(&wav_key, b"RIFF custom audio")
+                        .unwrap();
+                    fs::write(&audio_path, &blob).unwrap();
+                    let rec = Recording::new("visit-custom.enc", audio_path.clone());
+                    RecordingsRepo::insert(&conn, &rec).unwrap();
+                    let res = AudioArtifactsRepo::reserve(
+                        &conn,
+                        &rec.id,
+                        Obl::Required,
+                        Pl::RequiredHere,
+                        Ev::LocalCapture,
+                        None,
+                    )
+                    .unwrap();
+                    let binding_gen = AudioArtifactsRepo::publish_binding(
+                        &conn,
+                        &rec.id,
+                        &audio_path,
+                        Some(blob.len() as u64),
+                        &res.generation,
+                        Ev::LocalCapture,
+                        None,
+                    )
+                    .unwrap();
+                    AudioArtifactsRepo::finalize(
+                        &conn,
+                        &rec.id,
+                        &binding_gen,
+                        &medical_db::audio_artifacts::VerifiedAeadEvidence::from_fully_authenticated_ciphertext(
+                            &blob,
+                        ),
+                        Ev::LocalCapture,
+                    )
+                    .unwrap();
+                    rec_id_opt = Some(rec.id.to_string());
+                }
+            }
+
+            let snap_root = tempfile::tempdir().unwrap();
+            let lease = medical_db::ownership::try_acquire_exclusive(
+                src.path(),
+                medical_db::ownership::LeaseMode::AppOwner,
+            )
+            .unwrap();
+            let receipt = build_snapshot(
+                &BuildOptions {
+                    db_path,
+                    recordings_dir: custom_storage.path().to_path_buf(),
+                    keystore_path: None,
+                    dest_dir: snap_root.path().to_path_buf(),
+                    db_key,
+                    wrapping_key,
+                    staging: StagingMode::PrivateCopy,
+                    scope: crate::coverage::BackupScope::Device,
+                    staging_root: None,
+                    capacity_probe: None,
+                    capture_observer: None,
+                },
+                &lease,
+            )
+            .unwrap();
+            let snap_dir = snap_root.path().join(&receipt.snapshot_id);
+
+            let staging = tempfile::tempdir().unwrap();
+            let final_dest = tempfile::tempdir().unwrap();
+            let canonical_dest = fs::canonicalize(final_dest.path()).unwrap();
+            let extracted = extract_payloads(&snap_dir, &wrapping_key, staging.path()).unwrap();
+            let recovered_key = extracted.db_key.unwrap();
+            let outcome = remap_audio_bindings_in_db(
+                staging.path(),
+                &canonical_dest,
+                &recovered_key,
+                &extracted.manifest,
+            )
+            .unwrap();
+
+            assert!(
+                outcome.storage_path_reset,
+                "custom storage_path must be reset even when with_audio={with_audio}"
+            );
+            assert_eq!(outcome.remapped, if with_audio { 1 } else { 0 });
+
+            let restored_db =
+                medical_db::Database::open(&staging.path().join("medical.db"), Some(db_key))
+                    .unwrap();
+            let conn = restored_db.conn().unwrap();
+            let cfg = medical_db::settings::SettingsRepo::load_config(&conn).unwrap();
+            assert_eq!(cfg.storage_path, None);
+            assert_eq!(
+                cfg.ai_model, "pinned-custom-model",
+                "other AppConfig fields must remain intact"
+            );
+            if let Some(rec_id) = rec_id_opt {
+                let remapped_path: String = conn
+                    .query_row(
+                        "SELECT audio_path FROM recordings WHERE id = ?1",
+                        rusqlite::params![&rec_id],
+                        |r| r.get(0),
+                    )
+                    .unwrap();
+                assert!(
+                    PathBuf::from(&remapped_path).starts_with(canonical_dest.join("recordings")),
+                    "remapped audio_path must live under <dest>/recordings: {remapped_path}"
+                );
+            }
+        }
     }
 
     #[test]
@@ -7668,5 +7842,140 @@ mod stage03_tests {
             [],
         )
         .expect("FTS5 integrity-check must pass on empty FTS after trash-only restore");
+    }
+
+    #[test]
+    fn remap_resets_storage_path_via_raw_json_preserving_legacy_values_unknown_keys_and_no_audit_log()
+     {
+        let db_key = [0xE3u8; 32];
+        let empty_manifest = SnapshotManifest {
+            snapshot_id: "snap-20260909T120000Z-raw001".into(),
+            created_at: Utc::now(),
+            entries: Vec::new(),
+            coverage: None,
+        };
+
+        // 1. Legacy non-allowlisted `trash_retention_days` (60), unknown JSON keys,
+        //    custom `storage_path`, and zero synthetic `audit_log` rows written.
+        {
+            let dir = tempfile::tempdir().unwrap();
+            let target = tempfile::tempdir().unwrap();
+            let db_path = dir.path().join("medical.db");
+            let audit_before: i64 = {
+                let database = medical_db::Database::open(&db_path, Some(db_key)).unwrap();
+                let conn = database.conn().unwrap();
+                let raw = serde_json::json!({
+                    "storage_path": "/Volumes/LegacyCustomMount",
+                    "trash_retention_days": 60,
+                    "ai_model": "pinned-model",
+                    "future_unknown_key": {"nested": [1, 2, 3]}
+                })
+                .to_string();
+                medical_db::settings::SettingsRepo::set(&conn, "app_config", &raw).unwrap();
+                conn.query_row("SELECT COUNT(*) FROM audit_log", [], |r| r.get(0))
+                    .unwrap()
+            };
+
+            let outcome =
+                remap_audio_bindings_in_db(dir.path(), target.path(), &db_key, &empty_manifest)
+                    .expect("remap must not reject legacy trash_retention_days");
+            assert!(outcome.storage_path_reset);
+
+            let database = medical_db::Database::open(&db_path, Some(db_key)).unwrap();
+            let conn = database.conn().unwrap();
+            let raw_after = medical_db::settings::SettingsRepo::get(&conn, "app_config")
+                .unwrap()
+                .expect("app_config present");
+            let parsed: serde_json::Value = serde_json::from_str(&raw_after).unwrap();
+            assert_eq!(parsed["storage_path"], serde_json::Value::Null);
+            assert_eq!(parsed["trash_retention_days"], serde_json::json!(60));
+            assert_eq!(parsed["ai_model"], serde_json::json!("pinned-model"));
+            assert_eq!(
+                parsed["future_unknown_key"],
+                serde_json::json!({"nested": [1, 2, 3]})
+            );
+            let audit_after: i64 = conn
+                .query_row("SELECT COUNT(*) FROM audit_log", [], |r| r.get(0))
+                .unwrap();
+            assert_eq!(
+                audit_after, audit_before,
+                "remap must not append synthetic audit_log entries"
+            );
+        }
+
+        // 2. Whitespace-only `storage_path` ("   ") is also reset to null;
+        //    empty string ("") is left untouched.
+        for (input_val, expect_reset) in [("   ", true), ("", false)] {
+            let dir = tempfile::tempdir().unwrap();
+            let target = tempfile::tempdir().unwrap();
+            let db_path = dir.path().join("medical.db");
+            {
+                let database = medical_db::Database::open(&db_path, Some(db_key)).unwrap();
+                let conn = database.conn().unwrap();
+                let raw = serde_json::json!({
+                    "storage_path": input_val,
+                    "trash_retention_days": 0
+                })
+                .to_string();
+                medical_db::settings::SettingsRepo::set(&conn, "app_config", &raw).unwrap();
+            }
+
+            let outcome =
+                remap_audio_bindings_in_db(dir.path(), target.path(), &db_key, &empty_manifest)
+                    .expect("remap succeeds");
+            assert_eq!(
+                outcome.storage_path_reset, expect_reset,
+                "input storage_path={input_val:?}"
+            );
+            let database = medical_db::Database::open(&db_path, Some(db_key)).unwrap();
+            let conn = database.conn().unwrap();
+            let raw_after = medical_db::settings::SettingsRepo::get(&conn, "app_config")
+                .unwrap()
+                .unwrap();
+            let parsed: serde_json::Value = serde_json::from_str(&raw_after).unwrap();
+            if expect_reset {
+                assert_eq!(parsed["storage_path"], serde_json::Value::Null);
+            } else {
+                assert_eq!(parsed["storage_path"], serde_json::json!(""));
+            }
+            assert_eq!(parsed["trash_retention_days"], serde_json::json!(0));
+        }
+
+        // 3. Minimal DB with `settings` table but NO `audit_log` table still succeeds.
+        {
+            let dir = tempfile::tempdir().unwrap();
+            let target = tempfile::tempdir().unwrap();
+            let db_path = dir.path().join("medical.db");
+            {
+                let conn = rusqlite::Connection::open(&db_path).unwrap();
+                medical_db::encryption::apply_pragma_key(&conn, &db_key).unwrap();
+                conn.execute(
+                    "CREATE TABLE settings (key TEXT PRIMARY KEY, value TEXT NOT NULL, updated_at TEXT NOT NULL)",
+                    [],
+                )
+                .unwrap();
+                medical_db::settings::SettingsRepo::set(
+                    &conn,
+                    "app_config",
+                    r#"{"storage_path":"/custom/dir","trash_retention_days":8,"extra":true}"#,
+                )
+                .unwrap();
+            }
+
+            let outcome =
+                remap_audio_bindings_in_db(dir.path(), target.path(), &db_key, &empty_manifest)
+                    .expect("remap must work on minimal DB without audit_log table");
+            assert!(outcome.storage_path_reset);
+
+            let conn = rusqlite::Connection::open(&db_path).unwrap();
+            medical_db::encryption::apply_pragma_key(&conn, &db_key).unwrap();
+            let raw_after = medical_db::settings::SettingsRepo::get(&conn, "app_config")
+                .unwrap()
+                .unwrap();
+            let parsed: serde_json::Value = serde_json::from_str(&raw_after).unwrap();
+            assert_eq!(parsed["storage_path"], serde_json::Value::Null);
+            assert_eq!(parsed["trash_retention_days"], serde_json::json!(8));
+            assert_eq!(parsed["extra"], serde_json::json!(true));
+        }
     }
 }

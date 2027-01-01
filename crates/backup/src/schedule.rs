@@ -30,14 +30,15 @@ pub struct ScheduleConfig {
     /// Folder destination (alternative to url/token): absolute path to a
     /// folder store. When set, url/token are not passed to the job.
     pub dest_dir: Option<PathBuf>,
+    /// Source data directory containing the database used to resolve storage_path.
+    pub data_dir: PathBuf,
     /// Where snapshot staging dirs are written.
     pub snapshots_dir: PathBuf,
-    /// Recordings directory resolved AT INSTALL TIME from the app's
-    /// configured storage path. Baked into the plist because the
-    /// scheduled CLI run must not need to open the (encrypted) DB to
-    /// discover it — without this, custom-folder installs silently
-    /// backed up an empty default recordings dir.
-    pub recordings_dir: PathBuf,
+    /// Optional explicit recordings-directory override for CLI installs.
+    /// Defaults to `None` for scheduled launchd plists so `ferriscribe-backup
+    /// backup-and-push` resolves the live `storage_path` read-only from
+    /// `medical.db` on every run instead of pinning a stale path.
+    pub recordings_dir: Option<PathBuf>,
     /// Log files for launchd to capture stdout/stderr into.
     pub log_dir: PathBuf,
 }
@@ -126,11 +127,15 @@ pub fn schedule_args(cfg: &ScheduleConfig) -> Vec<String> {
     let mut args = vec![
         cfg.binary_path.to_string_lossy().into_owned(),
         "backup-and-push".to_string(),
+        "--data-dir".to_string(),
+        cfg.data_dir.to_string_lossy().into_owned(),
         "--out".to_string(),
         cfg.snapshots_dir.to_string_lossy().into_owned(),
-        "--recordings-dir".to_string(),
-        cfg.recordings_dir.to_string_lossy().into_owned(),
     ];
+    if let Some(recordings_dir) = &cfg.recordings_dir {
+        args.push("--recordings-dir".into());
+        args.push(recordings_dir.to_string_lossy().into_owned());
+    }
     if let Some(dest) = &cfg.dest_dir {
         args.push("--dest".into());
         args.push(dest.to_string_lossy().into_owned());
@@ -549,8 +554,9 @@ mod tests {
             url: "http://100.64.0.2:8741".into(),
             token: "tok&<xml>".into(),
             dest_dir: None,
+            data_dir: PathBuf::from("/tmp/custom-data"),
             snapshots_dir: PathBuf::from("/tmp/snaps"),
-            recordings_dir: PathBuf::from("/Volumes/Audio/recordings"),
+            recordings_dir: None,
             log_dir: PathBuf::from("/tmp/logs"),
         }
     }
@@ -663,10 +669,29 @@ mod tests {
         let args = schedule_args(&cfg());
         assert_eq!(args[1], "backup-and-push");
         assert!(args.contains(&"--url".to_string()));
-        // The resolved recordings dir is ALWAYS baked in — the scheduled
-        // run must not guess (custom storage-path installs).
-        let idx = args.iter().position(|a| a == "--recordings-dir").unwrap();
-        assert_eq!(args[idx + 1], "/Volumes/Audio/recordings");
+        let data_idx = args.iter().position(|a| a == "--data-dir").unwrap();
+        assert_eq!(args[data_idx + 1], "/tmp/custom-data");
+        // By default scheduled plists omit --recordings-dir so the job
+        // resolves the live storage_path read-only from medical.db.
+        assert!(
+            !args.contains(&"--recordings-dir".to_string()),
+            "default scheduled plist must omit --recordings-dir"
+        );
+        assert!(
+            !render_plist(&cfg()).contains("--recordings-dir"),
+            "rendered default plist must not bake --recordings-dir"
+        );
+
+        // Explicit CLI override still emits --recordings-dir when Some.
+        let mut explicit = cfg();
+        explicit.recordings_dir = Some(PathBuf::from("/Volumes/Audio/recordings"));
+        let explicit_args = schedule_args(&explicit);
+        let idx = explicit_args
+            .iter()
+            .position(|a| a == "--recordings-dir")
+            .unwrap();
+        assert_eq!(explicit_args[idx + 1], "/Volumes/Audio/recordings");
+
         // Local-only config drops url/token args.
         let mut local = cfg();
         local.url = String::new();

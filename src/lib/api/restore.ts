@@ -18,10 +18,17 @@ export interface RestoreSnapshotSummary {
   qualification: string;
 }
 
+export interface UnreadableSnapshotSummary {
+  snapshotId: string;
+  createdAt?: string | null;
+  reason: string;
+}
+
 export interface RestoreInspection {
   sessionId: string;
   sourceKind: 'folderStore' | 'snapshotDir' | 'server';
   snapshots: RestoreSnapshotSummary[];
+  skippedSnapshots?: UnreadableSnapshotSummary[];
   liveDataState: LiveDataState;
   existingRecordingCount: number | null;
 }
@@ -31,6 +38,8 @@ export interface RestoreExecuteResult {
   filesRestored: number;
   recordingFiles: number;
   qualification: string;
+  keystoreSkipped?: boolean;
+  storagePathReset?: boolean;
 }
 
 export interface RestoreProgressEvent {
