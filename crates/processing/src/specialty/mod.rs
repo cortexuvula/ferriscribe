@@ -34,7 +34,9 @@
 //! by the validator test in this module.
 
 use std::collections::HashMap;
-use std::path::{Path, PathBuf};
+use std::ffi::{OsStr, OsString};
+use std::io::Read;
+use std::path::{Component, Path, PathBuf};
 
 use serde::{Deserialize, Serialize};
 
@@ -235,6 +237,10 @@ pub enum PackError {
         "pack id \"{id}\" is duplicated; keeping the first, ignoring the second (from {pack_dir})"
     )]
     DuplicateId { id: String, pack_dir: String },
+    #[error("{pack_dir}: symlink rejected ({detail})")]
+    SymlinkRejected { pack_dir: String, detail: String },
+    #[error("{pack_dir}: path escapes pack directory ({detail})")]
+    PathEscape { pack_dir: String, detail: String },
     #[error("user packs directory could not be read: {detail}")]
     UserDirRead { detail: String },
 }
@@ -252,7 +258,9 @@ impl PackError {
             | PackError::ArtifactEmpty { pack_dir, .. }
             | PackError::ArtifactEmbedsSafetyBlock { pack_dir, .. }
             | PackError::ArtifactTooLarge { pack_dir, .. }
-            | PackError::DuplicateId { pack_dir, .. } => Some(pack_dir),
+            | PackError::DuplicateId { pack_dir, .. }
+            | PackError::SymlinkRejected { pack_dir, .. }
+            | PackError::PathEscape { pack_dir, .. } => Some(pack_dir),
             PackError::UserDirRead { .. } => None,
         }
     }
@@ -320,15 +328,17 @@ fn validate_manifest(manifest: &PackManifest, pack_dir: &str) -> Result<(), Pack
         }
         let path = Path::new(artifact);
         // Only plain relative paths inside the pack directory: no absolute
-        // paths, no traversal out of it, no separator tricks.
-        let traversal_safe = !PathBuf::from(artifact).is_absolute()
+        // paths, no traversal out of it, no separator tricks, no NUL bytes,
+        // and at least one normal path segment (rejects "." or "./").
+        let has_normal_component = path.components().any(|c| matches!(c, Component::Normal(_)));
+        let traversal_safe = !path.is_absolute()
             && !artifact.contains('\\')
-            && path.components().all(|c| {
-                matches!(
-                    c,
-                    std::path::Component::Normal(_) | std::path::Component::CurDir
-                )
-            });
+            && !artifact.contains('\0')
+            && !artifact.ends_with('/')
+            && has_normal_component
+            && path
+                .components()
+                .all(|c| matches!(c, Component::Normal(_) | Component::CurDir));
         if !traversal_safe {
             return Err(invalid(format!(
                 "prompts[\"{doc_key}\"] artifact path {artifact:?} must be a plain relative path inside the pack directory"
@@ -431,47 +441,321 @@ fn load_from_parts(
     })
 }
 
-/// Load a pack from a directory on disk (the user packs dir).
-fn load_pack_from_dir(dir: &Path) -> Result<LoadedPack, PackError> {
-    let pack_dir = dir.display().to_string();
-    let manifest_path = dir.join("manifest.json");
-    if !manifest_path.is_file() {
-        return Err(PackError::ManifestMissing { pack_dir });
+/// Failure modes for reading a single regular file safely inside a canonical
+/// pack directory without following any symlinks or escaping the directory.
+enum SafeReadError {
+    Missing,
+    Symlink { detail: String },
+    PathEscape { detail: String },
+    NotRegularFile,
+    TooLarge { max: u64 },
+    InvalidUtf8,
+    Io(std::io::ErrorKind),
+}
+
+/// Extract validated `Component::Normal` segments from a relative path inside a
+/// pack directory, rejecting absolute paths, root/prefix components, `..`,
+/// backslashes, NUL bytes, trailing slashes, and empty/`.`-only paths.
+fn validated_normal_components(rel_path: &Path) -> Result<Vec<&OsStr>, SafeReadError> {
+    if rel_path.is_absolute() {
+        return Err(SafeReadError::PathEscape {
+            detail: "absolute path is not permitted".to_string(),
+        });
     }
-    let manifest_json =
-        std::fs::read_to_string(&manifest_path).map_err(|e| PackError::ManifestParse {
-            pack_dir: pack_dir.clone(),
-            detail: e.to_string(),
+    if let Some(s) = rel_path.to_str()
+        && (s.contains('\\') || s.contains('\0') || s.ends_with('/'))
+    {
+        return Err(SafeReadError::PathEscape {
+            detail: "path contains disallowed characters or trailing slash".to_string(),
+        });
+    }
+    let mut normals = Vec::new();
+    for comp in rel_path.components() {
+        match comp {
+            Component::Normal(seg) => normals.push(seg),
+            Component::CurDir => {}
+            Component::ParentDir | Component::RootDir | Component::Prefix(_) => {
+                return Err(SafeReadError::PathEscape {
+                    detail: "path traversal or root component is not permitted".to_string(),
+                });
+            }
+        }
+    }
+    if normals.is_empty() {
+        return Err(SafeReadError::PathEscape {
+            detail: "path names no file".to_string(),
+        });
+    }
+    Ok(normals)
+}
+
+/// Walk every intermediate directory component and the final leaf under
+/// `canonical_pack_dir` using `symlink_metadata`, verifying that:
+/// - no intermediate directory component is a symlink,
+/// - every intermediate directory resolves inside `canonical_pack_dir`,
+/// - the final leaf is a regular file (never a symlink), and
+/// - the leaf's canonical path stays strictly inside `canonical_pack_dir`.
+fn verify_components_and_containment(
+    canonical_pack_dir: &Path,
+    normals: &[&OsStr],
+    label: &str,
+) -> Result<(PathBuf, std::fs::Metadata), SafeReadError> {
+    let (intermediate_dirs, leaf_slice) = normals.split_at(normals.len() - 1);
+    let leaf_name = leaf_slice[0];
+    let mut current = canonical_pack_dir.to_path_buf();
+
+    for dir_comp in intermediate_dirs {
+        current.push(dir_comp);
+        let meta = match std::fs::symlink_metadata(&current) {
+            Ok(m) => m,
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+                return Err(SafeReadError::Missing);
+            }
+            Err(e) => return Err(SafeReadError::Io(e.kind())),
+        };
+        if meta.file_type().is_symlink() {
+            return Err(SafeReadError::Symlink {
+                detail: format!("{label} traverses a symlinked directory"),
+            });
+        }
+        if !meta.is_dir() {
+            return Err(SafeReadError::NotRegularFile);
+        }
+        let canon_dir = std::fs::canonicalize(&current).map_err(|e| {
+            if e.kind() == std::io::ErrorKind::NotFound {
+                SafeReadError::Missing
+            } else {
+                SafeReadError::Io(e.kind())
+            }
         })?;
-    let manifest = parse_manifest(&manifest_json, &pack_dir)?;
+        if !canon_dir.starts_with(canonical_pack_dir) || canon_dir == canonical_pack_dir {
+            return Err(SafeReadError::PathEscape {
+                detail: format!("{label} intermediate directory resolves outside pack directory"),
+            });
+        }
+    }
+
+    current.push(leaf_name);
+    let leaf_meta = match std::fs::symlink_metadata(&current) {
+        Ok(m) => m,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+            return Err(SafeReadError::Missing);
+        }
+        Err(e) => return Err(SafeReadError::Io(e.kind())),
+    };
+    if leaf_meta.file_type().is_symlink() {
+        return Err(SafeReadError::Symlink {
+            detail: format!("{label} must not be a symlink"),
+        });
+    }
+    if !leaf_meta.is_file() {
+        return Err(SafeReadError::NotRegularFile);
+    }
+
+    let canon_file = std::fs::canonicalize(&current).map_err(|e| {
+        if e.kind() == std::io::ErrorKind::NotFound {
+            SafeReadError::Missing
+        } else {
+            SafeReadError::Io(e.kind())
+        }
+    })?;
+    if !canon_file.starts_with(canonical_pack_dir) || canon_file == canonical_pack_dir {
+        return Err(SafeReadError::PathEscape {
+            detail: format!("{label} resolves outside pack directory"),
+        });
+    }
+
+    Ok((current, leaf_meta))
+}
+
+/// Safely read a UTF-8 regular file strictly inside `canonical_pack_dir`:
+/// 1. Validates all relative components and rejects symlinked intermediate
+///    directories and symlinked leaf files via `symlink_metadata` +
+///    `canonicalize` containment.
+/// 2. Opens via `medical_security::secure_fs::open_readonly_nofollow`
+///    (`O_NOFOLLOW | O_CLOEXEC` + `fstat(S_IFREG)` on Unix).
+/// 3. Re-verifies descriptor identity (`(dev, ino)` on Unix) and post-open
+///    component containment to close TOCTOU windows.
+/// 4. Reads with a strict `Read::take(max_bytes + 1)` cap to close
+///    growing-file TOCTOU windows.
+fn read_pack_file_safe(
+    canonical_pack_dir: &Path,
+    rel_path: &Path,
+    label: &str,
+    max_bytes: u64,
+) -> Result<String, SafeReadError> {
+    let normals = validated_normal_components(rel_path)?;
+    let (current, leaf_meta) =
+        verify_components_and_containment(canonical_pack_dir, &normals, label)?;
+
+    let file = match medical_security::secure_fs::open_readonly_nofollow(&current) {
+        Ok(f) => f,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+            return Err(SafeReadError::Missing);
+        }
+        Err(e) => {
+            if std::fs::symlink_metadata(&current).is_ok_and(|m| m.file_type().is_symlink()) {
+                return Err(SafeReadError::Symlink {
+                    detail: format!("{label} must not be a symlink"),
+                });
+            }
+            return Err(SafeReadError::Io(e.kind()));
+        }
+    };
+
+    let fd_meta = file.metadata().map_err(|e| SafeReadError::Io(e.kind()))?;
+    if !fd_meta.is_file() {
+        return Err(SafeReadError::NotRegularFile);
+    }
+
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt;
+        if fd_meta.dev() != leaf_meta.dev() || fd_meta.ino() != leaf_meta.ino() {
+            return Err(SafeReadError::PathEscape {
+                detail: format!("{label} changed while opening"),
+            });
+        }
+    }
+
+    // Re-verify intermediate directories & leaf after opening to close
+    // intermediate-directory replacement races.
+    let (_, post_meta) = verify_components_and_containment(canonical_pack_dir, &normals, label)?;
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt;
+        if fd_meta.dev() != post_meta.dev() || fd_meta.ino() != post_meta.ino() {
+            return Err(SafeReadError::PathEscape {
+                detail: format!("{label} changed while opening"),
+            });
+        }
+    }
+    #[cfg(not(unix))]
+    let _ = (leaf_meta, post_meta);
+
+    if fd_meta.len() > max_bytes {
+        return Err(SafeReadError::TooLarge { max: max_bytes });
+    }
+
+    let mut buf = Vec::with_capacity((fd_meta.len() as usize).min(max_bytes as usize));
+    let mut limited = file.take(max_bytes.saturating_add(1));
+    limited
+        .read_to_end(&mut buf)
+        .map_err(|e| SafeReadError::Io(e.kind()))?;
+    if buf.len() as u64 > max_bytes {
+        return Err(SafeReadError::TooLarge { max: max_bytes });
+    }
+
+    String::from_utf8(buf).map_err(|_| SafeReadError::InvalidUtf8)
+}
+
+/// Load a pack from a canonicalized, verified non-symlink directory on disk
+/// (the user packs dir). `pack_dir` is the pack's own directory name for
+/// PHI-safe error reporting (never an external target path).
+fn load_pack_from_dir(canonical_pack_dir: &Path, pack_dir: &str) -> Result<LoadedPack, PackError> {
+    let manifest_json = read_pack_file_safe(
+        canonical_pack_dir,
+        Path::new("manifest.json"),
+        "manifest.json",
+        MAX_ARTIFACT_BYTES,
+    )
+    .map_err(|e| match e {
+        SafeReadError::Missing => PackError::ManifestMissing {
+            pack_dir: pack_dir.to_string(),
+        },
+        SafeReadError::Symlink { detail } => {
+            tracing::warn!(pack_dir = %pack_dir, "rejecting symlinked pack manifest");
+            PackError::SymlinkRejected {
+                pack_dir: pack_dir.to_string(),
+                detail,
+            }
+        }
+        SafeReadError::PathEscape { detail } => {
+            tracing::warn!(pack_dir = %pack_dir, "rejecting pack manifest escaping pack directory");
+            PackError::PathEscape {
+                pack_dir: pack_dir.to_string(),
+                detail,
+            }
+        }
+        SafeReadError::NotRegularFile => PackError::InvalidManifest {
+            pack_dir: pack_dir.to_string(),
+            problem: "manifest.json must be a regular file".to_string(),
+        },
+        SafeReadError::TooLarge { max } => PackError::InvalidManifest {
+            pack_dir: pack_dir.to_string(),
+            problem: format!("manifest.json exceeds the {max} byte limit"),
+        },
+        SafeReadError::InvalidUtf8 => PackError::ManifestParse {
+            pack_dir: pack_dir.to_string(),
+            detail: "manifest.json is not valid UTF-8".to_string(),
+        },
+        SafeReadError::Io(kind) => PackError::ManifestParse {
+            pack_dir: pack_dir.to_string(),
+            detail: kind.to_string(),
+        },
+    })?;
+    let manifest = parse_manifest(&manifest_json, pack_dir)?;
 
     let mut artifacts = HashMap::new();
     for artifact_path in manifest.prompts.values() {
-        let path = dir.join(artifact_path);
-        let meta = std::fs::metadata(&path).map_err(|_| PackError::ArtifactMissing {
-            pack_dir: pack_dir.clone(),
-            artifact: artifact_path.clone(),
-        })?;
-        if !meta.is_file() {
-            return Err(PackError::ArtifactMissing {
-                pack_dir: pack_dir.clone(),
-                artifact: artifact_path.clone(),
-            });
+        if artifacts.contains_key(artifact_path) {
+            continue;
         }
-        if meta.len() > MAX_ARTIFACT_BYTES {
-            return Err(PackError::ArtifactTooLarge {
-                pack_dir: pack_dir.clone(),
+        let label = format!("prompt artifact \"{artifact_path}\"");
+        let content = read_pack_file_safe(
+            canonical_pack_dir,
+            Path::new(artifact_path),
+            &label,
+            MAX_ARTIFACT_BYTES,
+        )
+        .map_err(|e| match e {
+            SafeReadError::Missing => PackError::ArtifactMissing {
+                pack_dir: pack_dir.to_string(),
                 artifact: artifact_path.clone(),
-                max: MAX_ARTIFACT_BYTES,
-            });
-        }
-        let content = std::fs::read_to_string(&path).map_err(|e| PackError::ArtifactRead {
-            pack_dir: pack_dir.clone(),
-            artifact: artifact_path.clone(),
-            detail: e.to_string(),
+            },
+            SafeReadError::Symlink { detail } => {
+                tracing::warn!(
+                    pack_dir = %pack_dir,
+                    "rejecting symlinked specialty prompt artifact"
+                );
+                PackError::SymlinkRejected {
+                    pack_dir: pack_dir.to_string(),
+                    detail,
+                }
+            }
+            SafeReadError::PathEscape { detail } => {
+                tracing::warn!(
+                    pack_dir = %pack_dir,
+                    "rejecting specialty prompt artifact escaping pack directory"
+                );
+                PackError::PathEscape {
+                    pack_dir: pack_dir.to_string(),
+                    detail,
+                }
+            }
+            SafeReadError::NotRegularFile => PackError::ArtifactRead {
+                pack_dir: pack_dir.to_string(),
+                artifact: artifact_path.clone(),
+                detail: "artifact is not a regular file".to_string(),
+            },
+            SafeReadError::TooLarge { max } => PackError::ArtifactTooLarge {
+                pack_dir: pack_dir.to_string(),
+                artifact: artifact_path.clone(),
+                max,
+            },
+            SafeReadError::InvalidUtf8 => PackError::ArtifactRead {
+                pack_dir: pack_dir.to_string(),
+                artifact: artifact_path.clone(),
+                detail: "file is not valid UTF-8".to_string(),
+            },
+            SafeReadError::Io(kind) => PackError::ArtifactRead {
+                pack_dir: pack_dir.to_string(),
+                artifact: artifact_path.clone(),
+                detail: kind.to_string(),
+            },
         })?;
         let trimmed = content.trim_end();
-        validate_artifact_body(&pack_dir, artifact_path, trimmed)?;
+        validate_artifact_body(pack_dir, artifact_path, trimmed)?;
         artifacts.insert((*artifact_path).clone(), trimmed.to_string());
     }
 
@@ -666,39 +950,172 @@ pub fn discover_packs(user_packs_dir: Option<&Path>) -> (Vec<LoadedPack>, Vec<Pa
         return (packs, errors);
     };
 
-    let entries = match std::fs::read_dir(user_dir) {
-        Ok(entries) => entries,
+    // Strip any trailing slash so `symlink_metadata` inspects the directory
+    // entry itself rather than following a symlinked directory on POSIX.
+    let clean_user_dir: PathBuf = user_dir.components().collect();
+    let user_dir_meta = match std::fs::symlink_metadata(&clean_user_dir) {
+        Ok(meta) => meta,
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
             // No user packs installed — the normal case.
             return (packs, errors);
         }
         Err(e) => {
-            tracing::warn!(detail = %e, "user packs directory unreadable");
+            tracing::warn!(error_kind = ?e.kind(), "user packs directory unreadable");
             errors.push(PackError::UserDirRead {
-                detail: e.to_string(),
+                detail: e.kind().to_string(),
+            });
+            return (packs, errors);
+        }
+    };
+    if user_dir_meta.file_type().is_symlink() {
+        tracing::warn!("user packs directory is a symlink; refusing to load user packs");
+        errors.push(PackError::UserDirRead {
+            detail: "user packs directory must not be a symlink".to_string(),
+        });
+        return (packs, errors);
+    }
+    if !user_dir_meta.is_dir() {
+        tracing::warn!("user packs path is not a directory; refusing to load user packs");
+        errors.push(PackError::UserDirRead {
+            detail: "user packs path is not a directory".to_string(),
+        });
+        return (packs, errors);
+    }
+
+    let canonical_user_dir = match std::fs::canonicalize(&clean_user_dir) {
+        Ok(p) => p,
+        Err(e) => {
+            tracing::warn!(
+                error_kind = ?e.kind(),
+                "user packs directory could not be canonicalized"
+            );
+            errors.push(PackError::UserDirRead {
+                detail: e.kind().to_string(),
             });
             return (packs, errors);
         }
     };
 
-    let mut dirs: Vec<PathBuf> = entries
-        .filter_map(|entry| entry.ok().map(|e| e.path()))
-        .filter(|path| {
-            path.is_dir()
-                && path
-                    .file_name()
-                    .and_then(|n| n.to_str())
-                    .is_some_and(|n| !n.starts_with('.'))
-        })
-        .collect();
-    dirs.sort();
+    let entries = match std::fs::read_dir(&canonical_user_dir) {
+        Ok(entries) => entries,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+            return (packs, errors);
+        }
+        Err(e) => {
+            tracing::warn!(error_kind = ?e.kind(), "user packs directory unreadable");
+            errors.push(PackError::UserDirRead {
+                detail: e.kind().to_string(),
+            });
+            return (packs, errors);
+        }
+    };
 
-    for dir in dirs {
-        let dir_name = dir
-            .file_name()
-            .map(|n| n.to_string_lossy().into_owned())
-            .unwrap_or_default();
-        match load_pack_from_dir(&dir) {
+    let mut candidate_names: Vec<OsString> = Vec::new();
+    for entry in entries {
+        let entry = match entry {
+            Ok(e) => e,
+            Err(e) => {
+                tracing::warn!(
+                    error_kind = ?e.kind(),
+                    "failed to read entry in user packs directory"
+                );
+                errors.push(PackError::UserDirRead {
+                    detail: e.kind().to_string(),
+                });
+                continue;
+            }
+        };
+        let file_name = entry.file_name();
+        if file_name.to_string_lossy().starts_with('.') {
+            continue;
+        }
+        candidate_names.push(file_name);
+    }
+    candidate_names.sort();
+
+    for entry_name in candidate_names {
+        let dir_name = entry_name.to_string_lossy().into_owned();
+        let entry_path = canonical_user_dir.join(&entry_name);
+
+        let entry_meta = match std::fs::symlink_metadata(&entry_path) {
+            Ok(meta) => meta,
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => continue,
+            Err(e) => {
+                tracing::warn!(
+                    pack_dir = %dir_name,
+                    error_kind = ?e.kind(),
+                    "failed to inspect entry in user packs directory"
+                );
+                errors.push(PackError::UserDirRead {
+                    detail: format!("{dir_name}: {}", e.kind()),
+                });
+                continue;
+            }
+        };
+
+        if entry_meta.file_type().is_symlink() {
+            tracing::warn!(
+                pack_dir = %dir_name,
+                "rejecting symlinked entry in user packs directory"
+            );
+            errors.push(PackError::SymlinkRejected {
+                pack_dir: dir_name,
+                detail: "pack directory must not be a symlink".to_string(),
+            });
+            continue;
+        }
+        if !entry_meta.is_dir() {
+            // Non-directory regular files in `specialties/` are not pack attempts.
+            continue;
+        }
+
+        let canonical_pack_dir = match std::fs::canonicalize(&entry_path) {
+            Ok(p) => p,
+            Err(e) => {
+                tracing::warn!(
+                    pack_dir = %dir_name,
+                    error_kind = ?e.kind(),
+                    "failed to canonicalize pack directory"
+                );
+                errors.push(PackError::PathEscape {
+                    pack_dir: dir_name,
+                    detail: "pack directory could not be canonicalized safely".to_string(),
+                });
+                continue;
+            }
+        };
+
+        if !canonical_pack_dir.starts_with(&canonical_user_dir)
+            || canonical_pack_dir == canonical_user_dir
+        {
+            tracing::warn!(
+                pack_dir = %dir_name,
+                "rejecting pack directory escaping user packs root"
+            );
+            errors.push(PackError::PathEscape {
+                pack_dir: dir_name,
+                detail: "pack directory resolves outside the user packs directory".to_string(),
+            });
+            continue;
+        }
+
+        // Re-verify the entry was not swapped to a symlink concurrently.
+        match std::fs::symlink_metadata(&entry_path) {
+            Ok(m) if !m.file_type().is_symlink() && m.is_dir() => {}
+            _ => {
+                tracing::warn!(
+                    pack_dir = %dir_name,
+                    "rejecting pack directory changed during validation"
+                );
+                errors.push(PackError::SymlinkRejected {
+                    pack_dir: dir_name,
+                    detail: "pack directory must not be a symlink".to_string(),
+                });
+                continue;
+            }
+        }
+
+        match load_pack_from_dir(&canonical_pack_dir, &dir_name) {
             Ok(pack) => insert_pack(&mut packs, &mut errors, pack, dir_name),
             Err(e) => errors.push(e),
         }
@@ -1806,6 +2223,405 @@ mod tests {
         assert!(
             !prompt.contains(SAFETY_BLOCK),
             "the Rust default stays byte-for-byte today's prompt when no pack applies"
+        );
+    }
+
+    // -------------------------------------------------------------------
+    // Symlink & directory-traversal hardening
+    // -------------------------------------------------------------------
+
+    #[cfg(unix)]
+    #[test]
+    fn symlinked_user_packs_dir_is_rejected() {
+        use std::os::unix::fs::symlink;
+
+        let outside = tempfile::tempdir().expect("outside tmp");
+        let outside_pack = outside.path().join("outside-pack");
+        write_pack(
+            &outside_pack,
+            &valid_manifest_json(),
+            &[("soap_prompt.md", "SECRET OUTSIDE CONTENT")],
+        );
+
+        let host = tempfile::tempdir().expect("host tmp");
+        let symlinked_root = host.path().join("specialties");
+        symlink(outside.path(), &symlinked_root).expect("symlink user dir");
+
+        // Test both without and with a trailing slash (POSIX `lstat("link/")`
+        // would otherwise follow the symlink if the trailing slash were kept).
+        let with_slash = PathBuf::from(format!("{}/", symlinked_root.display()));
+        for candidate in [symlinked_root.as_path(), with_slash.as_path()] {
+            let (packs, errors) = discover_packs(Some(candidate));
+            assert!(
+                !packs.iter().any(|p| p.id() == "test-pack"),
+                "symlinked user packs dir must never load outside packs"
+            );
+            assert!(
+                errors.iter().any(
+                    |e| matches!(e, PackError::UserDirRead { detail } if detail.contains("symlink"))
+                ),
+                "expected UserDirRead symlink rejection, got: {errors:?}"
+            );
+            let outside_str = outside.path().display().to_string();
+            for err in &errors {
+                assert!(
+                    !err.to_string().contains(&outside_str),
+                    "error must not leak external target path: {err}"
+                );
+                assert!(
+                    !err.to_string().contains("SECRET OUTSIDE CONTENT"),
+                    "error must not leak external file content: {err}"
+                );
+            }
+        }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn symlinked_pack_directory_is_rejected() {
+        use std::os::unix::fs::symlink;
+
+        let outside = tempfile::tempdir().expect("outside tmp");
+        let outside_pack = outside.path().join("secret-outside-pack");
+        write_pack(
+            &outside_pack,
+            &valid_manifest_json(),
+            &[("soap_prompt.md", "SECRET OUTSIDE PROMPT")],
+        );
+
+        let user_dir = tempfile::tempdir().expect("user dir");
+        // 1. Symlink pointing outside `specialties/`.
+        symlink(&outside_pack, user_dir.path().join("evil-pack")).expect("symlink outside pack");
+        // 2. Dangling symlink inside `specialties/`.
+        symlink(
+            outside.path().join("does-not-exist"),
+            user_dir.path().join("dangling-pack"),
+        )
+        .expect("dangling symlink");
+
+        let (packs, errors) = discover_packs(Some(user_dir.path()));
+        assert!(
+            !packs.iter().any(|p| p.id() == "test-pack"),
+            "symlinked pack directory must not be loaded"
+        );
+        assert!(
+            errors.iter().any(
+                |e| matches!(e, PackError::SymlinkRejected { pack_dir, .. } if pack_dir == "evil-pack")
+            ),
+            "expected SymlinkRejected for evil-pack: {errors:?}"
+        );
+        assert!(
+            errors.iter().any(
+                |e| matches!(e, PackError::SymlinkRejected { pack_dir, .. } if pack_dir == "dangling-pack")
+            ),
+            "expected SymlinkRejected for dangling-pack: {errors:?}"
+        );
+
+        // Must surface cleanly in `list_packs` with no external path or content leaked.
+        let infos = list_packs(Some(user_dir.path()));
+        let evil = infos
+            .iter()
+            .find(|i| i.name == "evil-pack")
+            .expect("symlinked pack dir surfaced in list_packs");
+        let err_text = evil.error.as_deref().expect("error populated");
+        assert!(
+            !err_text.contains(&outside_pack.display().to_string()),
+            "error must not leak external path: {err_text}"
+        );
+        assert!(
+            !err_text.contains("SECRET OUTSIDE PROMPT"),
+            "error must not leak external content: {err_text}"
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn symlinked_manifest_is_rejected() {
+        use std::os::unix::fs::symlink;
+
+        let outside = tempfile::tempdir().expect("outside tmp");
+        let outside_manifest = outside.path().join("external_manifest.json");
+        std::fs::write(&outside_manifest, valid_manifest_json()).expect("write external manifest");
+
+        let user_dir = tempfile::tempdir().expect("user dir");
+        let pack_dir = user_dir.path().join("symlink-manifest-pack");
+        std::fs::create_dir_all(&pack_dir).expect("mkdir pack");
+        symlink(&outside_manifest, pack_dir.join("manifest.json")).expect("symlink manifest");
+        std::fs::write(pack_dir.join("soap_prompt.md"), "PROMPT BODY").expect("write prompt");
+
+        // Also test a dangling manifest.json symlink.
+        let dangling_dir = user_dir.path().join("dangling-manifest-pack");
+        std::fs::create_dir_all(&dangling_dir).expect("mkdir dangling pack");
+        symlink(
+            outside.path().join("missing_manifest.json"),
+            dangling_dir.join("manifest.json"),
+        )
+        .expect("dangling manifest symlink");
+
+        let (packs, errors) = discover_packs(Some(user_dir.path()));
+        assert!(
+            !packs.iter().any(|p| p.id() == "test-pack"),
+            "pack with symlinked manifest must not load"
+        );
+        assert!(
+            errors.iter().any(|e| matches!(
+                e,
+                PackError::SymlinkRejected { pack_dir, .. } if pack_dir == "symlink-manifest-pack"
+            )),
+            "expected SymlinkRejected for symlinked manifest: {errors:?}"
+        );
+        assert!(
+            errors.iter().any(|e| matches!(
+                e,
+                PackError::SymlinkRejected { pack_dir, .. } if pack_dir == "dangling-manifest-pack"
+            )),
+            "expected SymlinkRejected for dangling manifest: {errors:?}"
+        );
+        let outside_str = outside.path().display().to_string();
+        for err in &errors {
+            assert!(
+                !err.to_string().contains(&outside_str),
+                "error must not leak external path: {err}"
+            );
+        }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn symlinked_prompt_artifact_is_rejected() {
+        use std::os::unix::fs::symlink;
+
+        let outside = tempfile::tempdir().expect("outside tmp");
+        let secret_file = outside.path().join("patient_secret.txt");
+        std::fs::write(&secret_file, "PHI SECRET DO NOT READ").expect("write outside secret");
+
+        let user_dir = tempfile::tempdir().expect("user dir");
+
+        // 1. Artifact symlink pointing outside the pack directory.
+        let escape_pack = user_dir.path().join("escape-artifact-pack");
+        std::fs::create_dir_all(&escape_pack).expect("mkdir");
+        std::fs::write(escape_pack.join("manifest.json"), valid_manifest_json())
+            .expect("write manifest");
+        symlink(&secret_file, escape_pack.join("soap_prompt.md")).expect("symlink artifact");
+
+        // 2. Artifact symlink pointing to another file inside the pack directory.
+        let intra_pack = user_dir.path().join("intra-symlink-pack");
+        std::fs::create_dir_all(&intra_pack).expect("mkdir");
+        std::fs::write(
+            intra_pack.join("manifest.json"),
+            valid_manifest_json().replace("test-pack", "intra-pack"),
+        )
+        .expect("write manifest");
+        std::fs::write(intra_pack.join("real.md"), "REAL BODY").expect("write real file");
+        symlink(
+            intra_pack.join("real.md"),
+            intra_pack.join("soap_prompt.md"),
+        )
+        .expect("intra-pack symlink");
+
+        let (packs, errors) = discover_packs(Some(user_dir.path()));
+        assert!(
+            !packs
+                .iter()
+                .any(|p| p.id() == "test-pack" || p.id() == "intra-pack"),
+            "packs with symlinked artifacts must not load"
+        );
+        assert!(
+            errors.iter().any(|e| matches!(
+                e,
+                PackError::SymlinkRejected { pack_dir, .. } if pack_dir == "escape-artifact-pack"
+            )),
+            "expected SymlinkRejected for escape-artifact-pack: {errors:?}"
+        );
+        assert!(
+            errors.iter().any(|e| matches!(
+                e,
+                PackError::SymlinkRejected { pack_dir, .. } if pack_dir == "intra-symlink-pack"
+            )),
+            "expected SymlinkRejected for intra-symlink-pack: {errors:?}"
+        );
+        let secret_path_str = secret_file.display().to_string();
+        for err in &errors {
+            assert!(
+                !err.to_string().contains(&secret_path_str),
+                "error must not leak external target path: {err}"
+            );
+            assert!(
+                !err.to_string().contains("PHI SECRET DO NOT READ"),
+                "error must not leak target file contents: {err}"
+            );
+        }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn symlinked_intermediate_subdirectory_is_rejected() {
+        use std::os::unix::fs::symlink;
+
+        let outside = tempfile::tempdir().expect("outside tmp");
+        std::fs::write(outside.path().join("soap_prompt.md"), "OUTSIDE SUBDIR PHI")
+            .expect("write outside prompt");
+
+        let user_dir = tempfile::tempdir().expect("user dir");
+        let pack_dir = user_dir.path().join("subdir-escape-pack");
+        std::fs::create_dir_all(&pack_dir).expect("mkdir");
+        let manifest = valid_manifest_json().replace("soap_prompt.md", "prompts/soap_prompt.md");
+        std::fs::write(pack_dir.join("manifest.json"), manifest).expect("write manifest");
+        // Intermediate directory `prompts` is a symlink pointing outside the pack.
+        symlink(outside.path(), pack_dir.join("prompts")).expect("symlink subdir");
+
+        let (packs, errors) = discover_packs(Some(user_dir.path()));
+        assert!(
+            !packs.iter().any(|p| p.id() == "test-pack"),
+            "pack traversing a symlinked intermediate directory must not load"
+        );
+        assert!(
+            errors.iter().any(|e| matches!(
+                e,
+                PackError::SymlinkRejected { pack_dir, detail }
+                    if pack_dir == "subdir-escape-pack" && detail.contains("symlinked directory")
+            )),
+            "expected SymlinkRejected for symlinked intermediate dir: {errors:?}"
+        );
+        let outside_str = outside.path().display().to_string();
+        for err in &errors {
+            assert!(
+                !err.to_string().contains(&outside_str),
+                "error must not leak external path: {err}"
+            );
+            assert!(
+                !err.to_string().contains("OUTSIDE SUBDIR PHI"),
+                "error must not leak external content: {err}"
+            );
+        }
+    }
+
+    #[test]
+    fn traversal_and_absolute_artifact_paths_rejected_on_disk() {
+        let user_dir = tempfile::tempdir().expect("user dir");
+        // Place a tempting file right outside the pack directory (`../escape.md`).
+        std::fs::write(user_dir.path().join("escape.md"), "ESCAPED CONTENT")
+            .expect("write outside file");
+
+        let cases = [
+            ("rel-escape", "../escape.md"),
+            ("nested-escape", "sub/../../escape.md"),
+            ("abs-unix", "/etc/passwd"),
+            ("dot-only", "."),
+            ("dot-slash", "./"),
+            ("trailing-slash", "soap_prompt.md/"),
+            ("backslash", "sub\\\\soap_prompt.md"),
+        ];
+
+        for (dir_name, bad_path) in cases {
+            let pack_dir = user_dir.path().join(dir_name);
+            std::fs::create_dir_all(&pack_dir).expect("mkdir");
+            let manifest = valid_manifest_json()
+                .replace("test-pack", dir_name)
+                .replace("soap_prompt.md", bad_path);
+            std::fs::write(pack_dir.join("manifest.json"), manifest).expect("write manifest");
+        }
+
+        let (packs, errors) = discover_packs(Some(user_dir.path()));
+        for (dir_name, _) in cases {
+            assert!(
+                !packs.iter().any(|p| p.id() == dir_name),
+                "pack {dir_name} with unsafe artifact path must not load"
+            );
+            assert!(
+                errors.iter().any(|e| matches!(
+                    e,
+                    PackError::InvalidManifest { pack_dir, .. } if pack_dir == dir_name
+                )),
+                "expected InvalidManifest for {dir_name}, got: {errors:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn non_regular_manifest_and_artifact_are_rejected() {
+        let user_dir = tempfile::tempdir().expect("user dir");
+
+        // 1. manifest.json is a directory instead of a regular file.
+        let dir_manifest_pack = user_dir.path().join("dir-manifest-pack");
+        std::fs::create_dir_all(dir_manifest_pack.join("manifest.json"))
+            .expect("mkdir manifest dir");
+
+        // 2. soap_prompt.md is a directory instead of a regular file.
+        let dir_artifact_pack = user_dir.path().join("dir-artifact-pack");
+        std::fs::create_dir_all(dir_artifact_pack.join("soap_prompt.md"))
+            .expect("mkdir artifact dir");
+        std::fs::write(
+            dir_artifact_pack.join("manifest.json"),
+            valid_manifest_json(),
+        )
+        .expect("write manifest");
+
+        let (packs, errors) = discover_packs(Some(user_dir.path()));
+        assert!(!packs.iter().any(|p| p.id() == "test-pack"));
+        assert!(
+            errors.iter().any(|e| matches!(
+                e,
+                PackError::InvalidManifest { pack_dir, problem }
+                    if pack_dir == "dir-manifest-pack" && problem.contains("regular file")
+            )),
+            "expected InvalidManifest for directory manifest.json: {errors:?}"
+        );
+        assert!(
+            errors.iter().any(|e| matches!(
+                e,
+                PackError::ArtifactRead { pack_dir, detail, .. }
+                    if pack_dir == "dir-artifact-pack" && detail.contains("regular file")
+            )),
+            "expected ArtifactRead for directory artifact: {errors:?}"
+        );
+    }
+
+    #[test]
+    fn valid_user_pack_with_regular_subdirectory_loads_cleanly() {
+        let user_dir = tempfile::tempdir().expect("user dir");
+        let pack_dir = user_dir.path().join("valid-nested-pack");
+        std::fs::create_dir_all(pack_dir.join("prompts/nested")).expect("mkdir nested");
+        let manifest = r#"{
+            "schema_version": 1,
+            "id": "valid-nested",
+            "name": "Valid Nested Pack",
+            "version": "1.0.0",
+            "description": "Regular files in flat and nested directories.",
+            "prompts": {
+                "soap": "soap_prompt.md",
+                "referral": "./referral_prompt.md",
+                "letter": "prompts/nested/letter_prompt.md"
+            }
+        }"#;
+        std::fs::write(pack_dir.join("manifest.json"), manifest).expect("write manifest");
+        std::fs::write(pack_dir.join("soap_prompt.md"), "SOAP BODY\n").expect("write soap");
+        std::fs::write(pack_dir.join("referral_prompt.md"), "REFERRAL BODY\n")
+            .expect("write referral");
+        std::fs::write(
+            pack_dir.join("prompts/nested/letter_prompt.md"),
+            "LETTER BODY\n",
+        )
+        .expect("write letter");
+
+        let (packs, errors) = discover_packs(Some(user_dir.path()));
+        assert!(errors.is_empty(), "unexpected errors: {errors:?}");
+        let pack = packs
+            .iter()
+            .find(|p| p.id() == "valid-nested")
+            .expect("valid nested pack loaded");
+        assert_eq!(pack.source, PackSource::User);
+        assert_eq!(
+            pack.artifacts.get(&DocType::Soap).map(String::as_str),
+            Some("SOAP BODY")
+        );
+        assert_eq!(
+            pack.artifacts.get(&DocType::Referral).map(String::as_str),
+            Some("REFERRAL BODY")
+        );
+        assert_eq!(
+            pack.artifacts.get(&DocType::Letter).map(String::as_str),
+            Some("LETTER BODY")
         );
     }
 }
