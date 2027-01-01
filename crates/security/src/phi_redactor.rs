@@ -317,14 +317,17 @@ lazy_static! {
         //
         // Uses Title-Case name tokens (never matching all-caps clinical acronyms like
         // BP/CT/MRI/PO/BID/PA or lowercase prose) and horizontal whitespace only so
-        // matches never cross line breaks into SOAP headings.
+        // matches never cross line breaks into SOAP headings. Dotted credentials
+        // (M.D., D.O., N.P., R.N., P.A.) terminate on the literal dot rather than
+        // `\b` so they match cleanly before whitespace, punctuation, or EOS.
         let provider_pat = r#"(?x)
             # (a) Labeled clinician lines that exclusively introduce a clinician name
             (?i:\b(?:Attending(?:[[:blank:]]+(?:Physician|Doctor|MD))?|Referring[[:blank:]]+(?:Physician|Doctor|Provider|MD)|Referred[[:blank:]]+by|Family[[:blank:]]+(?:Physician|Doctor)|Primary[[:blank:]]+Care[[:blank:]]+(?:Physician|Provider)|Consulting[[:blank:]]+Physician|Dictated[[:blank:]]+by|(?:Electronically[[:blank:]]+|Co-?)?Signed[[:blank:]]+by)[[:blank:]]*:?[[:blank:]]*)
                 (?-i:(?:Dr\.?[[:blank:]]+)?
-                    (?:(?:[A-Z]\.|(?:Mc|Mac|O'|D'|De|Di|Da|La|Le|Van|Von|Al-)?[A-Z][a-z]{1,20}(?:-[A-Z][a-z]{1,20})?))
-                    (?:(?:,[[:blank:]]+|[[:blank:]]+(?:(?:van|von|de|del|della|da|di|la|le|du|des)[[:blank:]]+)?)(?:[A-Z]\.|(?:Mc|Mac|O'|D'|De|Di|Da|La|Le|Van|Von|Al-)?[A-Z][a-z]{1,20}(?:-[A-Z][a-z]{1,20})?)){0,3}
-                    (?:,?[[:blank:]]+(?:M\.?D\.?|D\.?O\.?|N\.?P\.?|R\.?N\.?|P\.?A\.?(?:-C)?|MBBS|MBChB|FRCPC|FRCSC|CCFP|FACS|FACP|PharmD|DPM|DDS|DMD|OD|PhD))*)
+                    (?:(?:[A-Z]\.[[:blank:]]*){1,3})?
+                    (?:Mc|Mac|O'|D'|De|Di|Da|La|Le|Van|Von|Al-)?[A-Z][a-z]{1,20}(?:-[A-Z][a-z]{1,20})?
+                    (?:(?:,[[:blank:]]+|[[:blank:]]+(?:(?:[A-Z]\.[[:blank:]]*){1,2})?(?:(?:van|von|de|del|della|da|di|la|le|du|des)[[:blank:]]+){0,2})(?:Mc|Mac|O'|D'|De|Di|Da|La|Le|Van|Von|Al-)?[A-Z][a-z]{1,20}(?:-[A-Z][a-z]{1,20})?){0,3}\b
+                    (?:,?[[:blank:]]+(?:M\.D\.|D\.O\.|N\.P\.|R\.N\.|P\.A\.-C\b|P\.A\.|(?:MD|DO|NP|RN|PA-C|PA|MBBS|MBChB|FRCPC|FRCSC|CCFP|FACS|FACP|PharmD|DPM|DDS|DMD|OD|PhD)\b))*)
             |
             # (b) Provider:/Clinician: labels — require Dr. title, 2+ name tokens, or a
             # credential so diarized transcript lines ("Provider: How are you feeling?")
@@ -332,40 +335,48 @@ lazy_static! {
             (?i:\b(?:(?:Healthcare|Care)[[:blank:]]+)?(?:Provider|Clinician)[[:blank:]]*:[[:blank:]]*)
                 (?-i:(?:
                     Dr\.?[[:blank:]]+
-                        (?:[A-Z]\.|(?:Mc|Mac|O'|D'|De|Di|Da|La|Le|Van|Von|Al-)?[A-Z][a-z]{1,20}(?:-[A-Z][a-z]{1,20})?)
-                        (?:[[:blank:]]+(?:(?:van|von|de|del|della|da|di|la|le|du|des)[[:blank:]]+)?(?:[A-Z]\.|(?:Mc|Mac|O'|D'|De|Di|Da|La|Le|Van|Von|Al-)?[A-Z][a-z]{1,20}(?:-[A-Z][a-z]{1,20})?)){0,3}
-                        (?:,?[[:blank:]]+(?:M\.?D\.?|D\.?O\.?|N\.?P\.?|R\.?N\.?|P\.?A\.?(?:-C)?|MBBS|MBChB|FRCPC|FRCSC|CCFP|FACS|FACP|PharmD|DPM|DDS|DMD|OD|PhD))*
+                        (?:(?:[A-Z]\.[[:blank:]]*){1,3})?
+                        (?:Mc|Mac|O'|D'|De|Di|Da|La|Le|Van|Von|Al-)?[A-Z][a-z]{1,20}(?:-[A-Z][a-z]{1,20})?
+                        (?:[[:blank:]]+(?:(?:[A-Z]\.[[:blank:]]*){1,2})?(?:(?:van|von|de|del|della|da|di|la|le|du|des)[[:blank:]]+){0,2}(?:Mc|Mac|O'|D'|De|Di|Da|La|Le|Van|Von|Al-)?[A-Z][a-z]{1,20}(?:-[A-Z][a-z]{1,20})?){0,3}\b
+                        (?:,?[[:blank:]]+(?:M\.D\.|D\.O\.|N\.P\.|R\.N\.|P\.A\.-C\b|P\.A\.|(?:MD|DO|NP|RN|PA-C|PA|MBBS|MBChB|FRCPC|FRCSC|CCFP|FACS|FACP|PharmD|DPM|DDS|DMD|OD|PhD)\b))*
                     |
-                    (?:[A-Z]\.|(?:Mc|Mac|O'|D'|De|Di|Da|La|Le|Van|Von|Al-)?[A-Z][a-z]{1,20}(?:-[A-Z][a-z]{1,20})?)
-                        (?:(?:,[[:blank:]]+|[[:blank:]]+(?:(?:van|von|de|del|della|da|di|la|le|du|des)[[:blank:]]+)?)(?:[A-Z]\.|(?:Mc|Mac|O'|D'|De|Di|Da|La|Le|Van|Von|Al-)?[A-Z][a-z]{1,20}(?:-[A-Z][a-z]{1,20})?)){1,3}
-                        (?:,?[[:blank:]]+(?:M\.?D\.?|D\.?O\.?|N\.?P\.?|R\.?N\.?|P\.?A\.?(?:-C)?|MBBS|MBChB|FRCPC|FRCSC|CCFP|FACS|FACP|PharmD|DPM|DDS|DMD|OD|PhD))*
+                    (?:(?:[A-Z]\.[[:blank:]]*){1,3}(?:Mc|Mac|O'|D'|De|Di|Da|La|Le|Van|Von|Al-)?[A-Z][a-z]{1,20}(?:-[A-Z][a-z]{1,20})?
+                        |
+                        (?:Mc|Mac|O'|D'|De|Di|Da|La|Le|Van|Von|Al-)?[A-Z][a-z]{1,20}(?:-[A-Z][a-z]{1,20})?
+                        (?:(?:,[[:blank:]]+|[[:blank:]]+(?:(?:[A-Z]\.[[:blank:]]*){1,2})?(?:(?:van|von|de|del|della|da|di|la|le|du|des)[[:blank:]]+){0,2})(?:Mc|Mac|O'|D'|De|Di|Da|La|Le|Van|Von|Al-)?[A-Z][a-z]{1,20}(?:-[A-Z][a-z]{1,20})?){1,3})\b
+                        (?:,?[[:blank:]]+(?:M\.D\.|D\.O\.|N\.P\.|R\.N\.|P\.A\.-C\b|P\.A\.|(?:MD|DO|NP|RN|PA-C|PA|MBBS|MBChB|FRCPC|FRCSC|CCFP|FACS|FACP|PharmD|DPM|DDS|DMD|OD|PhD)\b))*
                 ))
             |
-            # (c) Dr. / Dr titled clinician names ("Dr. Sarah Chen", "Dr. Smith", "Dr Jane Doe, MD")
+            # (c) Dr. / Dr titled clinician names ("Dr. Sarah Chen", "Dr. J.R. Smith",
+            # "Dr. Smith", "Dr Jane Doe, M.D.")
             (?-i:\bDr\.?[[:blank:]]+
-                (?:[A-Z]\.|(?:Mc|Mac|O'|D'|De|Di|Da|La|Le|Van|Von|Al-)?[A-Z][a-z]{1,20}(?:-[A-Z][a-z]{1,20})?)
-                (?:[[:blank:]]+(?:(?:van|von|de|del|della|da|di|la|le|du|des)[[:blank:]]+)?(?:[A-Z]\.|(?:Mc|Mac|O'|D'|De|Di|Da|La|Le|Van|Von|Al-)?[A-Z][a-z]{1,20}(?:-[A-Z][a-z]{1,20})?)){0,3}
-                (?:,?[[:blank:]]+(?:M\.?D\.?|D\.?O\.?|N\.?P\.?|R\.?N\.?|P\.?A\.?(?:-C)?|MBBS|MBChB|FRCPC|FRCSC|CCFP|FACS|FACP|PharmD|DPM|DDS|DMD|OD|PhD))*
-                (?:'s)?
-            \b)
+                (?:(?:[A-Z]\.[[:blank:]]*){1,3})?
+                (?:Mc|Mac|O'|D'|De|Di|Da|La|Le|Van|Von|Al-)?[A-Z][a-z]{1,20}(?:-[A-Z][a-z]{1,20})?
+                (?:[[:blank:]]+(?:(?:[A-Z]\.[[:blank:]]*){1,2})?(?:(?:van|von|de|del|della|da|di|la|le|du|des)[[:blank:]]+){0,2}(?:Mc|Mac|O'|D'|De|Di|Da|La|Le|Van|Von|Al-)?[A-Z][a-z]{1,20}(?:-[A-Z][a-z]{1,20})?){0,3}
+                (?:'s)?\b
+                (?:,?[[:blank:]]+(?:M\.D\.|D\.O\.|N\.P\.|R\.N\.|P\.A\.-C\b|P\.A\.|(?:MD|DO|NP|RN|PA-C|PA|MBBS|MBChB|FRCPC|FRCSC|CCFP|FACS|FACP|PharmD|DPM|DDS|DMD|OD|PhD)\b))*
+            )
             |
             # (d) Credentialed clinician names without Dr.:
             # First [Middle-Initial(s)] [particle(s)] Last + comma-separated credential
             # (MD/DO/NP/RN/PA/MBBS/FRCPC/CCFP) or space-separated unambiguous credential.
-            # Limiting to 2 full name words (+ optional initials/particles) prevents
-            # sentence-initial verbs ("Consult Priya Nair, MBBS") from being swallowed.
+            # Limiting to 2 full name words (+ optional compact/spaced initials or particles)
+            # prevents sentence-initial verbs ("Consult Priya Nair, MBBS") from being swallowed.
             (?-i:\b
-                (?:[A-Z]\.|(?:Mc|Mac|O'|D'|De|Di|Da|La|Le|Van|Von|Al-)?[A-Z][a-z]{1,20}(?:-[A-Z][a-z]{1,20})?)
-                (?:[[:blank:]]+[A-Z]\.){0,2}
-                [[:blank:]]+(?:(?:van|von|de|del|della|da|di|la|le|du|des)[[:blank:]]+){0,2}
-                (?:Mc|Mac|O'|D'|De|Di|Da|La|Le|Van|Von|Al-)?[A-Z][a-z]{1,20}(?:-[A-Z][a-z]{1,20})?
                 (?:
-                    ,[[:blank:]]+(?:M\.?D\.?|D\.?O\.?|N\.?P\.?|R\.?N\.?|P\.?A\.?(?:-C)?|MBBS|MBChB|FRCPC|FRCSC|CCFP|FACS|FACP|PharmD|DPM|DDS|DMD|OD)
+                    (?:[A-Z]\.(?:[[:blank:]]*[A-Z]\.){0,2})
                     |
-                    [[:blank:]]+(?:M\.D\.|MD|D\.O\.|PA-C|MBBS|MBChB|FRCPC|FRCSC|CCFP|PharmD)
+                    (?:Mc|Mac|O'|D'|De|Di|Da|La|Le|Van|Von|Al-)?[A-Z][a-z]{1,20}(?:-[A-Z][a-z]{1,20})?(?:[[:blank:]]+[A-Z]\.(?:[[:blank:]]*[A-Z]\.){0,1})?
                 )
-                (?:,?[[:blank:]]+(?:M\.?D\.?|D\.?O\.?|N\.?P\.?|R\.?N\.?|P\.?A\.?(?:-C)?|MBBS|MBChB|FRCPC|FRCSC|CCFP|FACS|FACP|PharmD|DPM|DDS|DMD|OD|PhD))*
-            \b)
+                [[:blank:]]+(?:(?:van|von|de|del|della|da|di|la|le|du|des)[[:blank:]]+){0,2}
+                (?:Mc|Mac|O'|D'|De|Di|Da|La|Le|Van|Von|Al-)?[A-Z][a-z]{1,20}(?:-[A-Z][a-z]{1,20})?\b
+                (?:
+                    ,[[:blank:]]+(?:M\.D\.|D\.O\.|N\.P\.|R\.N\.|P\.A\.-C\b|P\.A\.|(?:MD|DO|NP|RN|PA-C|PA|MBBS|MBChB|FRCPC|FRCSC|CCFP|FACS|FACP|PharmD|DPM|DDS|DMD|OD)\b)
+                    |
+                    [[:blank:]]+(?:M\.D\.|D\.O\.|P\.A\.-C\b|(?:MD|PA-C|MBBS|MBChB|FRCPC|FRCSC|CCFP|PharmD)\b)
+                )
+                (?:,?[[:blank:]]+(?:M\.D\.|D\.O\.|N\.P\.|R\.N\.|P\.A\.-C\b|P\.A\.|(?:MD|DO|NP|RN|PA-C|PA|MBBS|MBChB|FRCPC|FRCSC|CCFP|FACS|FACP|PharmD|DPM|DDS|DMD|OD|PhD)\b))*
+            )
         "#;
 
         // 3. Locations / street addresses / Canadian postal codes -> [LOCATION]
@@ -384,15 +395,17 @@ lazy_static! {
             |
             # (d) Compound address wrappers around static [ADDRESS] placeholder
             # (e.g. '450-1200 Burrard Street' -> '450-[ADDRESS]', 'Suite 300, [ADDRESS]',
-            # '[ADDRESS], Unit 4B')
-            (?i:(?:\b(?:Suite|Ste\.?|Unit|Apt\.?)[[:blank:]]+[A-Za-z0-9\-]+,?[[:blank:]]+|\#[A-Za-z0-9\-]+[[:blank:]]*[-,]?[[:blank:]]+)?)\b\d{1,5}[A-Za-z]?-\[ADDRESS\](?i:(?:,?[[:blank:]]+(?:Suite|Ste\.?|Unit|Apt\.?|\#)[[:blank:]]*[A-Za-z0-9\-]+)?)
+            # '1234 Main St., Suite 200' -> '[ADDRESS]., Suite 200')
+            (?i:(?:\b(?:Suite|Ste\.?|Unit|Apt\.?)[[:blank:]]+[A-Za-z0-9\-]+,?[[:blank:]]+|\#[A-Za-z0-9\-]+[[:blank:]]*[-,]?[[:blank:]]+)?)\b\d{1,5}[A-Za-z]?-\[ADDRESS\](?i:(?:\.?,?[[:blank:]]+(?:Suite|Ste\.?|Unit|Apt\.?|\#)[[:blank:]]*[A-Za-z0-9\-]+\b)?)
             |
-            (?i:(?:\b(?:Suite|Ste\.?|Unit|Apt\.?)[[:blank:]]+[A-Za-z0-9\-]+,?[[:blank:]]+|\#[A-Za-z0-9\-]+[[:blank:]]*[-,]?[[:blank:]]+))\[ADDRESS\](?i:(?:,?[[:blank:]]+(?:Suite|Ste\.?|Unit|Apt\.?|\#)[[:blank:]]*[A-Za-z0-9\-]+)?)
+            (?i:(?:\b(?:Suite|Ste\.?|Unit|Apt\.?)[[:blank:]]+[A-Za-z0-9\-]+,?[[:blank:]]+|\#[A-Za-z0-9\-]+[[:blank:]]*[-,]?[[:blank:]]+))\[ADDRESS\](?i:(?:\.?,?[[:blank:]]+(?:Suite|Ste\.?|Unit|Apt\.?|\#)[[:blank:]]*[A-Za-z0-9\-]+\b)?)
             |
-            \[ADDRESS\](?i:,?[[:blank:]]+(?:Suite|Ste\.?|Unit|Apt\.?|\#)[[:blank:]]*[A-Za-z0-9\-]+)
+            \[ADDRESS\](?i:\.?,?[[:blank:]]+(?:Suite|Ste\.?|Unit|Apt\.?|\#)[[:blank:]]*[A-Za-z0-9\-]+\b)
             |
             # (e) Full street addresses (with optional Suite/Unit/Apt or hyphenated unit-number
-            # prefix, expanded street types including Broadway/Kingsway/Crescent/Parkway/etc.)
+            # prefix, expanded street types including Broadway/Kingsway/Crescent/Parkway/etc.).
+            # Abbreviated suffixes match an explicit trailing `.` without requiring `\b` so
+            # "2150 4th Dr. Vancouver" is consumed before `[PROVIDER]` runs.
             (?-i:
                 (?:(?i:\b(?:Suite|Ste\.?|Unit|Apt\.?)[[:blank:]]+[A-Za-z0-9\-]+,?[[:blank:]]+|\#[A-Za-z0-9\-]+[[:blank:]]*[-,]?[[:blank:]]+))?
                 \b(?:\d{1,5}[A-Za-z]?-)?\d{1,5}[A-Za-z]?[[:blank:]]+
@@ -401,13 +414,16 @@ lazy_static! {
                     (?:[A-Z][a-zA-Z'\.]*|\d+(?:st|nd|rd|th))
                     (?:[[:blank:]]+(?:[A-Z][a-zA-Z'\.]*|\d+(?:st|nd|rd|th))){0,3}
                     [[:blank:]]+
-                    (?:St|Street|Ave|Avenue|Blvd|Boulevard|Dr|Drive|Ln|Lane|Rd|Road|Ct|Court|Way|Pl|Place|Cres|Crescent|Pkwy|Parkway|Hwy|Highway|Terr|Terrace|Trl|Trail|Cir|Circle|Sq|Square|Mews|Close|Gate|Quay|Loop)\.?
+                    (?:
+                        (?:St|Ave|Blvd|Dr|Ln|Rd|Ct|Pl|Cres|Pkwy|Hwy|Terr|Trl|Cir|Sq)(?:\.|\b)
+                        |
+                        (?:Street|Avenue|Boulevard|Drive|Lane|Road|Court|Way|Place|Crescent|Parkway|Highway|Terrace|Trail|Circle|Square|Mews|Close|Gate|Quay|Loop)\b
+                    )
                     |
                     (?:(?:[NSEW]\.?|NE|NW|SE|SW|North|South|East|West)[[:blank:]]+)?
-                    (?:Broadway|Kingsway)
+                    (?:Broadway|Kingsway)\b
                 )
-                (?i:(?:,?[[:blank:]]+(?:Suite|Ste\.?|Unit|Apt\.?|\#)[[:blank:]]*[A-Za-z0-9\-]+)?)
-                \b
+                (?i:(?:,?[[:blank:]]+(?:Suite|Ste\.?|Unit|Apt\.?|\#)[[:blank:]]*[A-Za-z0-9\-]+\b)?)
             )
             |
             # (f) Bare Canadian postal codes (case-insensitive, word-bounded;
@@ -415,18 +431,21 @@ lazy_static! {
             (?i:\b[ABCEGHJ-NPRSTVXY]\d[ABCEGHJ-NPRSTV-Z][[:blank:]\-]?\d[ABCEGHJ-NPRSTV-Z]\d\b)
         "#;
 
+        // Order: FACILITY -> LOCATION -> PROVIDER so numbered streets with "Dr."
+        // (e.g. "2150 4th Dr. Vancouver") are consumed as [LOCATION] before
+        // [PROVIDER] can match "Dr. Vancouver".
         vec![
             Extension {
                 regex: Regex::new(facility_pat).expect("hardcoded aggressive facility regex"),
                 placeholder: "[FACILITY]",
             },
             Extension {
-                regex: Regex::new(provider_pat).expect("hardcoded aggressive provider regex"),
-                placeholder: "[PROVIDER]",
-            },
-            Extension {
                 regex: Regex::new(location_pat).expect("hardcoded aggressive location regex"),
                 placeholder: "[LOCATION]",
+            },
+            Extension {
+                regex: Regex::new(provider_pat).expect("hardcoded aggressive provider regex"),
+                placeholder: "[PROVIDER]",
             },
         ]
     };
@@ -440,11 +459,11 @@ lazy_static! {
 /// by lazily compiled static regexes, cheap to clone) that redact:
 ///
 /// 1. **Healthcare facilities / clinics / hospitals** → `[FACILITY]`
-/// 2. **Provider / clinician names** (`Dr. ...`, credentialed names, labeled
-///    clinician fields) → `[PROVIDER]`
-/// 3. **Locations / street addresses / Canadian postal codes** (including
+/// 2. **Locations / street addresses / Canadian postal codes** (including
 ///    unit/suite prefixes, bare `A1A 1A1` postal codes, and labeled
 ///    `Address:` / `City:` / `Lives in ...` fields) → `[LOCATION]`
+/// 3. **Provider / clinician names** (`Dr. ...`, credentialed names, labeled
+///    clinician fields) → `[PROVIDER]`
 ///
 /// Pair with [`names::build_patient_name_extension_aggressive`] for full
 /// aggressive de-identification of known patient names.
@@ -1464,6 +1483,32 @@ mod aggressive_tests {
                 "Dr. Smith's note was reviewed.",
                 "[PROVIDER] note was reviewed.",
             ),
+            (
+                "Dr. Sarah Chen, M.D. saw the patient.",
+                "[PROVIDER] saw the patient.",
+            ),
+            (
+                "Evaluated by Sarah Chen M.D. today.",
+                "Evaluated by [PROVIDER] today.",
+            ),
+            (
+                "Evaluated by John Doe D.O. today.",
+                "Evaluated by [PROVIDER] today.",
+            ),
+            (
+                "Evaluated by Jane Doe, N.P. today.",
+                "Evaluated by [PROVIDER] today.",
+            ),
+            ("Dr. J.R. Smith reviewed labs.", "[PROVIDER] reviewed labs."),
+            (
+                "Dr. J. R. Smith reviewed labs.",
+                "[PROVIDER] reviewed labs.",
+            ),
+            ("J.R. Smith, MD reviewed labs.", "[PROVIDER] reviewed labs."),
+            (
+                "John A.B. Smith, DO reviewed labs.",
+                "[PROVIDER] reviewed labs.",
+            ),
             ("Signed: Sarah Chen, MD", "Signed: [PROVIDER]"),
             ("Evaluator: John Doe, DO", "Evaluator: [PROVIDER]"),
             ("Reviewed by Jane Roe, NP.", "Reviewed by [PROVIDER]."),
@@ -1568,7 +1613,13 @@ mod aggressive_tests {
             ("Suite 300, 750 West Broadway.", "[LOCATION]."),
             ("Suite 300, 1200 Burrard Street.", "[LOCATION]."),
             ("1234 Main St, Suite 200.", "[LOCATION]."),
-            ("Unit 4B, 2150 W 4th Ave.", "[LOCATION]."),
+            ("1234 Main St., Suite 200.", "[LOCATION]."),
+            ("450-1200 Burrard St., Unit 4B.", "[LOCATION]."),
+            (
+                "Located at 2150 4th Dr. Vancouver.",
+                "Located at [LOCATION] Vancouver.",
+            ),
+            ("Unit 4B, 2150 W 4th Ave.", "[LOCATION]"),
             ("Code V6Z 1Y6 on file.", "Code [LOCATION] on file."),
             (
                 "Code v5z-1m9 and M5V 3L9 and K1A0B1.",
