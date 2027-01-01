@@ -1027,6 +1027,7 @@ mod tests {
     /// zero exactly when the export's write window ends.
     #[test]
     fn file_export_counter_tracks_raii_guard() {
+        let _serial = medical_security::keychain::serial_test_lock();
         let before = file_export_in_flight();
         {
             let _t = track_file_export();
@@ -1035,6 +1036,33 @@ mod tests {
             assert_eq!(file_export_in_flight(), before + 2);
         }
         assert_eq!(file_export_in_flight(), before);
+    }
+
+    /// Run an async settle test under `serial_test_lock()` on a dedicated
+    /// current-thread Tokio runtime so the `std::sync::MutexGuard` is never
+    /// held across an async worker yield and process-global shutdown statics
+    /// (`QUITTING`, `FILE_EXPORT_IN_FLIGHT`, `SCREENSHOT_OCR_TRACKER`,
+    /// `ACTIVE_OCR_BATCHES`) cannot race across parallel tests.
+    fn run_serialized_quit_test<F, Fut>(f: F)
+    where
+        F: FnOnce() -> Fut,
+        Fut: std::future::Future<Output = ()>,
+    {
+        let _serial = medical_security::keychain::serial_test_lock();
+        struct ClearQuittingGuard;
+        impl Drop for ClearQuittingGuard {
+            fn drop(&mut self) {
+                restart::clear_quitting();
+            }
+        }
+        let _clear = ClearQuittingGuard;
+        restart::clear_quitting();
+
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .expect("tokio runtime");
+        rt.block_on(f());
     }
 
     // ── settle_for_quit (steps 3–5) against a real AppState ────────────
@@ -1104,71 +1132,78 @@ mod tests {
         }
     }
 
-    #[tokio::test]
-    async fn settle_refuses_over_live_recording() {
-        let state = quit_test_state().await;
-        *state.recording_active.lock().await = true;
-        assert_eq!(
-            settle_for_quit(&state).await,
-            Err(QuitRefusal::RecordingActive)
-        );
+    #[test]
+    fn settle_refuses_over_live_recording() {
+        run_serialized_quit_test(|| async {
+            let state = quit_test_state().await;
+            *state.recording_active.lock().await = true;
+            assert_eq!(
+                settle_for_quit(&state).await,
+                Err(QuitRefusal::RecordingActive)
+            );
+        });
     }
 
-    #[tokio::test]
-    async fn settle_refuses_over_in_flight_export() {
-        let state = quit_test_state().await;
-        let _export = track_file_export();
-        assert_eq!(
-            settle_for_quit(&state).await,
-            Err(QuitRefusal::ExportInFlight)
-        );
+    #[test]
+    fn settle_refuses_over_in_flight_export() {
+        run_serialized_quit_test(|| async {
+            let state = quit_test_state().await;
+            let _export = track_file_export();
+            assert_eq!(
+                settle_for_quit(&state).await,
+                Err(QuitRefusal::ExportInFlight)
+            );
+        });
     }
 
-    #[tokio::test]
-    async fn settle_cancels_pipelines_and_chat_then_settles() {
-        let state = quit_test_state().await;
-        let pipeline_token = CancellationToken::new();
-        let chat_token = CancellationToken::new();
-        let agent_token = CancellationToken::new();
-        let ocr_token = CancellationToken::new();
-        let _ocr_guard = super::super::ocr::register_test_ocr_batch(ocr_token.clone());
-        let model_slot = super::super::models::model_download_registry()
-            .try_acquire("test-quit-model-download")
-            .expect("acquire test model download slot");
-        let model_token = model_slot.token();
-        let letter_writer_token = CancellationToken::new();
-        *state.letter_writer_cancel.lock().unwrap() = Some(letter_writer_token.clone());
-        state
-            .pipeline_cancels
-            .lock()
-            .unwrap()
-            .insert("r1".to_string(), pipeline_token.clone());
-        *state.chat_stream_cancel.lock().unwrap() = Some((1, "s1".to_string(), chat_token.clone()));
-        state
-            .chat_agent_cancels
-            .lock()
-            .unwrap()
-            .insert(1, agent_token.clone());
+    #[test]
+    fn settle_cancels_pipelines_and_chat_then_settles() {
+        run_serialized_quit_test(|| async {
+            let state = quit_test_state().await;
+            let pipeline_token = CancellationToken::new();
+            let chat_token = CancellationToken::new();
+            let agent_token = CancellationToken::new();
+            let ocr_token = CancellationToken::new();
+            let _ocr_guard = super::super::ocr::register_test_ocr_batch(ocr_token.clone());
+            let model_slot = super::super::models::model_download_registry()
+                .try_acquire("test-quit-model-download")
+                .expect("acquire test model download slot");
+            let model_token = model_slot.token();
+            let letter_writer_token = CancellationToken::new();
+            *state.letter_writer_cancel.lock().unwrap() = Some(letter_writer_token.clone());
+            state
+                .pipeline_cancels
+                .lock()
+                .unwrap()
+                .insert("r1".to_string(), pipeline_token.clone());
+            *state.chat_stream_cancel.lock().unwrap() =
+                Some((1, "s1".to_string(), chat_token.clone()));
+            state
+                .chat_agent_cancels
+                .lock()
+                .unwrap()
+                .insert(1, agent_token.clone());
 
-        // Empty sharing slot + no pending edit: the settle runs to Ok and
-        // `stop_sharing_inner` completes (writes to the cfg(test) app-data
-        // tempdir, never the developer's real one).
-        settle_for_quit(&state)
-            .await
-            .expect("idle state must settle cleanly");
-        assert!(pipeline_token.is_cancelled());
-        assert!(chat_token.is_cancelled());
-        assert!(agent_token.is_cancelled());
-        assert!(ocr_token.is_cancelled());
-        assert!(
-            model_token.is_cancelled(),
-            "settle_recoverable must cancel active model downloads before stopping sharing"
-        );
-        assert!(
-            letter_writer_token.is_cancelled(),
-            "settle_recoverable must cancel active letter writer runs before stopping sharing"
-        );
-        drop(model_slot);
+            // Empty sharing slot + no pending edit: the settle runs to Ok and
+            // `stop_sharing_inner` completes (writes to the cfg(test) app-data
+            // tempdir, never the developer's real one).
+            settle_for_quit(&state)
+                .await
+                .expect("idle state must settle cleanly");
+            assert!(pipeline_token.is_cancelled());
+            assert!(chat_token.is_cancelled());
+            assert!(agent_token.is_cancelled());
+            assert!(ocr_token.is_cancelled());
+            assert!(
+                model_token.is_cancelled(),
+                "settle_recoverable must cancel active model downloads before stopping sharing"
+            );
+            assert!(
+                letter_writer_token.is_cancelled(),
+                "settle_recoverable must cancel active letter writer runs before stopping sharing"
+            );
+            drop(model_slot);
+        });
     }
 
     #[test]
@@ -1176,21 +1211,7 @@ mod tests {
         use std::sync::Arc;
         use std::sync::atomic::{AtomicBool, Ordering};
 
-        let _serial = medical_security::keychain::serial_test_lock();
-        struct ClearQuittingGuard;
-        impl Drop for ClearQuittingGuard {
-            fn drop(&mut self) {
-                restart::clear_quitting();
-            }
-        }
-        let _clear = ClearQuittingGuard;
-        restart::clear_quitting();
-
-        let rt = tokio::runtime::Builder::new_current_thread()
-            .enable_all()
-            .build()
-            .expect("tokio runtime");
-        rt.block_on(async {
+        run_serialized_quit_test(|| async {
             let state = quit_test_state().await;
             let slot = match super::super::screenshot_ocr::try_acquire_global_test_slot() {
                 super::super::screenshot_ocr::AcquireOutcome::Acquired(s) => s,
@@ -1215,8 +1236,9 @@ mod tests {
             settle_for_quit(&state)
                 .await
                 .expect("settle_for_quit must cancel and drain active screenshot OCR");
-            worker.await.expect("screenshot OCR worker must finish");
 
+            // Assert BEFORE awaiting `worker` so a broken drain that returns
+            // early cannot pass vacuously by waiting on `worker.await`.
             assert!(
                 cleaned_up.load(Ordering::SeqCst),
                 "quit settle must wait for screenshot OCR cleanup before returning"
@@ -1229,35 +1251,39 @@ mod tests {
                 !super::super::screenshot_ocr::is_global_in_flight(),
                 "screenshot OCR in-flight slot must be released after quit settle"
             );
+
+            worker.await.expect("screenshot OCR worker must finish");
         });
     }
 
-    #[tokio::test]
-    async fn settle_cancels_active_generation_locks() {
-        let state = quit_test_state().await;
-        let gen_token_1 = CancellationToken::new();
-        let gen_token_2 = CancellationToken::new();
-        let disarmed_token = CancellationToken::new();
-        disarmed_token.cancel();
-        {
-            let mut locks = state.generation_locks.lock().unwrap();
-            locks.insert("rec-a".to_string(), gen_token_1.clone());
-            locks.insert("rec-b".to_string(), gen_token_2.clone());
-            locks.insert("rec-publishing".to_string(), disarmed_token.clone());
-        }
+    #[test]
+    fn settle_cancels_active_generation_locks() {
+        run_serialized_quit_test(|| async {
+            let state = quit_test_state().await;
+            let gen_token_1 = CancellationToken::new();
+            let gen_token_2 = CancellationToken::new();
+            let disarmed_token = CancellationToken::new();
+            disarmed_token.cancel();
+            {
+                let mut locks = state.generation_locks.lock().unwrap();
+                locks.insert("rec-a".to_string(), gen_token_1.clone());
+                locks.insert("rec-b".to_string(), gen_token_2.clone());
+                locks.insert("rec-publishing".to_string(), disarmed_token.clone());
+            }
 
-        settle_for_quit(&state)
-            .await
-            .expect("active generations must cancel cleanly on quit");
-        assert!(
-            gen_token_1.is_cancelled(),
-            "first standalone generation token must be cancelled by settle_recoverable"
-        );
-        assert!(
-            gen_token_2.is_cancelled(),
-            "second standalone generation token must be cancelled by settle_recoverable"
-        );
-        assert!(disarmed_token.is_cancelled());
+            settle_for_quit(&state)
+                .await
+                .expect("active generations must cancel cleanly on quit");
+            assert!(
+                gen_token_1.is_cancelled(),
+                "first standalone generation token must be cancelled by settle_recoverable"
+            );
+            assert!(
+                gen_token_2.is_cancelled(),
+                "second standalone generation token must be cancelled by settle_recoverable"
+            );
+            assert!(disarmed_token.is_cancelled());
+        });
     }
 
     /// High #10-2 / Decision #3 regression: a pre-inference reservation held
@@ -1265,45 +1291,47 @@ mod tests {
     /// `RetryDraftsUnpersisted` refusal — quit must cancel the pipeline and
     /// settle cleanly. Once the reservation promotes to active publication
     /// (`enter_publication`), quit MUST refuse with `RetryDraftsUnpersisted`.
-    #[tokio::test]
-    async fn settle_cancels_pre_inference_pipeline_and_blocks_active_publish() {
-        let state = quit_test_state().await;
-        let pipeline_token = CancellationToken::new();
-        state
-            .pipeline_cancels
-            .lock()
-            .unwrap()
-            .insert("r-pre".to_string(), pipeline_token.clone());
+    #[test]
+    fn settle_cancels_pre_inference_pipeline_and_blocks_active_publish() {
+        run_serialized_quit_test(|| async {
+            let state = quit_test_state().await;
+            let pipeline_token = CancellationToken::new();
+            state
+                .pipeline_cancels
+                .lock()
+                .unwrap()
+                .insert("r-pre".to_string(), pipeline_token.clone());
 
-        let mut reservation = state
-            .edit_coordinator
-            .reserve_retry_capacity()
-            .expect("reserve");
-        reservation.mark_pre_inference();
+            let mut reservation = state
+                .edit_coordinator
+                .reserve_retry_capacity()
+                .expect("reserve");
+            reservation.mark_pre_inference();
 
-        // Pre-inference: quit cancels the pipeline and settles cleanly.
-        settle_for_quit(&state)
-            .await
-            .expect("pre-inference pipeline must cancel cleanly on quit");
-        assert!(
-            pipeline_token.is_cancelled(),
-            "quit must fire the pipeline cancel token"
-        );
-        assert_eq!(
-            state.edit_coordinator.persist_all_retry_drafts().await,
-            0,
-            "pre-inference reservation must not trigger RetryDraftsUnpersisted"
-        );
+            // Pre-inference: quit cancels the pipeline and settles cleanly.
+            settle_for_quit(&state)
+                .await
+                .expect("pre-inference pipeline must cancel cleanly on quit");
+            assert!(
+                pipeline_token.is_cancelled(),
+                "quit must fire the pipeline cancel token"
+            );
+            assert_eq!(
+                state.edit_coordinator.persist_all_retry_drafts().await,
+                0,
+                "pre-inference reservation must not trigger RetryDraftsUnpersisted"
+            );
 
-        // Post-inference active publish: quit must refuse.
-        reservation.enter_publication();
-        assert_eq!(
-            settle_for_quit(&state).await,
-            Err(QuitRefusal::RetryDraftsUnpersisted { count: 1 }),
-            "active post-inference publication must block quit"
-        );
-        drop(reservation);
-        assert_eq!(state.edit_coordinator.persist_all_retry_drafts().await, 0);
+            // Post-inference active publish: quit must refuse.
+            reservation.enter_publication();
+            assert_eq!(
+                settle_for_quit(&state).await,
+                Err(QuitRefusal::RetryDraftsUnpersisted { count: 1 }),
+                "active post-inference publication must block quit"
+            );
+            drop(reservation);
+            assert_eq!(state.edit_coordinator.persist_all_retry_drafts().await, 0);
+        });
     }
 
     /// The hard bound (step 7): `stop_sharing_inner` waits out the
@@ -1311,25 +1339,27 @@ mod tests {
     /// unbounded — the production timeout in `quit_sequence` exists for
     /// exactly this shape. Drives the SAME settle function under the
     /// SAME `tokio::time::timeout` wrapper, with the lock wedged.
-    #[tokio::test]
-    async fn settle_is_bounded_when_sharing_stop_blocks() {
-        let state = quit_test_state().await;
-        // Wedge the lifecycle lock the way a slow `start_sharing_inner`
-        // would: a task holds it (almost) forever.
-        let lock = std::sync::Arc::clone(&state.sharing_lifecycle);
-        let wedger = tokio::spawn(async move {
-            let _guard = lock.lock().await;
-            tokio::time::sleep(Duration::from_secs(3600)).await;
-        });
-        tokio::time::sleep(Duration::from_millis(50)).await; // let it acquire
+    #[test]
+    fn settle_is_bounded_when_sharing_stop_blocks() {
+        run_serialized_quit_test(|| async {
+            let state = quit_test_state().await;
+            // Wedge the lifecycle lock the way a slow `start_sharing_inner`
+            // would: a task holds it (almost) forever.
+            let lock = std::sync::Arc::clone(&state.sharing_lifecycle);
+            let wedger = tokio::spawn(async move {
+                let _guard = lock.lock().await;
+                tokio::time::sleep(Duration::from_secs(3600)).await;
+            });
+            tokio::time::sleep(Duration::from_millis(50)).await; // let it acquire
 
-        let result =
-            tokio::time::timeout(Duration::from_millis(400), settle_for_quit(&state)).await;
-        assert!(
-            result.is_err(),
-            "settle must be time-bounded when the sharing stop blocks"
-        );
-        wedger.abort();
+            let result =
+                tokio::time::timeout(Duration::from_millis(400), settle_for_quit(&state)).await;
+            assert!(
+                result.is_err(),
+                "settle must be time-bounded when the sharing stop blocks"
+            );
+            wedger.abort();
+        });
     }
 
     // ── window-close path (2026-10-14 close-while-recording fix) ───────
@@ -1340,19 +1370,21 @@ mod tests {
     /// refusal KEEPS the window open — AND the edit must be put back,
     /// never carried into a dying webview. A pending edit against a
     /// recording id with no DB row is the deterministic flush failure.
-    #[tokio::test]
-    async fn close_settle_refuses_and_keeps_pending_edit_when_flush_fails() {
-        let state = quit_test_state().await;
-        *state.pending_edit.lock().await = Some(crate::state::PendingEdit {
-            recording_id: "no-such-row".to_string(),
-            field: "soap".to_string(),
-            value: "x".to_string(),
+    #[test]
+    fn close_settle_refuses_and_keeps_pending_edit_when_flush_fails() {
+        run_serialized_quit_test(|| async {
+            let state = quit_test_state().await;
+            *state.pending_edit.lock().await = Some(crate::state::PendingEdit {
+                recording_id: "no-such-row".to_string(),
+                field: "soap".to_string(),
+                value: "x".to_string(),
+            });
+            assert_eq!(settle_for_quit(&state).await, Err(QuitRefusal::SaveFailed));
+            assert!(
+                state.pending_edit.lock().await.is_some(),
+                "a refused close must put the pending edit back — never lose it"
+            );
         });
-        assert_eq!(settle_for_quit(&state).await, Err(QuitRefusal::SaveFailed));
-        assert!(
-            state.pending_edit.lock().await.is_some(),
-            "a refused close must put the pending edit back — never lose it"
-        );
     }
 
     /// Structural pin on the close entry point (needs a live

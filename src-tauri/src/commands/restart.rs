@@ -687,6 +687,16 @@ mod tests {
     /// refuses under the combined gate (audio.rs).
     #[test]
     fn exit_committed_covers_restart_and_quit_flags() {
+        let _serial = medical_security::keychain::serial_test_lock();
+        struct ClearQuittingGuard;
+        impl Drop for ClearQuittingGuard {
+            fn drop(&mut self) {
+                clear_quitting();
+            }
+        }
+        let _clear = ClearQuittingGuard;
+        clear_quitting();
+
         assert!(!exit_committed());
         mark_quitting();
         assert!(exit_committed(), "quit commit must refuse new work");

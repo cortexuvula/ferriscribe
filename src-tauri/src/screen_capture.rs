@@ -439,6 +439,83 @@ fn private_capture_dir(data_dir: &Path) -> Result<std::path::PathBuf, RegionCapt
 // Linux (Wayland): slurp + grim — the exact Omarchy path, no disk at all
 // ---------------------------------------------------------------------------
 
+/// Wait for a spawned capture subprocess (`slurp` / `grim`) while draining its
+/// piped stdout concurrently with `child.wait()` (preventing pipe-buffer
+/// deadlocks on large PNG payloads). On cancellation, timeout, or I/O error,
+/// explicitly kills AND reaps the child before returning so the subprocess has
+/// exited (releasing pointer grabs / screen access) before shutdown drain
+/// unblocks.
+#[cfg(any(target_os = "linux", all(unix, test)))]
+async fn wait_for_stdout_child_cancellable(
+    child: &mut tokio::process::Child,
+    tool_name: &str,
+    deadline: std::time::Duration,
+    cancel: Option<&CancellationToken>,
+) -> Result<(std::process::ExitStatus, Vec<u8>), RegionCaptureError> {
+    use tokio::io::AsyncReadExt;
+
+    if cancel.is_some_and(CancellationToken::is_cancelled) {
+        let _ = child.kill().await;
+        let _ = child.wait().await;
+        return Err(RegionCaptureError::Cancelled);
+    }
+
+    let mut stdout = match child.stdout.take() {
+        Some(stdout) => stdout,
+        None => {
+            let _ = child.kill().await;
+            let _ = child.wait().await;
+            return Err(RegionCaptureError::Failed(format!(
+                "{tool_name} stdout pipe unavailable"
+            )));
+        }
+    };
+
+    // Drain stdout concurrently with `child.wait()` so large PNG output from
+    // `grim` cannot fill the OS pipe buffer and deadlock `wait()`.
+    let read_and_wait = async {
+        let mut buf = Vec::new();
+        let read_fut = stdout.read_to_end(&mut buf);
+        let wait_fut = child.wait();
+        let (read_res, wait_res) = tokio::join!(read_fut, wait_fut);
+        drop(stdout);
+        match (wait_res, read_res) {
+            (Ok(status), Ok(_)) => Ok((status, buf)),
+            (Err(e), _) | (_, Err(e)) => Err(e),
+        }
+    };
+
+    let timed = tokio::time::timeout(deadline, read_and_wait);
+    let outcome = match cancel {
+        Some(token) => tokio::select! {
+            biased;
+            _ = token.cancelled() => {
+                // `timed` (including `stdout`) is dropped before this arm runs,
+                // closing the read end and releasing `&mut child`.
+                let _ = child.kill().await;
+                let _ = child.wait().await;
+                return Err(RegionCaptureError::Cancelled);
+            }
+            res = timed => res,
+        },
+        None => timed.await,
+    };
+
+    match outcome {
+        Err(_) => {
+            let _ = child.kill().await;
+            let _ = child.wait().await;
+            Err(RegionCaptureError::Failed(format!("{tool_name} timed out")))
+        }
+        Ok(Err(e)) => {
+            let _ = child.kill().await;
+            let _ = child.wait().await;
+            Err(RegionCaptureError::Failed(format!("run {tool_name}: {e}")))
+        }
+        Ok(Ok((status, bytes))) => Ok((status, bytes)),
+    }
+}
+
 #[cfg(target_os = "linux")]
 async fn capture_linux_wayland(
     cancel: Option<&CancellationToken>,
@@ -447,38 +524,30 @@ async fn capture_linux_wayland(
         return Err(RegionCaptureError::Cancelled);
     }
     // Region selection: slurp prints "x,y WxH"; Esc exits non-zero.
-    // `kill_on_drop(true)` ensures a timeout or cancellation kills `slurp`
-    // immediately so it cannot keep holding the Wayland pointer grab.
-    let slurp_fut = tokio::time::timeout(
-        CAPTURE_DEADLINE,
-        tokio::process::Command::new("slurp")
-            .stdin(std::process::Stdio::null())
-            .stdout(std::process::Stdio::piped())
-            .stderr(std::process::Stdio::null())
-            .kill_on_drop(true)
-            .output(),
-    );
-    let slurp = match cancel {
-        Some(token) => tokio::select! {
-            biased;
-            _ = token.cancelled() => return Err(RegionCaptureError::Cancelled),
-            res = slurp_fut => res,
-        },
-        None => slurp_fut.await,
-    }
-    .map_err(|_| RegionCaptureError::Failed("slurp timed out".into()))?
-    .map_err(|e| {
-        RegionCaptureError::Failed(format!(
-            "slurp not available ({e}). Install slurp and grim for region OCR — Omarchy ships both."
-        ))
-    })?;
+    // `kill_on_drop(true)` + explicit kill+reap on cancel/timeout ensures
+    // `slurp` exits and releases its Wayland pointer grab before shutdown
+    // drain unblocks.
+    let mut slurp_child = tokio::process::Command::new("slurp")
+        .stdin(std::process::Stdio::null())
+        .stdout(std::process::Stdio::piped())
+        .stderr(std::process::Stdio::null())
+        .kill_on_drop(true)
+        .spawn()
+        .map_err(|e| {
+            RegionCaptureError::Failed(format!(
+                "slurp not available ({e}). Install slurp and grim for region OCR — Omarchy ships both."
+            ))
+        })?;
+    let (slurp_status, slurp_stdout) =
+        wait_for_stdout_child_cancellable(&mut slurp_child, "slurp", CAPTURE_DEADLINE, cancel)
+            .await?;
 
     if cancel.is_some_and(CancellationToken::is_cancelled) {
         return Err(RegionCaptureError::Cancelled);
     }
 
-    let geometry = String::from_utf8_lossy(&slurp.stdout).trim().to_string();
-    let rect = if !slurp.status.success() {
+    let geometry = String::from_utf8_lossy(&slurp_stdout).trim().to_string();
+    let rect = if !slurp_status.success() {
         None // user pressed Esc
     } else {
         parse_slurp_geometry(&geometry)
@@ -489,52 +558,48 @@ async fn capture_linux_wayland(
     };
 
     // Capture that region as PNG on stdout — pixels never touch disk.
-    // `kill_on_drop(true)` avoids orphaning `grim` on timeout/cancellation.
-    let grim_fut = tokio::time::timeout(
-        std::time::Duration::from_secs(30),
-        tokio::process::Command::new("grim")
-            .arg("-g")
-            .arg(format!(
-                "{},{} {}x{}",
-                rect.x, rect.y, rect.width, rect.height
-            ))
-            .arg("-")
-            .stdin(std::process::Stdio::null())
-            .stdout(std::process::Stdio::piped())
-            .stderr(std::process::Stdio::null())
-            .kill_on_drop(true)
-            .output(),
-    );
-    let grim = match cancel {
-        Some(token) => tokio::select! {
-            biased;
-            _ = token.cancelled() => return Err(RegionCaptureError::Cancelled),
-            res = grim_fut => res,
-        },
-        None => grim_fut.await,
-    }
-    .map_err(|_| RegionCaptureError::Failed("grim timed out".into()))?
-    .map_err(|e| {
-        RegionCaptureError::Failed(format!(
-            "grim not available ({e}). Install slurp and grim for region OCR — Omarchy ships both."
+    // `kill_on_drop(true)` + explicit kill+reap on cancel/timeout avoids
+    // orphaning `grim` and guarantees exit before shutdown drain unblocks.
+    let mut grim_child = tokio::process::Command::new("grim")
+        .arg("-g")
+        .arg(format!(
+            "{},{} {}x{}",
+            rect.x, rect.y, rect.width, rect.height
         ))
-    })?;
+        .arg("-")
+        .stdin(std::process::Stdio::null())
+        .stdout(std::process::Stdio::piped())
+        .stderr(std::process::Stdio::null())
+        .kill_on_drop(true)
+        .spawn()
+        .map_err(|e| {
+            RegionCaptureError::Failed(format!(
+                "grim not available ({e}). Install slurp and grim for region OCR — Omarchy ships both."
+            ))
+        })?;
+    let (grim_status, grim_stdout) = wait_for_stdout_child_cancellable(
+        &mut grim_child,
+        "grim",
+        std::time::Duration::from_secs(30),
+        cancel,
+    )
+    .await?;
 
     if cancel.is_some_and(CancellationToken::is_cancelled) {
         return Err(RegionCaptureError::Cancelled);
     }
 
-    if !grim.status.success() {
+    if !grim_status.success() {
         return Err(RegionCaptureError::Failed(format!(
             "grim exited with {}",
-            grim.status.code().unwrap_or(-1)
+            grim_status.code().unwrap_or(-1)
         )));
     }
-    if !is_png(&grim.stdout) {
+    if !is_png(&grim_stdout) {
         return Err(RegionCaptureError::Cancelled);
     }
-    tracing::debug!(bytes = grim.stdout.len(), "region captured (grim)");
-    Ok(grim.stdout)
+    tracing::debug!(bytes = grim_stdout.len(), "region captured (grim)");
+    Ok(grim_stdout)
 }
 
 // ---------------------------------------------------------------------------
@@ -604,6 +669,51 @@ const OVERLAY_SELECT_TIMEOUT: std::time::Duration = std::time::Duration::from_se
 /// has actually removed the overlay from the frame.
 #[cfg_attr(target_os = "macos", allow(dead_code))]
 const OVERLAY_HIDE_GRACE: std::time::Duration = std::time::Duration::from_millis(250);
+/// Maximum time to wait for Tauri's async `Window::destroy()` to clear
+/// `OVERLAY_WINDOW_LABEL` from the window registry before rebuilding or
+/// releasing the capture slot.
+#[cfg(not(target_os = "macos"))]
+const OVERLAY_DESTROY_WAIT: std::time::Duration = std::time::Duration::from_millis(500);
+/// Poll cadence while awaiting async overlay window removal.
+#[cfg(any(not(target_os = "macos"), test))]
+const OVERLAY_DESTROY_POLL_INTERVAL: std::time::Duration = std::time::Duration::from_millis(10);
+
+/// Poll `is_gone` at [`OVERLAY_DESTROY_POLL_INTERVAL`] until it returns `true`
+/// or `timeout` elapses.
+#[cfg(any(not(target_os = "macos"), test))]
+async fn wait_until_gone(mut is_gone: impl FnMut() -> bool, timeout: std::time::Duration) -> bool {
+    if is_gone() {
+        return true;
+    }
+    let deadline = tokio::time::Instant::now() + timeout;
+    loop {
+        let now = tokio::time::Instant::now();
+        if now >= deadline {
+            return is_gone();
+        }
+        let step = (deadline - now).min(OVERLAY_DESTROY_POLL_INTERVAL);
+        tokio::time::sleep(step).await;
+        if is_gone() {
+            return true;
+        }
+    }
+}
+
+/// Wait briefly for `window.destroy()` (which dispatches `WindowMessage::Destroy`
+/// asynchronously to the main thread) to remove `label` from Tauri's window
+/// registry so a subsequent synchronous `WebviewWindowBuilder::build()` does
+/// not fail with `WindowLabelAlreadyExists`.
+#[cfg(not(target_os = "macos"))]
+async fn wait_for_window_gone(app: &tauri::AppHandle, label: &str, timeout: std::time::Duration) {
+    use tauri::Manager;
+    let gone = wait_until_gone(|| app.get_webview_window(label).is_none(), timeout).await;
+    if !gone {
+        tracing::debug!(
+            timeout_ms = u64::try_from(timeout.as_millis()).unwrap_or(u64::MAX),
+            "overlay window label still registered after destroy wait"
+        );
+    }
+}
 
 /// RAII cleanup guard ensuring the fullscreen `always_on_top` selection
 /// overlay window is destroyed on every exit path (normal completion,
@@ -684,9 +794,16 @@ async fn capture_overlay_x11_windows(
     selection.install(tx);
 
     // Destroy any stale overlay window left by an earlier abnormal teardown
-    // so `.build()` never fails with a duplicate-label error.
+    // and wait for Tauri's async `WindowMessage::Destroy` to clear the label
+    // so `.build()` never fails with `WindowLabelAlreadyExists`.
     if let Some(stale) = app.get_webview_window(OVERLAY_WINDOW_LABEL) {
         let _ = stale.destroy();
+        wait_for_window_gone(app, OVERLAY_WINDOW_LABEL, OVERLAY_DESTROY_WAIT).await;
+    }
+
+    if cancel.is_some_and(CancellationToken::is_cancelled) {
+        selection.clear();
+        return Err(RegionCaptureError::Cancelled);
     }
 
     let window = match tauri::WebviewWindowBuilder::new(
@@ -719,6 +836,15 @@ async fn capture_overlay_x11_windows(
     // Guard the overlay window immediately after creation so every early
     // return, timeout, error, or future drop destroys it cleanly.
     let window_guard = OverlayWindowGuard::new(window, destroy_overlay_window);
+
+    // If shutdown cancelled while `.build()` ran on the main thread, tear the
+    // still-hidden overlay down before positioning, showing, or stealing focus.
+    if cancel.is_some_and(CancellationToken::is_cancelled) {
+        selection.clear();
+        window_guard.destroy_now();
+        wait_for_window_gone(app, OVERLAY_WINDOW_LABEL, OVERLAY_DESTROY_WAIT).await;
+        return Err(RegionCaptureError::Cancelled);
+    }
 
     // Frameless window covering the whole virtual desktop.
     let _ = window_guard
@@ -763,6 +889,7 @@ async fn capture_overlay_x11_windows(
     let _ = window_guard.get().hide();
     if css_rect.is_none() || cancel.is_some_and(CancellationToken::is_cancelled) {
         window_guard.destroy_now();
+        wait_for_window_gone(app, OVERLAY_WINDOW_LABEL, OVERLAY_DESTROY_WAIT).await;
         return Err(RegionCaptureError::Cancelled);
     }
     let css_rect = css_rect.expect("checked is_none above");
@@ -772,6 +899,7 @@ async fn capture_overlay_x11_windows(
             biased;
             _ = token.cancelled() => {
                 window_guard.destroy_now();
+                wait_for_window_gone(app, OVERLAY_WINDOW_LABEL, OVERLAY_DESTROY_WAIT).await;
                 return Err(RegionCaptureError::Cancelled);
             }
             _ = tokio::time::sleep(OVERLAY_HIDE_GRACE) => {}
@@ -804,6 +932,7 @@ async fn capture_overlay_x11_windows(
             biased;
             _ = token.cancelled() => {
                 window_guard.destroy_now();
+                wait_for_window_gone(app, OVERLAY_WINDOW_LABEL, OVERLAY_DESTROY_WAIT).await;
                 return Err(RegionCaptureError::Cancelled);
             }
             res = capture_fut => res,
@@ -813,6 +942,7 @@ async fn capture_overlay_x11_windows(
     .map_err(|e| RegionCaptureError::Failed(format!("capture task failed: {e}")))
     .and_then(|inner| inner);
     window_guard.destroy_now();
+    wait_for_window_gone(app, OVERLAY_WINDOW_LABEL, OVERLAY_DESTROY_WAIT).await;
     if cancel.is_some_and(CancellationToken::is_cancelled) {
         return Err(RegionCaptureError::Cancelled);
     }
@@ -1355,6 +1485,146 @@ mod tests {
         );
     }
 
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn stdout_capture_child_reads_large_output_without_pipe_deadlock() {
+        // Emit >128 KiB (larger than the typical 64 KiB OS pipe buffer) so a
+        // sequential `wait()`-then-read implementation would deadlock.
+        let mut child = tokio::process::Command::new("/bin/sh")
+            .arg("-c")
+            .arg("dd if=/dev/zero bs=1024 count=256 2>/dev/null")
+            .stdin(std::process::Stdio::null())
+            .stdout(std::process::Stdio::piped())
+            .stderr(std::process::Stdio::null())
+            .kill_on_drop(true)
+            .spawn()
+            .expect("spawn test child");
+
+        let (status, bytes) = wait_for_stdout_child_cancellable(
+            &mut child,
+            "grim",
+            std::time::Duration::from_secs(10),
+            None,
+        )
+        .await
+        .expect("large stdout read must succeed without deadlock");
+        assert!(status.success());
+        assert_eq!(bytes.len(), 256 * 1024);
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn stdout_capture_child_kills_and_reaps_on_cancel_and_timeout() {
+        let tmp = tempfile::tempdir().unwrap();
+
+        // 1. Cancel path: child must be killed+reaped before returning, never
+        //    executing its post-sleep marker write.
+        let cancel_marker = tmp.path().join("slurp-late-after-cancel");
+        let mut cancel_child = tokio::process::Command::new("/bin/sh")
+            .arg("-c")
+            .arg("sleep 0.4; printf 'LATE' > \"$1\"")
+            .arg("--")
+            .arg(&cancel_marker)
+            .stdin(std::process::Stdio::null())
+            .stdout(std::process::Stdio::piped())
+            .stderr(std::process::Stdio::null())
+            .kill_on_drop(true)
+            .spawn()
+            .expect("spawn cancel child");
+
+        let token = CancellationToken::new();
+        let trigger = token.clone();
+        tokio::spawn(async move {
+            tokio::time::sleep(std::time::Duration::from_millis(40)).await;
+            trigger.cancel();
+        });
+
+        let err = wait_for_stdout_child_cancellable(
+            &mut cancel_child,
+            "slurp",
+            std::time::Duration::from_secs(10),
+            Some(&token),
+        )
+        .await
+        .expect_err("must cancel");
+        assert_eq!(err, RegionCaptureError::Cancelled);
+        // Process must already be reaped when `wait_for_stdout_child_cancellable` returns.
+        assert!(
+            cancel_child.id().is_none(),
+            "cancelled capture child must be reaped before returning"
+        );
+
+        // 2. Timeout path: child must be killed+reaped before returning.
+        let timeout_marker = tmp.path().join("grim-late-after-timeout");
+        let mut timeout_child = tokio::process::Command::new("/bin/sh")
+            .arg("-c")
+            .arg("sleep 0.4; printf 'LATE' > \"$1\"")
+            .arg("--")
+            .arg(&timeout_marker)
+            .stdin(std::process::Stdio::null())
+            .stdout(std::process::Stdio::piped())
+            .stderr(std::process::Stdio::null())
+            .kill_on_drop(true)
+            .spawn()
+            .expect("spawn timeout child");
+
+        let err = wait_for_stdout_child_cancellable(
+            &mut timeout_child,
+            "grim",
+            std::time::Duration::from_millis(50),
+            None,
+        )
+        .await
+        .expect_err("must time out");
+        assert_eq!(err, RegionCaptureError::Failed("grim timed out".into()));
+        assert!(
+            timeout_child.id().is_none(),
+            "timed-out capture child must be reaped before returning"
+        );
+
+        tokio::time::sleep(std::time::Duration::from_millis(450)).await;
+        assert!(
+            !cancel_marker.exists(),
+            "killed+reaped cancelled child must never execute late side effects"
+        );
+        assert!(
+            !timeout_marker.exists(),
+            "killed+reaped timed-out child must never execute late side effects"
+        );
+    }
+
+    #[tokio::test]
+    async fn wait_until_gone_polls_until_removed_and_is_bounded() {
+        use std::sync::Arc;
+        use std::sync::atomic::{AtomicBool, Ordering};
+
+        // Already gone -> returns immediately.
+        assert!(wait_until_gone(|| true, std::time::Duration::from_millis(200)).await);
+
+        // Flips to gone after a short async delay -> returns true promptly.
+        let present = Arc::new(AtomicBool::new(true));
+        let present_task = Arc::clone(&present);
+        tokio::spawn(async move {
+            tokio::time::sleep(std::time::Duration::from_millis(35)).await;
+            present_task.store(false, Ordering::SeqCst);
+        });
+        assert!(
+            wait_until_gone(
+                || !present.load(Ordering::SeqCst),
+                std::time::Duration::from_millis(500)
+            )
+            .await
+        );
+
+        // Never removed -> returns false within timeout budget.
+        let started = std::time::Instant::now();
+        assert!(!wait_until_gone(|| false, std::time::Duration::from_millis(45)).await);
+        assert!(
+            started.elapsed() < std::time::Duration::from_millis(300),
+            "wait_until_gone must respect its timeout budget"
+        );
+    }
+
     #[test]
     fn screen_capture_subprocess_and_overlay_hardening_pins() {
         let src = include_str!("screen_capture.rs");
@@ -1364,8 +1634,27 @@ mod tests {
             code.matches(".kill_on_drop(true)").count() >= 3,
             "screencapture, slurp, and grim must all set .kill_on_drop(true)"
         );
+        // Wayland capture must spawn + explicitly kill+reap via
+        // `wait_for_stdout_child_cancellable`, never fire-and-forget `.output()`.
+        let wayland = code
+            .split("async fn capture_linux_wayland(")
+            .nth(1)
+            .and_then(|rest| rest.split("pub struct OverlayCssRect").next())
+            .expect("capture_linux_wayland present");
+        assert!(
+            wayland
+                .matches("wait_for_stdout_child_cancellable(")
+                .count()
+                >= 2,
+            "both slurp and grim must use wait_for_stdout_child_cancellable for explicit kill+reap"
+        );
+        assert!(
+            !wayland.contains(".output()"),
+            "capture_linux_wayland must not drop Command::output() futures without reaping"
+        );
         // X11/Windows overlay must offload monitor_union, pre-clean stale
-        // overlays, and guard the window with OverlayWindowGuard.
+        // overlays with destroy-wait, guard the window with OverlayWindowGuard,
+        // and check cancellation before showing/focusing.
         let overlay = code
             .split("async fn capture_overlay_x11_windows(")
             .nth(1)
@@ -1373,5 +1662,20 @@ mod tests {
         assert!(overlay.contains("spawn_blocking(monitor_union)"));
         assert!(overlay.contains("get_webview_window(OVERLAY_WINDOW_LABEL)"));
         assert!(overlay.contains("OverlayWindowGuard::new("));
+        let guard_pos = overlay
+            .find("OverlayWindowGuard::new(")
+            .expect("window_guard present");
+        let show_pos = overlay.find(".show()").expect("overlay show present");
+        let post_build_cancel = &overlay[guard_pos..show_pos];
+        assert!(
+            post_build_cancel.contains("CancellationToken::is_cancelled")
+                && post_build_cancel.contains("window_guard.destroy_now()")
+                && post_build_cancel.contains("wait_for_window_gone("),
+            "overlay must check cancel and tear down BEFORE showing/focusing"
+        );
+        assert!(
+            overlay.matches("wait_for_window_gone(").count() >= 5,
+            "stale cleanup and teardown paths must await overlay label removal"
+        );
     }
 }

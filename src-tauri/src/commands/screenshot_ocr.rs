@@ -976,7 +976,9 @@ mod tests {
         let temp_png_task = temp_png.clone();
 
         // Hold `slot` across an async task that performs cleanup on cancel
-        // before dropping `slot`.
+        // before dropping `slot`. Assert immediately when `cancel_and_drain`
+        // returns — BEFORE `worker` finishes — so a broken drain that fails to
+        // wait on `done_rx` cannot pass vacuously.
         let tracker_for_drain = Arc::clone(&tracker);
         let worker = async move {
             cancel.cancelled().await;
@@ -984,32 +986,35 @@ mod tests {
             let _ = medical_security::file_crypto::shred_and_unlink(&temp_png_task);
             cleaned_up_task.store(true, Ordering::SeqCst);
             drop(slot);
+            tokio::task::yield_now().await;
         };
 
-        let (_, report) = tokio::join!(
-            worker,
-            tracker_for_drain.cancel_and_drain(Duration::from_secs(2)),
-        );
+        let drain = async {
+            let report = tracker_for_drain
+                .cancel_and_drain(Duration::from_secs(2))
+                .await;
+            assert_eq!(
+                report,
+                ScreenshotOcrShutdownReport {
+                    cancelled: true,
+                    drained: true,
+                }
+            );
+            assert!(
+                cleaned_up.load(Ordering::SeqCst),
+                "shutdown drain must wait until cleanup completes"
+            );
+            assert!(
+                !temp_png.exists(),
+                "temp PNG must be shredded and unlinked before drain completes"
+            );
+            assert!(
+                !tracker_for_drain.is_in_flight(),
+                "in-flight slot must be released after cancellation drain"
+            );
+        };
 
-        assert_eq!(
-            report,
-            ScreenshotOcrShutdownReport {
-                cancelled: true,
-                drained: true,
-            }
-        );
-        assert!(
-            cleaned_up.load(Ordering::SeqCst),
-            "shutdown drain must wait until cleanup completes"
-        );
-        assert!(
-            !temp_png.exists(),
-            "temp PNG must be shredded and unlinked before drain completes"
-        );
-        assert!(
-            !tracker.is_in_flight(),
-            "in-flight slot must be released after cancellation drain"
-        );
+        tokio::join!(worker, drain);
     }
 
     #[tokio::test]
