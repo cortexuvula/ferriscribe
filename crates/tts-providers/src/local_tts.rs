@@ -50,7 +50,8 @@ pub(crate) trait TtsBackend {
 #[cfg(feature = "local-tts")]
 mod inner {
     use std::panic::{AssertUnwindSafe, catch_unwind};
-    use std::sync::mpsc;
+    use std::sync::atomic::{AtomicBool, Ordering};
+    use std::sync::{Arc, mpsc};
     use std::time::Duration;
 
     use async_trait::async_trait;
@@ -398,13 +399,24 @@ mod inner {
         /// `get_mut()` in `Drop`.
         thread_exited: std::sync::Mutex<Option<mpsc::Receiver<()>>>,
         drop_timeout: Duration,
+        /// Terminal shutdown seal set by [`Self::stop_and_seal_blocking`].
+        /// Prevents any concurrent or already-queued `Speak` from starting
+        /// after exit stop has been requested.
+        sealed: Arc<AtomicBool>,
+        /// Set by [`Drop`] before closing `cmd_tx` so `tts_thread` breaks out
+        /// of the command loop immediately instead of draining buffered
+        /// `Speak`/`ListVoices` commands before running `backend.stop()`.
+        shutting_down: Arc<AtomicBool>,
     }
 
     impl Drop for LocalTtsProvider {
         fn drop(&mut self) {
-            // Close the command channel first so `tts_thread` wakes from
-            // `rx.recv()`, invokes `backend.stop()`, drops the backend, and
-            // closes `thread_exited`.
+            // Signal `tts_thread` to skip any buffered commands and jump
+            // straight to `backend.stop()` before closing the channel.
+            self.shutting_down.store(true, Ordering::SeqCst);
+            // Close the command channel so `tts_thread` wakes from `rx.recv()`,
+            // invokes `backend.stop()`, drops the backend, and closes
+            // `thread_exited`.
             drop(self.cmd_tx.take());
             if let Ok(slot) = self.thread_exited.get_mut()
                 && let Some(exited_rx) = slot.take()
@@ -423,6 +435,10 @@ mod inner {
 
     fn thread_died() -> AppError {
         AppError::tts_provider("Local TTS engine thread has exited")
+    }
+
+    fn shutting_down_error() -> AppError {
+        AppError::tts_provider("Local TTS is shutting down")
     }
 
     impl LocalTtsProvider {
@@ -484,15 +500,17 @@ mod inner {
                         cmd_tx: None,
                         thread_exited: std::sync::Mutex::new(None),
                         drop_timeout: DROP_SHUTDOWN_TIMEOUT,
+                        sealed: Arc::new(AtomicBool::new(false)),
+                        shutting_down: Arc::new(AtomicBool::new(false)),
                     }
                 }
             }
         }
 
         /// Best-effort synchronous stop with a bounded timeout, for synchronous
-        /// teardown hooks (such as Tauri's `RunEvent::Exit`) where `.await` is
-        /// unavailable. Never blocks indefinitely if the OS speech engine is
-        /// wedged.
+        /// teardown hooks where `.await` is unavailable. Leaves the provider
+        /// unsealed so recoverable shutdown refusals keep TTS usable. Never
+        /// blocks indefinitely if the OS speech engine is wedged.
         pub fn stop_blocking(&self, timeout: Duration) -> AppResult<()> {
             let tx = self.tx()?;
             let (done_tx, done_rx) = mpsc::sync_channel(1);
@@ -507,6 +525,15 @@ mod inner {
                 }
                 Err(mpsc::RecvTimeoutError::Disconnected) => Err(thread_died()),
             }
+        }
+
+        /// Terminal synchronous stop for application exit hooks (such as
+        /// Tauri's `RunEvent::Exit`): permanently seals this provider so no
+        /// concurrent or already-queued `Speak` command can start speech, then
+        /// runs a bounded synchronous `Stop` on the dedicated TTS thread.
+        pub fn stop_and_seal_blocking(&self, timeout: Duration) -> AppResult<()> {
+            self.sealed.store(true, Ordering::SeqCst);
+            self.stop_blocking(timeout)
         }
 
         fn spawn_with_init<B, F>(init: F) -> AppResult<Self>
@@ -525,6 +552,10 @@ mod inner {
             let (tx, rx) = mpsc::channel::<TtsCommand>();
             let (ready_tx, ready_rx) = mpsc::sync_channel::<Result<(), String>>(1);
             let (exited_tx, exited_rx) = mpsc::sync_channel::<()>(1);
+            let sealed = Arc::new(AtomicBool::new(false));
+            let shutting_down = Arc::new(AtomicBool::new(false));
+            let thread_sealed = Arc::clone(&sealed);
+            let thread_shutting_down = Arc::clone(&shutting_down);
 
             std::thread::Builder::new()
                 .name("local-tts".to_string())
@@ -536,7 +567,7 @@ mod inner {
                     match init() {
                         Ok(backend) => {
                             let _ = ready_tx.send(Ok(()));
-                            tts_thread(backend, rx);
+                            tts_thread(backend, rx, thread_sealed, thread_shutting_down);
                         }
                         Err(err) => {
                             let _ = ready_tx.send(Err(err));
@@ -554,6 +585,8 @@ mod inner {
                         cmd_tx: Some(tx),
                         thread_exited: std::sync::Mutex::new(Some(exited_rx)),
                         drop_timeout,
+                        sealed,
+                        shutting_down,
                     })
                 }
                 Ok(Err(e)) => Err(AppError::tts_provider(e)),
@@ -579,8 +612,16 @@ mod inner {
     /// against upstream `tts` panics such as `LanguageTag::parse(...).unwrap()`,
     /// so we never lose the thread or attempt a second macOS delegate class
     /// registration).
-    fn tts_thread<B: TtsBackend>(mut backend: B, rx: mpsc::Receiver<TtsCommand>) {
+    fn tts_thread<B: TtsBackend>(
+        mut backend: B,
+        rx: mpsc::Receiver<TtsCommand>,
+        sealed: Arc<AtomicBool>,
+        shutting_down: Arc<AtomicBool>,
+    ) {
         for cmd in rx {
+            if shutting_down.load(Ordering::SeqCst) {
+                break;
+            }
             match cmd {
                 TtsCommand::Speak {
                     text,
@@ -589,6 +630,10 @@ mod inner {
                     voice,
                     done,
                 } => {
+                    if sealed.load(Ordering::SeqCst) {
+                        let _ = done.send(Err(shutting_down_error()));
+                        continue;
+                    }
                     let res = catch_unwind(AssertUnwindSafe(|| {
                         speak_on_thread(&mut backend, &text, rate, volume, voice)
                     }))
@@ -600,6 +645,10 @@ mod inner {
                     let _ = done.send(res);
                 }
                 TtsCommand::ListVoices { done } => {
+                    if sealed.load(Ordering::SeqCst) {
+                        let _ = done.send(Err(shutting_down_error()));
+                        continue;
+                    }
                     let res = catch_unwind(AssertUnwindSafe(|| {
                         backend.list_voices().map_err(|e| {
                             AppError::tts_provider(format!("Failed to list voices: {e}"))
@@ -628,9 +677,11 @@ mod inner {
             }
         }
 
-        // Channel closed (`LocalTtsProvider` dropped): stop any active speech
-        // before dropping the backend so confidential patient audio never
-        // keeps playing after teardown.
+        // Channel closed or `shutting_down` signalled (`LocalTtsProvider`
+        // dropped; `rx` has already been dropped on loop exit so any skipped
+        // buffered commands fail cleanly): stop any active speech before
+        // dropping the backend so confidential patient audio never keeps
+        // playing after teardown.
         match catch_unwind(AssertUnwindSafe(|| backend.stop())) {
             Ok(Ok(())) => {}
             Ok(Err(e)) => {
@@ -721,6 +772,9 @@ mod inner {
         }
 
         async fn available_voices(&self) -> AppResult<Vec<VoiceInfo>> {
+            if self.sealed.load(Ordering::SeqCst) {
+                return Err(shutting_down_error());
+            }
             let tx = self.tx()?;
             let (done, done_rx) = oneshot::channel();
             tx.send(TtsCommand::ListVoices { done })
@@ -729,6 +783,9 @@ mod inner {
         }
 
         async fn synthesize(&self, text: &str, config: TtsConfig) -> AppResult<Vec<u8>> {
+            if self.sealed.load(Ordering::SeqCst) {
+                return Err(shutting_down_error());
+            }
             let tx = self.tx()?;
             let text_len = text.len();
             let (done, done_rx) = oneshot::channel();
@@ -762,8 +819,8 @@ mod inner {
     #[cfg(test)]
     mod tests {
         use super::*;
-        use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
-        use std::sync::{Arc, Mutex};
+        use std::sync::Mutex;
+        use std::sync::atomic::AtomicUsize;
         use std::time::Instant;
 
         struct MockBackend {
@@ -773,6 +830,9 @@ mod inner {
             stop_calls: Arc<AtomicUsize>,
             fail_set_voice: bool,
             panic_on_stop: bool,
+            on_list_voices_entered: Option<mpsc::SyncSender<()>>,
+            block_list_voices_until: Option<mpsc::Receiver<()>>,
+            on_stop_entered: Option<mpsc::SyncSender<()>>,
             block_stop_until: Option<mpsc::Receiver<()>>,
             last_voice: Option<String>,
             last_rate: Option<f32>,
@@ -787,6 +847,9 @@ mod inner {
                     stop_calls: Arc::new(AtomicUsize::new(0)),
                     fail_set_voice: false,
                     panic_on_stop: false,
+                    on_list_voices_entered: None,
+                    block_list_voices_until: None,
+                    on_stop_entered: None,
                     block_stop_until: None,
                     last_voice: None,
                     last_rate: None,
@@ -822,6 +885,12 @@ mod inner {
             }
             fn list_voices(&mut self) -> Result<Vec<VoiceInfo>, String> {
                 self.list_calls.fetch_add(1, Ordering::SeqCst);
+                if let Some(tx) = &self.on_list_voices_entered {
+                    let _ = tx.try_send(());
+                }
+                if let Some(rx) = &self.block_list_voices_until {
+                    let _ = rx.recv_timeout(Duration::from_secs(5));
+                }
                 Ok(self.voices.clone())
             }
             fn select_voice(&mut self, voice_id: &str) -> Result<(), String> {
@@ -841,6 +910,9 @@ mod inner {
             }
             fn stop(&mut self) -> Result<(), String> {
                 self.stop_calls.fetch_add(1, Ordering::SeqCst);
+                if let Some(tx) = &self.on_stop_entered {
+                    let _ = tx.try_send(());
+                }
                 if self.panic_on_stop {
                     panic!("simulated OS stop panic");
                 }
@@ -1120,8 +1192,10 @@ mod inner {
 
         #[test]
         fn dropping_provider_is_bounded_when_backend_stop_hangs() {
+            let (entered_stop_tx, entered_stop_rx) = mpsc::sync_channel(1);
             let (release_tx, release_rx) = mpsc::channel();
             let mut mock = MockBackend::new(sample_voices());
+            mock.on_stop_entered = Some(entered_stop_tx);
             mock.block_stop_until = Some(release_rx);
             let stop_calls = Arc::clone(&mock.stop_calls);
             let provider = LocalTtsProvider::spawn_with_init_timeout(
@@ -1134,12 +1208,204 @@ mod inner {
             drop(provider);
             let elapsed = start.elapsed();
 
-            assert_eq!(stop_calls.load(Ordering::SeqCst), 1);
             assert!(
                 elapsed < Duration::from_secs(1),
                 "Drop must be bounded when backend stop hangs (took {elapsed:?})"
             );
+            assert!(
+                entered_stop_rx.recv_timeout(Duration::from_secs(2)).is_ok(),
+                "tts_thread must invoke backend.stop() during teardown"
+            );
+            assert_eq!(stop_calls.load(Ordering::SeqCst), 1);
             let _ = release_tx.send(());
+        }
+
+        #[test]
+        fn dropping_provider_skips_buffered_speak_and_still_stops_backend() {
+            let (entered_list_tx, entered_list_rx) = mpsc::sync_channel(1);
+            let (release_list_tx, release_list_rx) = mpsc::channel();
+            let mut mock = MockBackend::new(sample_voices());
+            mock.on_list_voices_entered = Some(entered_list_tx);
+            mock.block_list_voices_until = Some(release_list_rx);
+            let speak_calls = Arc::clone(&mock.speak_calls);
+            let stop_calls = Arc::clone(&mock.stop_calls);
+            let provider = LocalTtsProvider::from_backend(mock).unwrap();
+
+            // Occupy `tts_thread` in `list_voices` so the following `Speak` is
+            // guaranteed to sit buffered in `rx` when `Drop` executes.
+            let (list_done_tx, _list_done_rx) = oneshot::channel();
+            provider
+                .tx()
+                .unwrap()
+                .send(TtsCommand::ListVoices { done: list_done_tx })
+                .unwrap();
+            assert!(
+                entered_list_rx.recv_timeout(Duration::from_secs(2)).is_ok(),
+                "tts_thread must enter list_voices"
+            );
+
+            let (speak_done_tx, mut speak_done_rx) = oneshot::channel();
+            provider
+                .tx()
+                .unwrap()
+                .send(TtsCommand::Speak {
+                    text: "Buffered PHI that must never play on drop".to_string(),
+                    rate: 1.0,
+                    volume: 1.0,
+                    voice: Some("voice-en".to_string()),
+                    done: speak_done_tx,
+                })
+                .unwrap();
+
+            let shutting_down = Arc::clone(&provider.shutting_down);
+            let drop_handle = std::thread::spawn(move || drop(provider));
+
+            let deadline = Instant::now() + Duration::from_secs(2);
+            while !shutting_down.load(Ordering::SeqCst) {
+                assert!(
+                    Instant::now() < deadline,
+                    "Drop must set shutting_down promptly"
+                );
+                std::thread::sleep(Duration::from_millis(1));
+            }
+
+            let _ = release_list_tx.send(());
+            drop_handle.join().expect("Drop completed");
+
+            assert_eq!(
+                speak_calls.load(Ordering::SeqCst),
+                0,
+                "buffered Speak must be skipped when LocalTtsProvider drops"
+            );
+            assert_eq!(
+                stop_calls.load(Ordering::SeqCst),
+                1,
+                "backend.stop() must still run on drop after skipping buffered commands"
+            );
+            assert!(
+                speak_done_rx.try_recv().is_err(),
+                "skipped buffered Speak must not send Ok(())"
+            );
+        }
+
+        #[tokio::test]
+        async fn stop_and_stop_blocking_leave_provider_unsealed_for_recoverable_shutdown() {
+            let mock = MockBackend::new(sample_voices());
+            let speak_calls = Arc::clone(&mock.speak_calls);
+            let stop_calls = Arc::clone(&mock.stop_calls);
+            let provider = LocalTtsProvider::from_backend(mock).unwrap();
+
+            provider.stop().await.expect("async stop succeeds");
+            provider
+                .stop_blocking(Duration::from_secs(1))
+                .expect("stop_blocking succeeds");
+            assert_eq!(stop_calls.load(Ordering::SeqCst), 2);
+
+            provider
+                .synthesize(
+                    "Usable after recoverable stop",
+                    TtsConfig {
+                        voice: Some("voice-en".into()),
+                        ..TtsConfig::default()
+                    },
+                )
+                .await
+                .expect("unsealed provider remains usable after stop/stop_blocking");
+            assert_eq!(speak_calls.load(Ordering::SeqCst), 1);
+        }
+
+        #[tokio::test]
+        async fn stop_and_seal_blocking_rejects_queued_and_subsequent_speak_and_stops_backend() {
+            let (entered_list_tx, entered_list_rx) = mpsc::sync_channel(1);
+            let (release_list_tx, release_list_rx) = mpsc::channel();
+            let mut mock = MockBackend::new(sample_voices());
+            mock.on_list_voices_entered = Some(entered_list_tx);
+            mock.block_list_voices_until = Some(release_list_rx);
+            let speak_calls = Arc::clone(&mock.speak_calls);
+            let stop_calls = Arc::clone(&mock.stop_calls);
+            let provider = Arc::new(LocalTtsProvider::from_backend(mock).unwrap());
+
+            // 1. Hold `tts_thread` inside `list_voices` and enqueue a racing
+            //    `Speak` command ahead of `stop_and_seal_blocking`.
+            let (list_done_tx, _list_done_rx) = oneshot::channel();
+            provider
+                .tx()
+                .unwrap()
+                .send(TtsCommand::ListVoices { done: list_done_tx })
+                .unwrap();
+            assert!(
+                entered_list_rx.recv_timeout(Duration::from_secs(2)).is_ok(),
+                "tts_thread must enter list_voices"
+            );
+
+            let (queued_speak_tx, queued_speak_rx) = oneshot::channel();
+            provider
+                .tx()
+                .unwrap()
+                .send(TtsCommand::Speak {
+                    text: "Racing PHI queued before exit".to_string(),
+                    rate: 1.0,
+                    volume: 1.0,
+                    voice: Some("voice-en".to_string()),
+                    done: queued_speak_tx,
+                })
+                .unwrap();
+
+            // 2. Call `stop_and_seal_blocking` from another thread (mirrors
+            //    `RunEvent::Exit` on the main thread) and release `list_voices`
+            //    once `sealed` is set.
+            let seal_provider = Arc::clone(&provider);
+            let seal_handle = std::thread::spawn(move || {
+                seal_provider.stop_and_seal_blocking(Duration::from_secs(2))
+            });
+
+            let deadline = Instant::now() + Duration::from_secs(2);
+            while !provider.sealed.load(Ordering::SeqCst) {
+                assert!(
+                    Instant::now() < deadline,
+                    "stop_and_seal_blocking must set sealed immediately"
+                );
+                std::thread::sleep(Duration::from_millis(1));
+            }
+            let _ = release_list_tx.send(());
+
+            seal_handle
+                .join()
+                .expect("seal thread joined")
+                .expect("stop_and_seal_blocking succeeds");
+
+            let queued_err = queued_speak_rx
+                .await
+                .expect("queued Speak receives rejection")
+                .expect_err("queued Speak must be rejected once sealed");
+            assert!(
+                queued_err.to_string().contains("shutting down"),
+                "got: {queued_err}"
+            );
+            assert_eq!(
+                speak_calls.load(Ordering::SeqCst),
+                0,
+                "queued Speak must never reach backend.speak() once sealed"
+            );
+            assert_eq!(stop_calls.load(Ordering::SeqCst), 1);
+
+            // 3. Subsequent `synthesize()` fails immediately without reaching
+            //    the backend.
+            let late_err = provider
+                .synthesize(
+                    "Late PHI after exit seal",
+                    TtsConfig {
+                        voice: Some("voice-en".into()),
+                        ..TtsConfig::default()
+                    },
+                )
+                .await
+                .expect_err("synthesize after stop_and_seal_blocking must error");
+            assert!(
+                late_err.to_string().contains("shutting down"),
+                "got: {late_err}"
+            );
+            assert_eq!(speak_calls.load(Ordering::SeqCst), 0);
         }
 
         #[test]
@@ -1354,6 +1620,14 @@ impl LocalTtsProvider {
     ) -> medical_core::error::AppResult<()> {
         Ok(())
     }
+
+    /// Terminal synchronous stop and seal (no-op when `local-tts` is disabled).
+    pub fn stop_and_seal_blocking(
+        &self,
+        _timeout: std::time::Duration,
+    ) -> medical_core::error::AppResult<()> {
+        Ok(())
+    }
 }
 
 #[cfg(not(feature = "local-tts"))]
@@ -1425,5 +1699,15 @@ mod stub_tests {
             "got: {speak_err}"
         );
         assert!(provider.stop().await.is_ok());
+        assert!(
+            provider
+                .stop_blocking(std::time::Duration::from_millis(50))
+                .is_ok()
+        );
+        assert!(
+            provider
+                .stop_and_seal_blocking(std::time::Duration::from_millis(50))
+                .is_ok()
+        );
     }
 }

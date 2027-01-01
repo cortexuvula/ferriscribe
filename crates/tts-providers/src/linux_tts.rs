@@ -777,19 +777,42 @@ impl<R: CommandRunner> TtsBackend for LinuxCliTtsBackend<R> {
     }
 
     fn stop(&mut self) -> Result<(), String> {
+        let had_active_children = !self.active_children.is_empty();
         self.kill_active_children();
-        self.spoke_since_stop = false;
-        if self.engine == LinuxTtsEngine::SpdSay {
-            self.runner.run_null("spd-say", &["-C"])?;
+        match self.engine {
+            LinuxTtsEngine::SpdSay => {
+                if !self.spoke_since_stop && !had_active_children {
+                    return Ok(());
+                }
+                match self.runner.run_null("spd-say", &["-C"]) {
+                    Ok(true) => {
+                        self.spoke_since_stop = false;
+                        Ok(())
+                    }
+                    Ok(false) => {
+                        // Keep `spoke_since_stop = true` so `Drop` retries
+                        // cancelling any queued `speech-dispatcher` utterance.
+                        self.spoke_since_stop = true;
+                        Err("spd-say -C exited with non-zero status".to_string())
+                    }
+                    Err(e) => {
+                        self.spoke_since_stop = true;
+                        Err(e)
+                    }
+                }
+            }
+            LinuxTtsEngine::EspeakNg | LinuxTtsEngine::Espeak => {
+                self.spoke_since_stop = false;
+                Ok(())
+            }
         }
-        Ok(())
     }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
-    use std::collections::HashMap;
+    use std::collections::{HashMap, VecDeque};
     use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
     use std::sync::{Arc, Mutex};
 
@@ -874,6 +897,7 @@ Chinese (Mandarin, latin as Pinyin) cmn-latn-pinyin            none
         captures: Arc<Mutex<HashMap<String, Result<CommandOutput, String>>>>,
         probe_calls: RecordedCalls,
         null_calls: RecordedCalls,
+        null_results: Arc<Mutex<VecDeque<Result<bool, String>>>>,
         spawns: Arc<Mutex<Vec<RecordedSpawn>>>,
         killed_count: Arc<AtomicUsize>,
         children_exit_immediately: Arc<AtomicBool>,
@@ -885,6 +909,13 @@ Chinese (Mandarin, latin as Pinyin) cmn-latn-pinyin            none
                 .lock()
                 .expect("captures lock")
                 .insert(program.to_string(), res);
+        }
+
+        fn push_null_result(&self, res: Result<bool, String>) {
+            self.null_results
+                .lock()
+                .expect("null_results lock")
+                .push_back(res);
         }
 
         fn ok_output(stdout: &str) -> Result<CommandOutput, String> {
@@ -914,7 +945,11 @@ Chinese (Mandarin, latin as Pinyin) cmn-latn-pinyin            none
                 program.to_string(),
                 args.iter().map(|s| (*s).to_string()).collect(),
             ));
-            Ok(true)
+            self.null_results
+                .lock()
+                .expect("null_results")
+                .pop_front()
+                .unwrap_or(Ok(true))
         }
 
         fn spawn_with_stdin(
@@ -1325,6 +1360,73 @@ Chinese (Mandarin, latin as Pinyin) cmn-latn-pinyin            none
     }
 
     #[test]
+    fn spd_say_stop_skips_when_idle_or_already_stopped_and_retries_on_failure() {
+        // 1. Stopping an idle backend must NOT fire `spd-say -C`.
+        let idle_runner = MockRunner::default();
+        idle_runner.set_capture("spd-say", MockRunner::ok_output(REALISTIC_SPD_SAY_VOICES));
+        {
+            let mut backend = LinuxCliTtsBackend::probe_with_runner(idle_runner.clone()).unwrap();
+            backend.stop().expect("idle stop is a clean no-op");
+            assert!(
+                idle_runner.null_calls.lock().unwrap().is_empty(),
+                "idle stop must not invoke spd-say -C"
+            );
+        }
+        assert!(idle_runner.null_calls.lock().unwrap().is_empty());
+
+        // 2. Non-zero exit (`Ok(false)`) from `spd-say -C` must return Err and
+        //    keep `spoke_since_stop = true` so Drop retries `spd-say -C`.
+        let nonzero_runner = MockRunner::default();
+        nonzero_runner.set_capture("spd-say", MockRunner::ok_output(REALISTIC_SPD_SAY_VOICES));
+        nonzero_runner.push_null_result(Ok(false));
+        nonzero_runner.push_null_result(Ok(true));
+        {
+            let mut backend =
+                LinuxCliTtsBackend::probe_with_runner(nonzero_runner.clone()).unwrap();
+            backend.select_voice("English (America)").unwrap();
+            backend.speak("hello", false).unwrap();
+            let err = backend
+                .stop()
+                .expect_err("non-zero spd-say -C exit must error");
+            assert!(err.contains("non-zero"), "got: {err}");
+            assert!(
+                backend.spoke_since_stop,
+                "failed stop must preserve spoke_since_stop for Drop retry"
+            );
+        }
+        assert_eq!(
+            nonzero_runner.null_calls.lock().unwrap().len(),
+            2,
+            "Drop must retry spd-say -C after a non-zero exit"
+        );
+
+        // 3. Runner `Err(...)` (e.g. timeout) must return Err and preserve
+        //    `spoke_since_stop = true` so Drop retries `spd-say -C`.
+        let err_runner = MockRunner::default();
+        err_runner.set_capture("spd-say", MockRunner::ok_output(REALISTIC_SPD_SAY_VOICES));
+        err_runner.push_null_result(Err("spd-say: command timed out".to_string()));
+        err_runner.push_null_result(Ok(true));
+        {
+            let mut backend = LinuxCliTtsBackend::probe_with_runner(err_runner.clone()).unwrap();
+            backend.select_voice("English (America)").unwrap();
+            backend.speak("hello", false).unwrap();
+            let err = backend
+                .stop()
+                .expect_err("timed-out spd-say -C must propagate Err");
+            assert!(err.contains("timed out"), "got: {err}");
+            assert!(
+                backend.spoke_since_stop,
+                "errored stop must preserve spoke_since_stop for Drop retry"
+            );
+        }
+        assert_eq!(
+            err_runner.null_calls.lock().unwrap().len(),
+            2,
+            "Drop must retry spd-say -C after a runner Err"
+        );
+    }
+
+    #[test]
     fn list_voices_refreshes_newly_installed_and_removed_voices_without_restart() {
         let initial_voices = "\
 Pty Language       Age/Gender VoiceName          File                 Other Languages
@@ -1426,6 +1528,78 @@ Pty Language       Age/Gender VoiceName          File                 Other Lang
             spd_runner.null_calls.lock().unwrap().as_slice(),
             &[("spd-say".to_string(), vec!["-C".to_string()])],
             "dropping LocalTtsProvider must cancel spd-say speech in speech-dispatcher"
+        );
+    }
+
+    #[cfg(feature = "local-tts")]
+    #[tokio::test]
+    async fn local_tts_provider_spd_say_idle_and_already_stopped_drop_and_failed_stop_retry() {
+        use crate::local_tts::LocalTtsProvider;
+        use medical_core::traits::TtsProvider;
+        use medical_core::types::tts::TtsConfig;
+
+        // 1. Dropping an idle spd-say LocalTtsProvider must NOT invoke `spd-say -C`.
+        let idle_runner = MockRunner::default();
+        idle_runner.set_capture("spd-say", MockRunner::ok_output(REALISTIC_SPD_SAY_VOICES));
+        let idle_backend = LinuxCliTtsBackend::probe_with_runner(idle_runner.clone()).unwrap();
+        let idle_provider = LocalTtsProvider::from_backend(idle_backend).unwrap();
+        drop(idle_provider);
+        assert!(
+            idle_runner.null_calls.lock().unwrap().is_empty(),
+            "dropping idle spd-say LocalTtsProvider must not fire spd-say -C"
+        );
+
+        // 2. Dropping an already-stopped spd-say LocalTtsProvider must NOT fire a second `-C`.
+        let stopped_runner = MockRunner::default();
+        stopped_runner.set_capture("spd-say", MockRunner::ok_output(REALISTIC_SPD_SAY_VOICES));
+        let stopped_backend =
+            LinuxCliTtsBackend::probe_with_runner(stopped_runner.clone()).unwrap();
+        let stopped_provider = LocalTtsProvider::from_backend(stopped_backend).unwrap();
+        stopped_provider
+            .synthesize(
+                "Confidential text",
+                TtsConfig {
+                    voice: Some("English (America)".into()),
+                    ..TtsConfig::default()
+                },
+            )
+            .await
+            .expect("spd-say synthesize");
+        stopped_provider.stop().await.expect("explicit stop");
+        drop(stopped_provider);
+        assert_eq!(
+            stopped_runner.null_calls.lock().unwrap().len(),
+            1,
+            "dropping already-stopped spd-say LocalTtsProvider must not fire a redundant second spd-say -C"
+        );
+
+        // 3. A failed stop (non-zero exit) preserves `spoke_since_stop = true` so
+        //    dropping LocalTtsProvider retries `spd-say -C`.
+        let retry_runner = MockRunner::default();
+        retry_runner.set_capture("spd-say", MockRunner::ok_output(REALISTIC_SPD_SAY_VOICES));
+        retry_runner.push_null_result(Ok(false));
+        retry_runner.push_null_result(Ok(true));
+        let retry_backend = LinuxCliTtsBackend::probe_with_runner(retry_runner.clone()).unwrap();
+        let retry_provider = LocalTtsProvider::from_backend(retry_backend).unwrap();
+        retry_provider
+            .synthesize(
+                "Confidential text",
+                TtsConfig {
+                    voice: Some("English (America)".into()),
+                    ..TtsConfig::default()
+                },
+            )
+            .await
+            .expect("spd-say synthesize");
+        assert!(
+            retry_provider.stop().await.is_err(),
+            "non-zero spd-say -C must surface error from LocalTtsProvider::stop()"
+        );
+        drop(retry_provider);
+        assert_eq!(
+            retry_runner.null_calls.lock().unwrap().len(),
+            2,
+            "dropping LocalTtsProvider must retry spd-say -C after failed stop"
         );
     }
 
