@@ -489,11 +489,32 @@ fn validated_normal_components(rel_path: &Path) -> Result<Vec<&OsStr>, SafeReadE
     Ok(normals)
 }
 
+/// Returns `true` if `meta` (from `std::fs::symlink_metadata`) refers to a
+/// symlink or, on Windows, any NTFS reparse point (including directory
+/// junctions / `IO_REPARSE_TAG_MOUNT_POINT`, for which `FileType::is_symlink()`
+/// returns `false`).
+fn is_symlink_or_reparse_point(meta: &std::fs::Metadata) -> bool {
+    if meta.file_type().is_symlink() {
+        return true;
+    }
+    #[cfg(windows)]
+    {
+        use std::os::windows::fs::MetadataExt;
+        // Win32 `FILE_ATTRIBUTE_REPARSE_POINT` (0x0400) — catches NTFS
+        // directory junctions and mount points alongside symlinks.
+        const FILE_ATTRIBUTE_REPARSE_POINT: u32 = 0x0400;
+        if (meta.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT) != 0 {
+            return true;
+        }
+    }
+    false
+}
+
 /// Walk every intermediate directory component and the final leaf under
 /// `canonical_pack_dir` using `symlink_metadata`, verifying that:
-/// - no intermediate directory component is a symlink,
+/// - no intermediate directory component is a symlink (or Windows reparse point),
 /// - every intermediate directory resolves inside `canonical_pack_dir`,
-/// - the final leaf is a regular file (never a symlink), and
+/// - the final leaf is a regular file (never a symlink or reparse point), and
 /// - the leaf's canonical path stays strictly inside `canonical_pack_dir`.
 fn verify_components_and_containment(
     canonical_pack_dir: &Path,
@@ -513,7 +534,7 @@ fn verify_components_and_containment(
             }
             Err(e) => return Err(SafeReadError::Io(e.kind())),
         };
-        if meta.file_type().is_symlink() {
+        if is_symlink_or_reparse_point(&meta) {
             return Err(SafeReadError::Symlink {
                 detail: format!("{label} traverses a symlinked directory"),
             });
@@ -543,7 +564,7 @@ fn verify_components_and_containment(
         }
         Err(e) => return Err(SafeReadError::Io(e.kind())),
     };
-    if leaf_meta.file_type().is_symlink() {
+    if is_symlink_or_reparse_point(&leaf_meta) {
         return Err(SafeReadError::Symlink {
             detail: format!("{label} must not be a symlink"),
         });
@@ -594,7 +615,7 @@ fn read_pack_file_safe(
             return Err(SafeReadError::Missing);
         }
         Err(e) => {
-            if std::fs::symlink_metadata(&current).is_ok_and(|m| m.file_type().is_symlink()) {
+            if std::fs::symlink_metadata(&current).is_ok_and(|m| is_symlink_or_reparse_point(&m)) {
                 return Err(SafeReadError::Symlink {
                     detail: format!("{label} must not be a symlink"),
                 });
@@ -967,7 +988,7 @@ pub fn discover_packs(user_packs_dir: Option<&Path>) -> (Vec<LoadedPack>, Vec<Pa
             return (packs, errors);
         }
     };
-    if user_dir_meta.file_type().is_symlink() {
+    if is_symlink_or_reparse_point(&user_dir_meta) {
         tracing::warn!("user packs directory is a symlink; refusing to load user packs");
         errors.push(PackError::UserDirRead {
             detail: "user packs directory must not be a symlink".to_string(),
@@ -1053,7 +1074,7 @@ pub fn discover_packs(user_packs_dir: Option<&Path>) -> (Vec<LoadedPack>, Vec<Pa
             }
         };
 
-        if entry_meta.file_type().is_symlink() {
+        if is_symlink_or_reparse_point(&entry_meta) {
             tracing::warn!(
                 pack_dir = %dir_name,
                 "rejecting symlinked entry in user packs directory"
@@ -1101,7 +1122,7 @@ pub fn discover_packs(user_packs_dir: Option<&Path>) -> (Vec<LoadedPack>, Vec<Pa
 
         // Re-verify the entry was not swapped to a symlink concurrently.
         match std::fs::symlink_metadata(&entry_path) {
-            Ok(m) if !m.file_type().is_symlink() && m.is_dir() => {}
+            Ok(m) if !is_symlink_or_reparse_point(&m) && m.is_dir() => {}
             _ => {
                 tracing::warn!(
                     pack_dir = %dir_name,
@@ -1205,14 +1226,24 @@ pub fn list_packs(user_packs_dir: Option<&Path>) -> Vec<SpecialtyPackInfo> {
     infos
 }
 
-/// Resolve the pack artifact body for `doc` under the selected specialty id.
+/// A resolved specialty prompt artifact together with its origin
+/// ([`PackSource::Bundled`] vs [`PackSource::User`]).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ResolvedPackArtifact {
+    pub body: String,
+    pub source: PackSource,
+}
+
+/// Resolve the pack artifact body AND source for `doc` under the selected
+/// specialty id.
 ///
-/// * `specialty` is `None`/empty or names no discovered pack → `Ok(None)`
+/// * `specialty` is `None`/empty or names no discovered pack → `None`
 ///   (the caller falls back to the Rust default prompt).
-/// * The pack exists but does not provide `doc` → `Ok(None)` (per-artifact
+/// * The pack exists but does not provide `doc` → `None` (per-artifact
 ///   fallback to the Rust default, never a partial output).
-/// * Otherwise → `Ok(Some(body))` — the caller MUST run it through
-///   [`assemble_pack_prompt`] before placeholder resolution.
+/// * Otherwise → `Some(ResolvedPackArtifact { body, source })` — the caller
+///   MUST run `body` through [`assemble_pack_prompt`] before placeholder
+///   resolution.
 ///
 /// Only the pack `id` is logged, never artifact content. A selected id that
 /// resolves to NO loadable pack (uninstalled or broken since it was chosen)
@@ -1220,11 +1251,11 @@ pub fn list_packs(user_packs_dir: Option<&Path>) -> Vec<SpecialtyPackInfo> {
 /// back to the built-in prompt with no trace. A pack that simply does not
 /// provide the requested doc type is the expected per-artifact fallback and
 /// logs at debug.
-pub fn resolve_pack_artifact(
+pub fn resolve_pack_artifact_with_source(
     specialty: Option<&str>,
     doc: DocType,
     user_packs_dir: Option<&Path>,
-) -> Option<String> {
+) -> Option<ResolvedPackArtifact> {
     let specialty = specialty.filter(|s| !s.trim().is_empty())?;
     let (packs, _) = discover_packs(user_packs_dir);
     let Some(pack) = packs.iter().find(|p| p.id() == specialty) else {
@@ -1249,7 +1280,22 @@ pub fn resolve_pack_artifact(
         doc = %doc.as_str(),
         "specialty pack prompt resolved"
     );
-    Some(body.clone())
+    Some(ResolvedPackArtifact {
+        body: body.clone(),
+        source: pack.source,
+    })
+}
+
+/// Resolve the pack artifact body for `doc` under the selected specialty id.
+///
+/// Convenience wrapper around [`resolve_pack_artifact_with_source`] when the
+/// caller only needs the prompt body.
+pub fn resolve_pack_artifact(
+    specialty: Option<&str>,
+    doc: DocType,
+    user_packs_dir: Option<&Path>,
+) -> Option<String> {
+    resolve_pack_artifact_with_source(specialty, doc, user_packs_dir).map(|r| r.body)
 }
 
 #[cfg(test)]
@@ -2623,5 +2669,42 @@ mod tests {
             pack.artifacts.get(&DocType::Letter).map(String::as_str),
             Some("LETTER BODY")
         );
+    }
+
+    #[test]
+    fn resolve_pack_artifact_with_source_distinguishes_bundled_and_user_overrides() {
+        let user_dir = tempfile::tempdir().expect("user dir");
+
+        // Bundled cardiology resolves with PackSource::Bundled.
+        let bundled = resolve_pack_artifact_with_source(
+            Some("cardiology"),
+            DocType::Soap,
+            Some(user_dir.path()),
+        )
+        .expect("bundled cardiology resolves");
+        assert_eq!(bundled.source, PackSource::Bundled);
+
+        // User-installed override with the same id resolves with PackSource::User.
+        let override_dir = user_dir.path().join("cardiology-override");
+        write_pack(
+            &override_dir,
+            &valid_manifest_json().replace("test-pack", "cardiology"),
+            &[("soap_prompt.md", "USER CARDIOLOGY OVERRIDE")],
+        );
+        let overridden = resolve_pack_artifact_with_source(
+            Some("cardiology"),
+            DocType::Soap,
+            Some(user_dir.path()),
+        )
+        .expect("user cardiology override resolves");
+        assert_eq!(overridden.source, PackSource::User);
+        assert_eq!(overridden.body, "USER CARDIOLOGY OVERRIDE");
+
+        // Regular file/dir metadata is not flagged as a symlink or reparse point.
+        let dir_meta = std::fs::symlink_metadata(&override_dir).expect("dir meta");
+        assert!(!is_symlink_or_reparse_point(&dir_meta));
+        let file_meta =
+            std::fs::symlink_metadata(override_dir.join("soap_prompt.md")).expect("file meta");
+        assert!(!is_symlink_or_reparse_point(&file_meta));
     }
 }

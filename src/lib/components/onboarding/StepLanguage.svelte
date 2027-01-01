@@ -44,13 +44,15 @@
     let disposed = false;
     let loadSeq = 0;
 
-    const refreshPacks = async (isInitial: boolean) => {
+    const refreshPacks = async () => {
       const seq = ++loadSeq;
       try {
         const list = await listSpecialtyPacks();
         if (disposed || seq !== loadSeq) return;
         packs = list;
         if (
+          packsLoading &&
+          selectedSpecialty === '' &&
           settings.state.specialty === 'family-medicine' &&
           list.some((p) => p.id === 'family-medicine' && p.source === 'user' && !p.error)
         ) {
@@ -59,20 +61,20 @@
       } catch {
         // Non-fatal: users can still finish with the built-in Family Medicine default.
       } finally {
-        if (isInitial && !disposed) packsLoading = false;
+        if (!disposed && seq === loadSeq) packsLoading = false;
       }
     };
 
-    void refreshPacks(true);
+    void refreshPacks();
 
     const handleFocus = () => {
       if (document.visibilityState !== 'hidden') {
-        void refreshPacks(false);
+        void refreshPacks();
       }
     };
     const handleVisibilityChange = () => {
       if (document.visibilityState === 'visible') {
-        void refreshPacks(false);
+        void refreshPacks();
       }
     };
 

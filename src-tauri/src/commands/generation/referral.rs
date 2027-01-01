@@ -8,7 +8,7 @@ use tokio_util::sync::CancellationToken;
 
 use crate::state::AppState;
 
-use super::super::specialty::resolve_specialty_prompt;
+use super::super::specialty::resolve_specialty_prompt_with_source;
 use super::e2_publish::ProducerPublishOutcome;
 use super::helpers::{
     acquire_generation_lock, context_metadata_patch, ensure_prompt_within_cap,
@@ -98,15 +98,18 @@ pub(crate) async fn generate_referral_inner(
     // Same generation-time cap every custom prompt gets — covers configs
     // that arrived via sync.
     ensure_prompt_within_cap(settings.custom_referral_prompt.as_deref(), "referral")?;
-    let specialty_body = tokio::select! {
+    let resolved_specialty = tokio::select! {
         biased;
         _ = cancel.cancelled() => return Err(AppError::Cancelled),
-        res = resolve_specialty_prompt(state, &config, PackDocType::Referral) => res?,
+        res = resolve_specialty_prompt_with_source(state, &config, PackDocType::Referral) => res?,
     };
     let specialty_prompt_digest = super::freshness::specialty_prompt_digest(
-        specialty_body.as_deref(),
+        resolved_specialty
+            .as_ref()
+            .map(|r| (r.body.as_str(), r.source)),
         settings.custom_referral_prompt.as_deref(),
     );
+    let specialty_body = resolved_specialty.map(|r| r.body);
 
     // ── Stage17 E2: capture pre-inference identity snapshot ────────
     // Referral generation only reads `soap_note` (never `transcript`).

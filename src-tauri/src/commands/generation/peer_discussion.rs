@@ -10,7 +10,7 @@ use tracing::{debug, info};
 
 use crate::state::AppState;
 
-use super::super::specialty::resolve_specialty_prompt;
+use super::super::specialty::resolve_specialty_prompt_with_source;
 use super::e2_publish::ProducerPublishOutcome;
 use super::helpers::{
     acquire_generation_lock, build_completion_request, context_metadata_patch,
@@ -169,15 +169,18 @@ pub(crate) async fn generate_peer_discussion_inner(
         "Generating peer discussion note"
     );
 
-    let specialty_prompt = tokio::select! {
+    let resolved_specialty = tokio::select! {
         biased;
         _ = cancel.cancelled() => return Err(AppError::Cancelled),
-        res = resolve_specialty_prompt(state, &config, PackDocType::PeerDiscussion) => res?,
+        res = resolve_specialty_prompt_with_source(state, &config, PackDocType::PeerDiscussion) => res?,
     };
     let specialty_prompt_digest = super::freshness::specialty_prompt_digest(
-        specialty_prompt.as_deref(),
+        resolved_specialty
+            .as_ref()
+            .map(|r| (r.body.as_str(), r.source)),
         settings.custom_peer_discussion_prompt.as_deref(),
     );
+    let specialty_prompt = resolved_specialty.map(|r| r.body);
 
     let prompt_config = PeerDiscussionPromptConfig {
         physician_name: physician_name.to_string(),

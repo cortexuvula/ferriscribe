@@ -13,7 +13,7 @@ use uuid::Uuid;
 use crate::edit_coordinator::RetryReservation;
 use crate::state::AppState;
 
-use super::super::specialty::resolve_specialty_prompt;
+use super::super::specialty::resolve_specialty_prompt_with_source;
 use super::e2_publish::ProducerPublishOutcome;
 use super::helpers::{
     GenerationSettings, acquire_generation_lock, build_completion_request, ensure_nonempty_output,
@@ -335,15 +335,18 @@ async fn generate_soap_after_started(
         "ICD candidate selection complete"
     );
 
-    let specialty_prompt = tokio::select! {
+    let resolved_specialty = tokio::select! {
         biased;
         _ = cancel.cancelled() => return Err(AppError::Cancelled),
-        res = resolve_specialty_prompt(state, config, PackDocType::Soap) => res?,
+        res = resolve_specialty_prompt_with_source(state, config, PackDocType::Soap) => res?,
     };
     let specialty_prompt_digest = super::freshness::specialty_prompt_digest(
-        specialty_prompt.as_deref(),
+        resolved_specialty
+            .as_ref()
+            .map(|r| (r.body.as_str(), r.source)),
         settings.custom_soap_prompt.as_deref(),
     );
+    let specialty_prompt = resolved_specialty.map(|r| r.body);
 
     let prompt_config = SoapPromptConfig {
         template: soap_template,
@@ -1604,6 +1607,131 @@ mod specialty_flow_tests {
                 !code_before_tests.contains(banned),
                 "soap.rs production code must not contain raw `{banned}` logging"
             );
+        }
+    }
+
+    /// #139.1 end-to-end regression: generating SOAP under a bundled specialty
+    /// (`cardiology`) writes provenance with `specialty_prompt_digest = None`
+    /// (matching pre-upgrade rows) so freshness reports `Fresh`, then adding,
+    /// editing, or removing a user override for `cardiology` invalidates it.
+    #[tokio::test]
+    async fn generate_soap_bundled_specialty_provenance_matches_pre_upgrade_and_user_override_stales()
+     {
+        use super::super::freshness::{CurrentDocInputs, FreshnessStatus, compute_report_for_test};
+
+        let mut config = base_config();
+        config.specialty = Some("cardiology".into());
+
+        let provider = Arc::new(MockCompletionProvider::new(
+            "ollama",
+            "Subjective:\n- Exertional chest pressure\n\nAssessment:\n- Stable angina\n\nPlan:\n- Stress echo",
+            200,
+        ));
+        let (state, recording_id) = build_test_state_with_provider(
+            config.clone(),
+            "Patient describes exertional chest pressure.",
+            provider,
+        )
+        .await;
+        let uuid = Uuid::parse_str(&recording_id).expect("valid uuid");
+
+        generate_soap_inner(&state, None, &recording_id, None, None, None)
+            .await
+            .expect("bundled cardiology generation succeeds");
+
+        let rec = {
+            let conn = state.db.conn().expect("conn");
+            medical_db::recordings::RecordingsRepo::get_by_id(&conn, &uuid).expect("rec")
+        };
+
+        // Stored provenance digest must equal the pre-upgrade digest (specialty_prompt_digest = None).
+        {
+            let conn = state.db.conn().expect("conn");
+            let prov = medical_db::generation_provenance::GenerationProvenanceRepo::get(
+                &conn, uuid, "soap",
+            )
+            .expect("query prov")
+            .expect("prov exists");
+            let pre_upgrade =
+                super::super::freshness::pre_upgrade_soap_digest_for_test(&rec, &config);
+            assert_eq!(
+                prov.input_digest, pre_upgrade,
+                "bundled specialty provenance must omit specialty_prompt_digest to stay compatible with pre-upgrade rows"
+            );
+
+            let report = compute_report_for_test(
+                &conn,
+                &rec,
+                &config,
+                &CurrentDocInputs::default(),
+                Some(state.data_dir.as_path()),
+            );
+            assert_eq!(report.soap.status, FreshnessStatus::Fresh);
+        }
+
+        // Install a user override pack for `cardiology` → immediately Stale!
+        let override_dir = state.data_dir.join("specialties").join("cardiology");
+        std::fs::create_dir_all(&override_dir).expect("mkdir");
+        std::fs::write(
+            override_dir.join("manifest.json"),
+            r#"{
+                "schema_version": 1,
+                "id": "cardiology",
+                "name": "Cardiology Override",
+                "version": "1.0.0",
+                "description": "Custom cardiology",
+                "prompts": { "soap": "soap_prompt.md" }
+            }"#,
+        )
+        .expect("write manifest");
+        std::fs::write(override_dir.join("soap_prompt.md"), "Custom cardio v1").expect("write v1");
+
+        {
+            let conn = state.db.conn().expect("conn");
+            let stale = compute_report_for_test(
+                &conn,
+                &rec,
+                &config,
+                &CurrentDocInputs::default(),
+                Some(state.data_dir.as_path()),
+            );
+            assert_eq!(stale.soap.status, FreshnessStatus::Stale);
+            assert!(stale.soap.reasons.contains(&"inputs_changed"));
+        }
+
+        // Regenerate under the user override → Fresh again!
+        generate_soap_inner(&state, None, &recording_id, None, None, None)
+            .await
+            .expect("user override regeneration succeeds");
+        let rec_v2 = {
+            let conn = state.db.conn().expect("conn");
+            medical_db::recordings::RecordingsRepo::get_by_id(&conn, &uuid).expect("rec")
+        };
+        {
+            let conn = state.db.conn().expect("conn");
+            let fresh = compute_report_for_test(
+                &conn,
+                &rec_v2,
+                &config,
+                &CurrentDocInputs::default(),
+                Some(state.data_dir.as_path()),
+            );
+            assert_eq!(fresh.soap.status, FreshnessStatus::Fresh);
+        }
+
+        // Remove the user override (falls back to bundled) → Stale again!
+        std::fs::remove_dir_all(&override_dir).expect("remove override");
+        {
+            let conn = state.db.conn().expect("conn");
+            let stale_after_remove = compute_report_for_test(
+                &conn,
+                &rec_v2,
+                &config,
+                &CurrentDocInputs::default(),
+                Some(state.data_dir.as_path()),
+            );
+            assert_eq!(stale_after_remove.soap.status, FreshnessStatus::Stale);
+            assert!(stale_after_remove.soap.reasons.contains(&"inputs_changed"));
         }
     }
 }

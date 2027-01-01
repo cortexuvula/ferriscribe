@@ -361,6 +361,161 @@ fn scan_path_segment_end(input: &str, start: usize) -> usize {
     end
 }
 
+/// If the path beginning at `path_start` is immediately wrapped in an opening
+/// quote (`"`, `'`, or `` ` ``) — including right before `file://`,
+/// `file://localhost`, `\\?\`, or `\\.\` — return that quote byte.
+fn opening_quote_for_path(input: &str, path_start: usize) -> Option<u8> {
+    let bytes = input.as_bytes();
+    if path_start > 0 && matches!(bytes[path_start - 1], b'"' | b'\'' | b'`') {
+        return Some(bytes[path_start - 1]);
+    }
+    for prefix in [
+        "file://localhost",
+        "file://",
+        r"\\?\",
+        r"\\.\",
+        r"\\\\?\\",
+        r"\\\\.\\",
+    ] {
+        if path_start >= prefix.len()
+            && input.is_char_boundary(path_start - prefix.len())
+            && input[path_start - prefix.len()..path_start].eq_ignore_ascii_case(prefix)
+        {
+            let q_pos = path_start - prefix.len();
+            if q_pos > 0 && matches!(bytes[q_pos - 1], b'"' | b'\'' | b'`') {
+                return Some(bytes[q_pos - 1]);
+            }
+        }
+    }
+    None
+}
+
+fn is_spaced_username_blocker(b: u8, expected_sep: u8) -> bool {
+    matches!(
+        b,
+        b'\t'
+            | b'\r'
+            | b'\n'
+            | b'"'
+            | b'\''
+            | b'`'
+            | b'='
+            | b':'
+            | b';'
+            | b','
+            | b'('
+            | b')'
+            | b'['
+            | b']'
+            | b'{'
+            | b'}'
+            | b'<'
+            | b'>'
+            | b'?'
+            | b'#'
+            | b'|'
+    ) || (expected_sep == b'/' && b == b'\\')
+        || (expected_sep == b'\\' && b == b'/')
+}
+
+/// Scan an OS username path segment starting at `user_start`, extending across
+/// spaces when the path is either wrapped in quotes (stopping at `expected_sep`
+/// or the matching closing quote) or followed by `expected_sep` plus a path
+/// component without intervening `=`/`:`/quotes/newlines/punctuation/new roots.
+fn scan_username_segment_end(
+    input: &str,
+    path_start: usize,
+    user_start: usize,
+    expected_sep: u8,
+) -> usize {
+    const MAX_SPACED_USERNAME_BYTES: usize = 64;
+    const MAX_SPACED_USERNAME_SPACES: usize = 3;
+
+    let bytes = input.as_bytes();
+    let plain_end = scan_path_segment_end(input, user_start);
+    if plain_end == user_start {
+        return plain_end;
+    }
+
+    let mut raw_end = user_start;
+    while raw_end < bytes.len() && !is_path_segment_terminator(bytes[raw_end]) {
+        raw_end += 1;
+    }
+    if raw_end >= bytes.len() || bytes[raw_end] != b' ' {
+        return plain_end;
+    }
+
+    let opening_quote = opening_quote_for_path(input, path_start);
+    // For unquoted Unix paths, never cross a sentence-ending period (e.g.
+    // `/Users/alice. Check src/main.rs`). Inside quotes or Windows backslash
+    // paths, spaced titles like `Dr. Jane Doe` are unambiguous.
+    if opening_quote.is_none() && expected_sep == b'/' && plain_end != raw_end {
+        return plain_end;
+    }
+
+    let mut pos = raw_end;
+    let mut spaces = 0usize;
+    let limit = (user_start + MAX_SPACED_USERNAME_BYTES).min(bytes.len());
+
+    while pos < limit {
+        let b = bytes[pos];
+        if b == expected_sep {
+            // A space immediately preceding the separator (` /Users/bob`) marks
+            // a new root path, not the end of a spaced username.
+            if pos > user_start && bytes[pos - 1] == b' ' {
+                return plain_end;
+            }
+            if opening_quote.is_none() {
+                let mut after_sep = pos + 1;
+                if expected_sep == b'\\' {
+                    while after_sep < bytes.len()
+                        && bytes[after_sep] == b'\\'
+                        && after_sep - pos < 4
+                    {
+                        after_sep += 1;
+                    }
+                }
+                if after_sep >= bytes.len() || is_path_segment_terminator(bytes[after_sep]) {
+                    return plain_end;
+                }
+            }
+            return pos;
+        }
+
+        if let Some(q) = opening_quote
+            && b == q
+        {
+            let mut end = pos;
+            while end > user_start && bytes[end - 1] == b' ' {
+                end -= 1;
+            }
+            return if end > user_start { end } else { plain_end };
+        }
+
+        if b == b' ' {
+            if (pos > user_start && bytes[pos - 1] == b' ')
+                || (pos + 1 < bytes.len() && matches!(bytes[pos + 1], b'/' | b'\\'))
+            {
+                return plain_end;
+            }
+            spaces += 1;
+            if spaces > MAX_SPACED_USERNAME_SPACES {
+                return plain_end;
+            }
+            pos += 1;
+            continue;
+        }
+
+        if is_spaced_username_blocker(b, expected_sep) {
+            return plain_end;
+        }
+
+        pos += 1;
+    }
+
+    plain_end
+}
+
 fn is_valid_segment(seg: &str) -> bool {
     !seg.is_empty() && seg != "." && seg != ".."
 }
@@ -464,7 +619,7 @@ fn scrub_generic_platform_paths(input: &str) -> String {
                     continue;
                 }
                 let user_start = i + prefix_len;
-                let user_end = scan_path_segment_end(input, user_start);
+                let user_end = scan_username_segment_end(input, i, user_start, b'/');
                 if user_end > user_start && is_valid_segment(&input[user_start..user_end]) {
                     out.push_str("/Users/<redacted>");
                     i = user_end;
@@ -481,7 +636,7 @@ fn scrub_generic_platform_paths(input: &str) -> String {
                     continue;
                 }
                 let user_start = i + prefix_len;
-                let user_end = scan_path_segment_end(input, user_start);
+                let user_end = scan_username_segment_end(input, i, user_start, b'/');
                 if user_end > user_start && is_valid_segment(&input[user_start..user_end]) {
                     out.push_str("/home/<redacted>");
                     i = user_end;
@@ -501,6 +656,7 @@ fn scrub_generic_platform_paths(input: &str) -> String {
         {
             let sep1 = &input[i + 2..i + 2 + sep1_len];
             let sep2 = &input[sep2_start..sep2_start + sep2_len];
+            let expected_sep = if sep2.starts_with('/') { b'/' } else { b'\\' };
             let user_start = sep2_start + sep2_len;
             let rest = &input[user_start..];
             if rest.starts_with("<redacted>") {
@@ -512,12 +668,51 @@ fn scrub_generic_platform_paths(input: &str) -> String {
                 i = user_start + "<redacted>".len();
                 continue;
             }
-            let user_end = scan_path_segment_end(input, user_start);
+            let user_end = scan_username_segment_end(input, i, user_start, expected_sep);
             if user_end > user_start && is_valid_segment(&input[user_start..user_end]) {
                 out.push_str(&input[i..i + 2]);
                 out.push_str(sep1);
                 out.push_str("Users");
                 out.push_str(sep2);
+                out.push_str("<redacted>");
+                i = user_end;
+                continue;
+            }
+        }
+
+        // 5. Windows UNC paths (raw, JSON-escaped, extended `\\?\UNC\`, admin share `C$`):
+        //    \\fileserver\Users\<username>, \\fileserver\C$\Users\<username>,
+        //    \\?\UNC\fileserver\Users\<username>, //fileserver/Users/<username>
+        let unc_start_ok = if bytes[i] == b'\\' {
+            let is_after_drive_colon = i >= 2
+                && bytes[i - 1] == b':'
+                && bytes[i - 2].is_ascii_alphabetic()
+                && (i == 2 || !bytes[i - 3].is_ascii_alphanumeric());
+            !is_after_drive_colon
+                && (i == 0 || (!bytes[i - 1].is_ascii_alphanumeric() && bytes[i - 1] != b'\\'))
+        } else if bytes[i] == b'/' {
+            // Forward-slash UNC (`//server/Users/...`): never match `http://`, `https://`, `file:///`.
+            i == 0
+                || matches!(
+                    bytes[i - 1],
+                    b' ' | b'\t' | b'=' | b'"' | b'\'' | b'`' | b'(' | b'[' | b'{' | b',' | b';'
+                )
+        } else {
+            false
+        };
+        if unc_start_ok
+            && let Some((user_start, expected_sep)) = match_windows_unc_users_prefix(input, i)
+        {
+            let rest = &input[user_start..];
+            if rest.starts_with("<redacted>") {
+                out.push_str(&input[i..user_start]);
+                out.push_str("<redacted>");
+                i = user_start + "<redacted>".len();
+                continue;
+            }
+            let user_end = scan_username_segment_end(input, i, user_start, expected_sep);
+            if user_end > user_start && is_valid_segment(&input[user_start..user_end]) {
+                out.push_str(&input[i..user_start]);
                 out.push_str("<redacted>");
                 i = user_end;
                 continue;
@@ -564,6 +759,107 @@ fn match_win_sep(bytes: &[u8], pos: usize) -> Option<usize> {
         }
         return Some(len);
     }
+    None
+}
+
+/// Match a Windows UNC path prefix up through `\Users\` (raw or JSON-escaped),
+/// supporting:
+/// - `\\server\Users\` (and `\\\\server\\Users\\`, `\\\\\\\\server\\\\Users\\\\`)
+/// - `\\server\<share>\Users\` (e.g. `\\server\C$\Users\`)
+/// - `\\?\UNC\server\Users\` and `\\?\UNC\server\<share>\Users\` (plus `\\.\UNC\...`)
+/// - Forward-slash UNC `//server/Users/` and `//server/<share>/Users/`
+///
+/// Returns `(user_start, expected_sep)` where `user_start` is the byte offset
+/// immediately after the separator following `Users`.
+fn match_windows_unc_users_prefix(input: &str, pos: usize) -> Option<(usize, u8)> {
+    let bytes = input.as_bytes();
+    if pos + 2 > bytes.len() {
+        return None;
+    }
+
+    let (sep_byte, sep_unit, mut cursor) = if bytes[pos] == b'\\' {
+        let mut lead = 0;
+        while pos + lead < bytes.len() && bytes[pos + lead] == b'\\' && lead < 8 {
+            lead += 1;
+        }
+        let unit = match lead {
+            2 => 1,
+            4 => 2,
+            8 => 4,
+            _ => return None,
+        };
+        (b'\\', unit, pos + lead)
+    } else if bytes[pos] == b'/' && bytes[pos + 1] == b'/' {
+        if pos + 2 < bytes.len() && bytes[pos + 2] == b'/' {
+            return None;
+        }
+        (b'/', 1, pos + 2)
+    } else {
+        return None;
+    };
+
+    let consume_sep = |c: usize| -> Option<usize> {
+        if c + sep_unit > bytes.len() {
+            return None;
+        }
+        if bytes[c..c + sep_unit].iter().all(|&b| b == sep_byte)
+            && (c + sep_unit == bytes.len() || bytes[c + sep_unit] != sep_byte)
+        {
+            Some(c + sep_unit)
+        } else {
+            None
+        }
+    };
+
+    // Optional extended-length UNC prefix: `?\UNC\` or `.\UNC\` (backslash UNC only).
+    if sep_byte == b'\\'
+        && cursor < bytes.len()
+        && matches!(bytes[cursor], b'?' | b'.')
+        && let Some(after_q_sep) = consume_sep(cursor + 1)
+    {
+        let unc_len = "UNC".len();
+        if after_q_sep + unc_len <= bytes.len()
+            && bytes[after_q_sep..after_q_sep + unc_len].eq_ignore_ascii_case(b"UNC")
+            && let Some(after_unc_sep) = consume_sep(after_q_sep + unc_len)
+        {
+            cursor = after_unc_sep;
+        } else {
+            // e.g. `\\?\D:\Users\...` — not a UNC path; let the drive-letter rule handle it.
+            return None;
+        }
+    }
+
+    // Hostname / IP segment: non-empty, valid segment, not `?`.
+    let host_end = scan_path_segment_end(input, cursor);
+    let host = &input[cursor..host_end];
+    if !is_valid_segment(host) || host == "?" {
+        return None;
+    }
+    cursor = consume_sep(host_end)?;
+
+    // Either `Users<sep>` directly, or `<share><sep>Users<sep>` (e.g. `C$\Users\`).
+    let users_len = "Users".len();
+    if cursor + users_len <= bytes.len()
+        && bytes[cursor..cursor + users_len].eq_ignore_ascii_case(b"Users")
+        && let Some(user_start) = consume_sep(cursor + users_len)
+    {
+        return Some((user_start, sep_byte));
+    }
+
+    let share_end = scan_path_segment_end(input, cursor);
+    let share = &input[cursor..share_end];
+    if !is_valid_segment(share) {
+        return None;
+    }
+    cursor = consume_sep(share_end)?;
+
+    if cursor + users_len <= bytes.len()
+        && bytes[cursor..cursor + users_len].eq_ignore_ascii_case(b"Users")
+        && let Some(user_start) = consume_sep(cursor + users_len)
+    {
+        return Some((user_start, sep_byte));
+    }
+
     None
 }
 
@@ -1217,6 +1513,185 @@ mod tests {
         assert!(bundle.contains("/home/<redacted>/src/ferriscribe/src-tauri/src/lib.rs:100"));
         assert!(bundle.contains(r"C:\Users\<redacted>\projects\ferriscribe\src\main.rs:17"));
         assert!(bundle.contains("<temp_dir>/T/scratch.rs:5"));
+    }
+
+    /// #139.3 regression: Stage 1b (`scrub_generic_platform_paths`) must scrub
+    /// spaced OS usernames completely across Windows, macOS, and Linux — even
+    /// when the username does not match the current process's runtime home —
+    /// without corrupting normal sentences or HTTP URLs.
+    #[test]
+    fn scrubs_spaced_usernames_across_platforms_without_corrupting_sentences_or_urls() {
+        let identity = RuntimeIdentity::default();
+
+        let cases = [
+            // Windows raw, alternate drive, forward-slash, dotted title, JSON-escaped, bare quoted
+            (
+                r"2026-06-27 INFO path=C:\Users\Jane Doe\AppData\Local\FerriScribe",
+                r"2026-06-27 INFO path=C:\Users\<redacted>\AppData\Local\FerriScribe",
+            ),
+            (
+                r"2026-06-27 WARN alt=D:\Users\Dr. Jane Doe\AppData\Local\visit.wav",
+                r"2026-06-27 WARN alt=D:\Users\<redacted>\AppData\Local\visit.wav",
+            ),
+            (
+                "2026-06-27 INFO fwd=C:/Users/Jane Doe/AppData/Local/FerriScribe",
+                "2026-06-27 INFO fwd=C:/Users/<redacted>/AppData/Local/FerriScribe",
+            ),
+            (
+                r#"{"path":"C:\\Users\\Jane Doe\\AppData\\Local\\FerriScribe"}"#,
+                r#"{"path":"C:\\Users\\<redacted>\\AppData\\Local\\FerriScribe"}"#,
+            ),
+            (
+                r#"{"home":"C:\\Users\\Jane Doe"}"#,
+                r#"{"home":"C:\\Users\\<redacted>"}"#,
+            ),
+            (
+                r#"2026-06-27 INFO verbatim="\\?\D:\Users\Jane Doe""#,
+                r#"2026-06-27 INFO verbatim="\\?\D:\Users\<redacted>""#,
+            ),
+            // macOS unquoted, /private/Users, quoted with subpath, quoted bare home, file:// URL
+            (
+                "2026-06-27 INFO open /Users/Jane Doe/Library/Application Support/FerriScribe",
+                "2026-06-27 INFO open /Users/<redacted>/Library/Application Support/FerriScribe",
+            ),
+            (
+                "2026-06-27 INFO scan /private/Users/Dr Jane Doe/Desktop/scan.pdf",
+                "2026-06-27 INFO scan /Users/<redacted>/Desktop/scan.pdf",
+            ),
+            (
+                r#"2026-06-27 INFO file="/Users/Jane Doe/Documents/note.pdf""#,
+                r#"2026-06-27 INFO file="/Users/<redacted>/Documents/note.pdf""#,
+            ),
+            (
+                r#"2026-06-27 INFO home="/Users/Jane Doe""#,
+                r#"2026-06-27 INFO home="/Users/<redacted>""#,
+            ),
+            (
+                r#"2026-06-27 INFO url="file:///Users/Jane Doe""#,
+                r#"2026-06-27 INFO url="file:///Users/<redacted>""#,
+            ),
+            // Linux unquoted and quoted spaced usernames
+            (
+                "2026-06-27 INFO cfg=/home/Jane Doe/.local/share/ferriscribe/config.json",
+                "2026-06-27 INFO cfg=/home/<redacted>/.local/share/ferriscribe/config.json",
+            ),
+            (
+                "2026-06-27 INFO home='/home/Jane Doe'",
+                "2026-06-27 INFO home='/home/<redacted>'",
+            ),
+            // Multi-byte UTF-8 spaced username
+            (
+                "2026-06-27 INFO doc=/Users/José García/Documents/note.pdf",
+                "2026-06-27 INFO doc=/Users/<redacted>/Documents/note.pdf",
+            ),
+            // Sentence / multi-path / URL preservation (no false-positive swallowing)
+            (
+                "2026-06-27 INFO opened /Users/alice and /Users/bob/Desktop",
+                "2026-06-27 INFO opened /Users/<redacted> and /Users/<redacted>/Desktop",
+            ),
+            (
+                "2026-06-27 INFO checked /Users/alice. See src/main.rs for details",
+                "2026-06-27 INFO checked /Users/<redacted>. See src/main.rs for details",
+            ),
+            (
+                "2026-06-27 INFO home=/Users/alice status=ok api=https://example.com/users/12345",
+                "2026-06-27 INFO home=/Users/<redacted> status=ok api=https://example.com/users/12345",
+            ),
+            (
+                r#"{"msg":"home is /Users/alice and ok"}"#,
+                r#"{"msg":"home is /Users/<redacted> and ok"}"#,
+            ),
+        ];
+
+        for (input, expected) in cases {
+            let scrubbed = scrub_log_line(input, &identity);
+            assert_eq!(
+                scrubbed, expected,
+                "spaced-username scrub mismatch for `{input}`"
+            );
+            // Idempotency check
+            assert_eq!(
+                scrub_log_line(&scrubbed, &identity),
+                expected,
+                "scrubbing must be idempotent for `{input}`"
+            );
+        }
+    }
+
+    /// #139.3 regression: Stage 1b must scrub Windows UNC paths (direct share,
+    /// administrative drive share `C$`, extended `\\?\UNC\`, spaced usernames,
+    /// JSON-escaped, and forward-slash UNC) without corrupting HTTP/HTTPS URLs.
+    #[test]
+    fn scrubs_windows_unc_paths_raw_extended_admin_share_and_json_escaped() {
+        let identity = RuntimeIdentity::default();
+
+        let cases = [
+            (
+                r"2026-06-27 INFO unc=\\fileserver\Users\DrSmith\AppData\Local\FerriScribe",
+                r"2026-06-27 INFO unc=\\fileserver\Users\<redacted>\AppData\Local\FerriScribe",
+            ),
+            (
+                r"2026-06-27 INFO unc=\\?\UNC\fileserver\Users\DrSmith\Documents\note.txt",
+                r"2026-06-27 INFO unc=\\?\UNC\fileserver\Users\<redacted>\Documents\note.txt",
+            ),
+            (
+                r"2026-06-27 INFO unc=\\fileserver\C$\Users\DrSmith\Documents\note.txt",
+                r"2026-06-27 INFO unc=\\fileserver\C$\Users\<redacted>\Documents\note.txt",
+            ),
+            (
+                r"2026-06-27 INFO unc=\\?\UNC\fileserver\C$\Users\Jane Doe\AppData\Local\app.log",
+                r"2026-06-27 INFO unc=\\?\UNC\fileserver\C$\Users\<redacted>\AppData\Local\app.log",
+            ),
+            (
+                r"2026-06-27 INFO unc=\\10.0.0.5\Users\Jane Doe\Desktop\visit.wav",
+                r"2026-06-27 INFO unc=\\10.0.0.5\Users\<redacted>\Desktop\visit.wav",
+            ),
+            // JSON-escaped (2x backslashes -> 4 leading) and double-escaped (4x -> 8 leading)
+            (
+                r#"{"path":"\\\\fileserver\\Users\\DrSmith\\AppData\\Local"}"#,
+                r#"{"path":"\\\\fileserver\\Users\\<redacted>\\AppData\\Local"}"#,
+            ),
+            (
+                r#"{"path":"\\\\?\\UNC\\fileserver\\Users\\DrSmith\\Documents\\a.txt"}"#,
+                r#"{"path":"\\\\?\\UNC\\fileserver\\Users\\<redacted>\\Documents\\a.txt"}"#,
+            ),
+            (
+                r#"{"path":"\\\\fileserver\\C$\\Users\\Jane Doe\\Documents\\a.txt"}"#,
+                r#"{"path":"\\\\fileserver\\C$\\Users\\<redacted>\\Documents\\a.txt"}"#,
+            ),
+            (
+                r#"{"home":"\\\\fileserver\\Users\\Jane Doe"}"#,
+                r#"{"home":"\\\\fileserver\\Users\\<redacted>"}"#,
+            ),
+            (
+                r#"{"nested":"\\\\\\\\fileserver\\\\Users\\\\DrSmith\\\\Documents\\\\a.txt"}"#,
+                r#"{"nested":"\\\\\\\\fileserver\\\\Users\\\\<redacted>\\\\Documents\\\\a.txt"}"#,
+            ),
+            // Forward-slash UNC
+            (
+                "2026-06-27 INFO unc=//fileserver/Users/DrSmith/Documents/a.txt",
+                "2026-06-27 INFO unc=//fileserver/Users/<redacted>/Documents/a.txt",
+            ),
+            (
+                "2026-06-27 INFO unc=//fileserver/C$/Users/Jane Doe/Documents/a.txt",
+                "2026-06-27 INFO unc=//fileserver/C$/Users/<redacted>/Documents/a.txt",
+            ),
+            // HTTP/HTTPS URLs with `/Users/` must remain completely untouched
+            (
+                "2026-06-27 INFO api=https://fileserver/Users/DrSmith/profile",
+                "2026-06-27 INFO api=https://fileserver/Users/DrSmith/profile",
+            ),
+        ];
+
+        for (input, expected) in cases {
+            let scrubbed = scrub_log_line(input, &identity);
+            assert_eq!(scrubbed, expected, "UNC scrub mismatch for `{input}`");
+            assert_eq!(
+                scrub_log_line(&scrubbed, &identity),
+                expected,
+                "UNC scrubbing must be idempotent for `{input}`"
+            );
+        }
     }
 
     #[test]

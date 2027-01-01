@@ -92,24 +92,34 @@ pub(super) struct EffectiveSettings<'a> {
     pub icd_version: &'a medical_core::types::settings::IcdVersion,
     pub specialty: Option<&'a str>,
     pub custom_prompt: Option<&'a str>,
-    /// SHA-256 of the resolved specialty pack prompt body when the pack is
-    /// actually in effect (no non-empty custom prompt overriding it). Editing,
-    /// overriding, or removing a user pack on disk changes this digest even
-    /// when `config.specialty` holds the same pack id.
+    /// SHA-256 of the resolved **user** specialty pack prompt body when a
+    /// user-installed pack is actually in effect (no non-empty custom prompt
+    /// overriding it).
+    ///
+    /// Bundled packs are compiled-in `include_str!` constants already bound by
+    /// `config.specialty`, so leaving this `None` for bundled packs keeps all
+    /// pre-upgrade bundled-specialty provenance rows `Fresh`, while installing
+    /// a user override flips `None -> Some(hash)`, editing flips
+    /// `Some(h1) -> Some(h2)`, and removing flips `Some(hash) -> None` — all
+    /// marking stale immediately.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub specialty_prompt_digest: Option<&'a str>,
 }
 
-/// Hash the resolved specialty pack prompt body when it actually takes effect
-/// (i.e. no non-empty custom prompt overrides it).
+/// Hash the resolved specialty pack prompt body ONLY when a user-installed
+/// pack (`PackSource::User`) actually takes effect (i.e. no non-empty custom
+/// prompt overrides it).
 pub(super) fn specialty_prompt_digest(
-    body: Option<&str>,
+    resolved: Option<(&str, medical_processing::specialty::PackSource)>,
     custom_prompt: Option<&str>,
 ) -> Option<String> {
     if custom_prompt.is_some_and(|c| !c.trim().is_empty()) {
         return None;
     }
-    body.map(digest_str)
+    match resolved {
+        Some((body, medical_processing::specialty::PackSource::User)) => Some(digest_str(body)),
+        Some((_, medical_processing::specialty::PackSource::Bundled)) | None => None,
+    }
 }
 
 impl<'a> EffectiveSettings<'a> {
@@ -457,11 +467,10 @@ fn compute_report(
             packs.into_iter().find(|p| p.id() == specialty_id)
         });
     let pack_digest_for = |doc: PackDocType, custom_prompt: Option<&str>| -> Option<String> {
-        let body = selected_pack
+        let resolved = selected_pack
             .as_ref()
-            .and_then(|p| p.artifacts.get(&doc))
-            .map(String::as_str);
-        specialty_prompt_digest(body, custom_prompt)
+            .and_then(|p| p.artifacts.get(&doc).map(|body| (body.as_str(), p.source)));
+        specialty_prompt_digest(resolved, custom_prompt)
     };
 
     // ── SOAP ────────────────────────────────────────────────────────────
@@ -631,6 +640,14 @@ pub(crate) fn compute_report_for_test(
     data_dir: Option<&std::path::Path>,
 ) -> FreshnessReport {
     compute_report(conn, recording, config, inputs, data_dir)
+}
+
+#[cfg(test)]
+pub(super) fn pre_upgrade_soap_digest_for_test(
+    recording: &Recording,
+    config: &AppConfig,
+) -> String {
+    soap_input_digest(recording, config, None, None, None, None)
 }
 
 #[cfg(test)]
@@ -958,7 +975,13 @@ mod tests {
         let mut cfg = AppConfig::default();
         cfg.specialty = Some("my-custom".into());
 
-        let initial_pack_digest = specialty_prompt_digest(Some("Custom SOAP body v1"), None);
+        let initial_pack_digest = specialty_prompt_digest(
+            Some((
+                "Custom SOAP body v1",
+                medical_processing::specialty::PackSource::User,
+            )),
+            None,
+        );
         let input_digest =
             soap_input_digest(&rec, &cfg, None, None, None, initial_pack_digest.as_deref());
         GenerationProvenanceRepo::upsert(
@@ -997,5 +1020,117 @@ mod tests {
         let removed = compute_report(&conn, &rec, &cfg, &inputs, Some(tmp.path()));
         assert_eq!(removed.soap.status, FreshnessStatus::Stale);
         assert!(removed.soap.reasons.contains(&"inputs_changed"));
+    }
+
+    /// #139.1 regression: a pre-upgrade provenance row for ANY bundled specialty
+    /// (hashed without `specialty_prompt_digest`, i.e. `None`) must remain
+    /// `Fresh` after upgrade, while installing a user override of that bundled
+    /// id (`None -> Some(h1)`), editing it (`Some(h1) -> Some(h2)`), and
+    /// removing it (`Some(h2) -> None`) must all immediately mark `Stale`.
+    #[test]
+    fn bundled_specialty_pre_upgrade_provenance_stays_fresh_and_user_override_lifecycle_invalidates()
+     {
+        use medical_processing::specialty::PackSource;
+
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let db = medical_db::Database::open_in_memory().expect("in-memory db");
+        let conn = db.conn().expect("conn");
+
+        let mut rec = Recording::new("Cardiology Visit", "/tmp/cardio.wav".into());
+        rec.transcript = Some("Patient reports exertional chest tightness.".into());
+        rec.soap_note = Some("S: Chest tightness\nA: Angina\nP: Stress test".into());
+        medical_db::recordings::RecordingsRepo::insert(&conn, &rec).expect("insert recording");
+
+        let mut cfg = AppConfig::default();
+        cfg.specialty = Some("cardiology".into());
+
+        // 1. Pre-upgrade provenance row: hashed with `specialty_prompt_digest = None`.
+        let pre_upgrade_digest = soap_input_digest(&rec, &cfg, None, None, None, None);
+        // Bundled pack digest helper must also produce None so write-side matches.
+        assert_eq!(
+            specialty_prompt_digest(Some(("bundled body", PackSource::Bundled)), None),
+            None
+        );
+        GenerationProvenanceRepo::upsert(
+            &conn,
+            &ProvenanceInsert {
+                recording_id: rec.id,
+                doc_type: "soap",
+                ai_provider: "ollama".into(),
+                ai_model: "test-model".into(),
+                input_digest: pre_upgrade_digest,
+                output_digest: text_digest(rec.soap_note.as_deref()).unwrap(),
+                source_digest: None,
+            },
+        )
+        .expect("upsert pre-upgrade provenance");
+
+        let inputs = CurrentDocInputs::default();
+
+        // Bundled cardiology with no user override → must remain Fresh!
+        let fresh_bundled = compute_report(&conn, &rec, &cfg, &inputs, Some(tmp.path()));
+        assert_eq!(
+            fresh_bundled.soap.status,
+            FreshnessStatus::Fresh,
+            "pre-upgrade bundled specialty provenance must remain Fresh"
+        );
+
+        // 2. Installing a user override pack with id `cardiology` flips None -> Some(h1) → Stale!
+        let override_dir = tmp.path().join("specialties").join("cardiology");
+        std::fs::create_dir_all(&override_dir).expect("mkdir override");
+        std::fs::write(
+            override_dir.join("manifest.json"),
+            r#"{
+                "schema_version": 1,
+                "id": "cardiology",
+                "name": "Cardiology (Custom)",
+                "version": "1.0.0",
+                "description": "User override for cardiology",
+                "prompts": { "soap": "soap_prompt.md" }
+            }"#,
+        )
+        .expect("write manifest");
+        std::fs::write(override_dir.join("soap_prompt.md"), "User cardio body v1")
+            .expect("write v1");
+
+        let after_override = compute_report(&conn, &rec, &cfg, &inputs, Some(tmp.path()));
+        assert_eq!(after_override.soap.status, FreshnessStatus::Stale);
+        assert!(after_override.soap.reasons.contains(&"inputs_changed"));
+
+        // 3. Re-generate under the user override (write side hashes User body) → Fresh!
+        let user_v1_digest =
+            specialty_prompt_digest(Some(("User cardio body v1", PackSource::User)), None);
+        assert!(user_v1_digest.is_some());
+        let regenerated_digest =
+            soap_input_digest(&rec, &cfg, None, None, None, user_v1_digest.as_deref());
+        GenerationProvenanceRepo::upsert(
+            &conn,
+            &ProvenanceInsert {
+                recording_id: rec.id,
+                doc_type: "soap",
+                ai_provider: "ollama".into(),
+                ai_model: "test-model".into(),
+                input_digest: regenerated_digest,
+                output_digest: text_digest(rec.soap_note.as_deref()).unwrap(),
+                source_digest: None,
+            },
+        )
+        .expect("upsert user override provenance");
+
+        let fresh_override = compute_report(&conn, &rec, &cfg, &inputs, Some(tmp.path()));
+        assert_eq!(fresh_override.soap.status, FreshnessStatus::Fresh);
+
+        // 4. Editing the user override flips Some(h1) -> Some(h2) → Stale!
+        std::fs::write(override_dir.join("soap_prompt.md"), "User cardio body v2")
+            .expect("write v2");
+        let after_edit = compute_report(&conn, &rec, &cfg, &inputs, Some(tmp.path()));
+        assert_eq!(after_edit.soap.status, FreshnessStatus::Stale);
+        assert!(after_edit.soap.reasons.contains(&"inputs_changed"));
+
+        // 5. Removing the user override falls back to bundled cardiology (Some(h1) -> None) → Stale!
+        std::fs::remove_dir_all(&override_dir).expect("remove override");
+        let after_remove = compute_report(&conn, &rec, &cfg, &inputs, Some(tmp.path()));
+        assert_eq!(after_remove.soap.status, FreshnessStatus::Stale);
+        assert!(after_remove.soap.reasons.contains(&"inputs_changed"));
     }
 }

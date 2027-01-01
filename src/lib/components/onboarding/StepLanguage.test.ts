@@ -169,4 +169,127 @@ describe('StepLanguage', () => {
       ]),
     );
   });
+
+  it('does not overwrite user specialty choice on focus/visibility refresh when user family-medicine override exists', async () => {
+    const packsWithUserFm = [
+      {
+        id: 'family-medicine',
+        name: 'Family Medicine (Custom)',
+        version: '1.0.0',
+        description: 'User family-medicine override.',
+        icon: null,
+        source: 'user',
+        provided_prompts: ['soap'],
+      },
+      {
+        id: 'cardiology',
+        name: 'Cardiology',
+        version: '1.0.0',
+        description: 'Cardiovascular SOAP prompts.',
+        icon: '❤️',
+        source: 'bundled',
+        provided_prompts: ['soap'],
+      },
+    ];
+    mockGetSettings.mockResolvedValue({
+      ...baseConfig,
+      language: 'en-US',
+      translation_provider_language: 'en',
+      specialty: 'family-medicine',
+    });
+    mockListSpecialtyPacks.mockResolvedValue(packsWithUserFm);
+    await settings.load();
+
+    render(StepLanguage, { props: { onNext: vi.fn(), onBack: vi.fn(), onSkip: vi.fn() } });
+    const specSelect = screen.getByLabelText(/Clinical specialty pack/i) as HTMLSelectElement;
+    await waitFor(() => expect(specSelect.disabled).toBe(false));
+    // Initial load aligns with the saved user family-medicine override.
+    expect(specSelect.value).toBe('family-medicine');
+
+    // User switches to cardiology; window focus & visibilitychange must NOT clobber it.
+    await fireEvent.change(specSelect, { target: { value: 'cardiology' } });
+    expect(specSelect.value).toBe('cardiology');
+
+    window.dispatchEvent(new Event('focus'));
+    await waitFor(() => expect(mockListSpecialtyPacks).toHaveBeenCalledTimes(2));
+    expect(specSelect.value).toBe('cardiology');
+
+    document.dispatchEvent(new Event('visibilitychange'));
+    await waitFor(() => expect(mockListSpecialtyPacks).toHaveBeenCalledTimes(3));
+    expect(specSelect.value).toBe('cardiology');
+
+    // User explicitly switches to built-in default (''); focus must NOT reset it back either.
+    await fireEvent.change(specSelect, { target: { value: '' } });
+    expect(specSelect.value).toBe('');
+
+    window.dispatchEvent(new Event('focus'));
+    await waitFor(() => expect(mockListSpecialtyPacks).toHaveBeenCalledTimes(4));
+    expect(specSelect.value).toBe('');
+  });
+
+  it('does not clear packsLoading when an initial load is superseded by a newer refresh', async () => {
+    type Pack = {
+      id: string;
+      name: string;
+      version: string;
+      description: string;
+      icon: string | null;
+      source: string;
+      provided_prompts: string[];
+    };
+    let resolveFirst!: (packs: Pack[]) => void;
+    let resolveSecond!: (packs: Pack[]) => void;
+
+    mockListSpecialtyPacks
+      .mockReturnValueOnce(
+        new Promise<Pack[]>((resolve) => {
+          resolveFirst = resolve;
+        }),
+      )
+      .mockReturnValueOnce(
+        new Promise<Pack[]>((resolve) => {
+          resolveSecond = resolve;
+        }),
+      );
+
+    render(StepLanguage, { props: { onNext: vi.fn(), onBack: vi.fn(), onSkip: vi.fn() } });
+    const specSelect = screen.getByLabelText(/Clinical specialty pack/i) as HTMLSelectElement;
+    expect(specSelect.disabled).toBe(true);
+
+    // Focus fires a second load before the initial load settles.
+    window.dispatchEvent(new Event('focus'));
+    expect(mockListSpecialtyPacks).toHaveBeenCalledTimes(2);
+
+    // First (superseded) load resolves first: must NOT clear packsLoading or populate stale packs.
+    resolveFirst([
+      {
+        id: 'stale-pack',
+        name: 'Stale Pack',
+        version: '1.0.0',
+        description: 'Should be ignored.',
+        icon: null,
+        source: 'user',
+        provided_prompts: ['soap'],
+      },
+    ]);
+    await Promise.resolve();
+    await Promise.resolve();
+    expect(specSelect.disabled).toBe(true);
+    expect(Array.from(specSelect.options).map((o) => o.value)).toEqual(['']);
+
+    // Second (latest) load resolves: populates packs and clears packsLoading.
+    resolveSecond([
+      {
+        id: 'cardiology',
+        name: 'Cardiology',
+        version: '1.0.0',
+        description: 'Cardiovascular SOAP prompts.',
+        icon: '❤️',
+        source: 'bundled',
+        provided_prompts: ['soap'],
+      },
+    ]);
+    await waitFor(() => expect(specSelect.disabled).toBe(false));
+    expect(Array.from(specSelect.options).map((o) => o.value)).toEqual(['', 'cardiology']);
+  });
 });

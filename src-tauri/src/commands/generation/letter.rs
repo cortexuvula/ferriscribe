@@ -10,7 +10,7 @@ use uuid::Uuid;
 
 use crate::state::AppState;
 
-use super::super::specialty::resolve_specialty_prompt;
+use super::super::specialty::resolve_specialty_prompt_with_source;
 use super::e2_publish::ProducerPublishOutcome;
 use super::helpers::{
     acquire_generation_lock, context_metadata_patch, ensure_audience_prompt_within_cap,
@@ -110,20 +110,23 @@ pub(crate) async fn generate_letter_inner(
     // When an audience is explicitly selected, `build_letter_prompt` ignores
     // both `custom_letter_prompt` and `specialty_body` — skip validating the
     // unused custom prompt and skip the disk specialty lookup.
-    let specialty_body = if audience_id.is_none() {
+    let resolved_specialty = if audience_id.is_none() {
         ensure_prompt_within_cap(settings.custom_letter_prompt.as_deref(), "letter")?;
         tokio::select! {
             biased;
             _ = cancel.cancelled() => return Err(AppError::Cancelled),
-            res = resolve_specialty_prompt(state, &config, PackDocType::Letter) => res?,
+            res = resolve_specialty_prompt_with_source(state, &config, PackDocType::Letter) => res?,
         }
     } else {
         None
     };
     let specialty_prompt_digest = super::freshness::specialty_prompt_digest(
-        specialty_body.as_deref(),
+        resolved_specialty
+            .as_ref()
+            .map(|r| (r.body.as_str(), r.source)),
         settings.custom_letter_prompt.as_deref(),
     );
+    let specialty_body = resolved_specialty.map(|r| r.body);
 
     // ── Stage17 E2: capture pre-inference identity snapshot ────────
     // Letter generation only reads `soap_note` (never `transcript`), so only
