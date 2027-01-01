@@ -977,9 +977,33 @@ describe('RecordingsStore — Move all to Trash (D1/D2 contract)', () => {
     await expect(recordings.undoMoveAll()).resolves.toBe(1);
   });
 
-  it('undoMoveAll() with nothing captured is an error', async () => {
+  it('undoMoveAll() with nothing captured returns 0 without calling restoreRecordings (M7)', async () => {
     const { recordings } = await freshStore();
-    await expect(recordings.undoMoveAll()).rejects.toThrow(/no move-all to undo/i);
+    await expect(recordings.undoMoveAll()).resolves.toBe(0);
+    expect(mockRestoreRecordings).not.toHaveBeenCalled();
+  });
+
+  it('real-store undoMoveAll() after purgeTrashNow() returns 0 instead of throwing (M7)', async () => {
+    const idA = '3fa85f64-5717-4562-b3fc-2c963f66afa6';
+    mockDeleteAllRecordings.mockResolvedValueOnce({ count: 1, ids: [idA] });
+    mockPurgeTrashNow.mockResolvedValueOnce({
+      purged: 1,
+      protected: 0,
+      changed: 0,
+      cleanupPending: false,
+      cleanupBlocked: false,
+      purgedIds: [idA],
+    });
+    mockListTrashed.mockResolvedValue({ items: [], total: 0 });
+    const { recordings } = await freshStore();
+
+    await recordings.removeAll();
+    expect(recordings.lastDeletedAllIds).toEqual([idA]);
+
+    await recordings.purgeTrashNow([{ id: idA, deletedAt: '2026-11-01T00:00:00+00:00' }]);
+    expect(recordings.lastDeletedAllIds).toBeNull();
+    await expect(recordings.undoMoveAll()).resolves.toBe(0);
+    expect(mockRestoreRecordings).not.toHaveBeenCalled();
   });
 });
 
@@ -2287,6 +2311,138 @@ describe('RecordingsStore — Purge Now (manual trash purge)', () => {
       readIdSpy.mockRestore();
       vi.doUnmock('@tauri-apps/api/core');
     }
+  });
+
+  it('M5: loadTrashed() returns { applied, total } and purgeTrashNow() sets remainingAfterRefresh=null when superseded by a concurrent loadTrashed()', async () => {
+    const { recordings } = await freshStore();
+    recordings.trashedTotal = 5;
+
+    const purgeReload = deferred<{ items: unknown[]; total: number }>();
+    const concurrentReload = deferred<{ items: unknown[]; total: number }>();
+    mockPurgeTrashNow.mockResolvedValueOnce({
+      purged: 2,
+      protected: 0,
+      changed: 0,
+      cleanupPending: false,
+      cleanupBlocked: false,
+      purgedIds: purgePreview.candidates.map((c) => c.id),
+    });
+    mockListTrashed
+      .mockImplementationOnce(() => purgeReload.promise)
+      .mockImplementationOnce(() => concurrentReload.promise);
+
+    const purgePromise = recordings.purgeTrashNow(purgePreview.candidates);
+    // Let purgeTrashNowApi resolve and start its post-purge loadTrashed().
+    await Promise.resolve();
+    await Promise.resolve();
+
+    // A concurrent loadTrashed() supersedes the post-purge reload while it is in flight.
+    const concurrentPromise = recordings.loadTrashed();
+    // Superseded reload settles first with old/unapplied token -> remainingAfterRefresh MUST be null.
+    purgeReload.resolve({ items: [], total: 3 });
+    const outcome = await purgePromise;
+    expect(outcome.remainingAfterRefresh).toBeNull();
+    // Store total has not yet been updated by the still-in-flight concurrent reload.
+    expect(recordings.trashedTotal).toBe(5);
+
+    concurrentReload.resolve({ items: [], total: 3 });
+    await expect(concurrentPromise).resolves.toEqual({ applied: true, total: 3 });
+    expect(recordings.trashedTotal).toBe(3);
+  });
+
+  it('M6: purgeTrashNow() and remove() evict pipeline and generatedDrafts state (including cached PHI inspections)', async () => {
+    vi.resetModules();
+    const idA = purgePreview.candidates[0].id;
+    const idB = purgePreview.candidates[1].id;
+    const { recordings } = await import('./recordings.svelte');
+    const { pipeline } = await import('./pipeline.svelte');
+    const { generatedDrafts } = await import('./generatedDrafts.svelte');
+
+    pipeline.reset();
+    generatedDrafts.resetForTests();
+
+    const pipelineSpy = vi.spyOn(pipeline, 'evictRecordings');
+    const draftsSpy = vi.spyOn(generatedDrafts, 'evictRecordings');
+
+    // Seed pipeline state for idA and idB.
+    pipeline.state = {
+      current: {
+        recordingId: idA,
+        stage: 'completed',
+        error: null,
+        warning: null,
+        progress: null,
+        startedAt: 1000,
+        finishedAt: 2000,
+      },
+      active: {
+        [idA]: {
+          recordingId: idA,
+          stage: 'completed',
+          error: null,
+          warning: null,
+          progress: null,
+          startedAt: 1000,
+          finishedAt: 2000,
+        },
+        [idB]: {
+          recordingId: idB,
+          stage: 'failed',
+          error: 'err',
+          warning: null,
+          progress: null,
+          startedAt: 1000,
+          finishedAt: 2000,
+        },
+      },
+    };
+
+    // Seed generatedDrafts state for idA.
+    generatedDrafts.state = {
+      drafts: [
+        {
+          draftId: 'draft-1',
+          jobId: 'job-1',
+          recordingId: idA,
+          field: 'soap_note',
+          lifecycleState: 'unapplied',
+          source: 'persisted',
+          createdAt: '2026-11-01T00:00:00Z',
+          capturedTargetGeneration: '1',
+          observedTargetGeneration: '2',
+        } as never,
+      ],
+      loading: false,
+      recordingId: idA,
+    };
+
+    mockPurgeTrashNow.mockResolvedValueOnce({
+      purged: 1,
+      protected: 1,
+      changed: 0,
+      cleanupPending: false,
+      cleanupBlocked: false,
+      purgedIds: [idA],
+    });
+    mockListTrashed.mockResolvedValueOnce({ items: [], total: 1 });
+
+    await recordings.purgeTrashNow(purgePreview.candidates);
+
+    expect(pipelineSpy).toHaveBeenCalledWith([idA]);
+    expect(draftsSpy).toHaveBeenCalledWith([idA]);
+    expect(pipeline.state.current).toBeNull();
+    expect(pipeline.state.active[idA]).toBeUndefined();
+    expect(pipeline.state.active[idB]).toBeDefined();
+    expect(generatedDrafts.state.drafts).toEqual([]);
+    expect(generatedDrafts.state.recordingId).toBeNull();
+
+    // Move-to-Trash (remove) also evicts pipeline and generatedDrafts for idB.
+    mockDeleteRecording.mockResolvedValueOnce(undefined);
+    mockCountRecordings.mockResolvedValueOnce(0);
+    mockListCreationTimes.mockResolvedValueOnce([]);
+    mockListTrashed.mockResolvedValueOnce({ items: [], total: 2 });
+    await recordings.remove(idB);
+    expect(pipeline.state.active[idB]).toBeUndefined();
   });
 });
 

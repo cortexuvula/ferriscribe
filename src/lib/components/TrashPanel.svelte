@@ -63,7 +63,19 @@
     statusSeq += 1;
   }
 
+  function clearStatus() {
+    statusMessage = '';
+    statusSeverity = 'polite';
+  }
+
+  function clearPoliteStatus() {
+    if (statusSeverity !== 'warning') {
+      statusMessage = '';
+    }
+  }
+
   async function retryLoad() {
+    clearPoliteStatus();
     await recordings.loadTrashed();
   }
 
@@ -78,6 +90,7 @@
   /// never to document.body.
   async function restoreRow(id: string) {
     if (restoreRowDisabled) return;
+    clearPoliteStatus();
     // Pick the fallback BEFORE the await: the row may leave `filtered`.
     const ids = filtered.map((r) => r.id);
     const nextId = ids[ids.indexOf(id) + 1];
@@ -117,6 +130,18 @@
   let purgeBusy = $state(false);
   /// True while the NON-destructive preview fetch is in flight.
   let previewing = $state(false);
+  let purgeBtn = $state<HTMLButtonElement | undefined>(undefined);
+
+  // Reset bulk-restore dialog flags if background retention/sync empties
+  // Trash while a dialog is open, rather than hiding it behind a compound
+  // `{#if flag && trashedTotal > 0}` guard that would spontaneously reopen
+  // the dialog if a recording later enters Trash.
+  $effect(() => {
+    if (recordings.trashedTotal === 0 && !recordings.restoring) {
+      showRestoreAll = false;
+      showRestoreByDate = false;
+    }
+  });
 
   const trashBusy = $derived(
     recordings.trashedLoading ||
@@ -132,9 +157,22 @@
   const restoreRowDisabled = $derived(trashBusy);
   const loadMoreDisabled = $derived(recordings.trashedLoadingMore || trashBusy);
 
+  function restoreFocusAfterPurge(preferHeading = false) {
+    requestAnimationFrame(() => {
+      if (!mounted) return;
+      const target =
+        !preferHeading && purgeBtn && !purgeBtn.disabled
+          ? purgeBtn
+          : (document.querySelector('[data-trash-heading]') as HTMLElement | null);
+      target?.focus();
+    });
+  }
+
   async function startPurge() {
-    if (purgeDisabled) return;
+    if (purgeDisabled || showPurge) return;
+    clearPoliteStatus();
     previewing = true;
+    let openedDialog = false;
     try {
       const preview = await recordings.previewTrashPurge();
       if (!mounted) return;
@@ -142,37 +180,57 @@
         if (preview.protectedCount === 0) {
           // Backend says Trash is empty — refresh so stale rows/counts clear
           // instead of lingering beside "Trash is already empty.".
+          const refresh = await recordings.loadTrashed();
+          if (!mounted) return;
+          // L6a: never announce "Trash is already empty." if the follow-up
+          // reload failed (or was superseded) and left Trash in an error state.
+          if (recordings.trashedError !== null || (refresh !== undefined && !refresh.applied)) {
+            return;
+          }
+          announce('Trash is already empty.');
+          return;
+        }
+        // Protected-only preview: refresh Trash when displayed counts are
+        // stale relative to the authoritative protected count, and report the
+        // exact count with retry guidance (Spec #4).
+        if (preview.protectedCount !== recordings.trashedTotal) {
           await recordings.loadTrashed();
           if (!mounted) return;
         }
-        // Nothing eligible — never open a destructive dialog, never claim
-        // an empty Trash while protected rows remain.
+        const protNoun = preview.protectedCount === 1 ? 'recording' : 'recordings';
+        const protVerb = preview.protectedCount === 1 ? 'was' : 'were';
         announce(
-          preview.protectedCount > 0
-            ? 'Nothing in Trash can be purged right now. Recordings still encrypting were kept.'
-            : 'Trash is already empty.',
+          `Nothing in Trash can be purged right now. ${preview.protectedCount} ${protNoun} still encrypting ${protVerb} kept — try again later.`,
         );
         return;
       }
       purgePreview = preview; // FROZEN — the dialog confirms exactly this set
+      openedDialog = true;
       showPurge = true;
     } catch (err) {
       console.error('Failed to preview Trash purge:', sanitizedErr(err));
       toasts.error(`Couldn't load the purge preview: ${sanitizedErr(err)}`);
     } finally {
       previewing = false;
+      if (!openedDialog && mounted) {
+        restoreFocusAfterPurge(recordings.trashedTotal === 0);
+      }
     }
   }
 
   async function confirmPurge() {
+    if (purgeBusy || recordings.purging) return;
     const candidates = purgePreview?.candidates;
-    // Close the dialog BEFORE the await: a double-click hits nothing, and
-    // the store's in-flight guard rejects any racing second call.
+    const previewProtectedCount = purgePreview?.protectedCount ?? 0;
+    // Close the dialog and clear the frozen preview BEFORE the await: a
+    // double-activation hits the entry guard above instead of triggering a
+    // spurious "already in progress" toast or resetting `purgeBusy`.
     showPurge = false;
+    purgePreview = null;
     if (!candidates || candidates.length === 0) {
-      purgePreview = null;
       return;
     }
+    clearPoliteStatus();
     purgeBusy = true;
     let succeeded = false;
     try {
@@ -180,9 +238,37 @@
       succeeded = true;
       const noun = (n: number) => (n === 1 ? 'recording' : 'recordings');
       const parts = [`${result.purged} ${noun(result.purged)} permanently deleted.`];
-      if (result.protected > 0) {
+
+      // M5: Prefer the explicit post-purge refresh total returned by the store
+      // (non-null ONLY when the post-commit loadTrashed() won the token and
+      // applied cleanly), falling back only for mocks that omit the field.
+      const remainingAfterRefresh =
+        'remainingAfterRefresh' in result
+          ? result.remainingAfterRefresh
+          : recordings.trashedError === null && !recordings.trashedLoading
+            ? recordings.trashedTotal
+            : null;
+
+      // M4: Report both rows that flipped mid-flight (`result.protected`) AND
+      // already-encrypting rows excluded at preview time (`result.remainingProtected`,
+      // falling back to `previewProtectedCount` when rows still remain).
+      let effectiveProtected = result.protected;
+      if (typeof result.remainingProtected === 'number') {
+        effectiveProtected = Math.max(result.protected, result.remainingProtected);
+      } else if (
+        previewProtectedCount > 0 &&
+        (remainingAfterRefresh === null ? recordings.trashedTotal > 0 : remainingAfterRefresh > 0)
+      ) {
+        const cappedPreviewProtected =
+          remainingAfterRefresh !== null
+            ? Math.min(previewProtectedCount, remainingAfterRefresh)
+            : previewProtectedCount;
+        effectiveProtected = Math.max(result.protected, cappedPreviewProtected);
+      }
+
+      if (effectiveProtected > 0) {
         parts.push(
-          `${result.protected} ${noun(result.protected)} still encrypting ${result.protected === 1 ? 'was' : 'were'} kept — try again later.`,
+          `${effectiveProtected} ${noun(effectiveProtected)} still encrypting ${effectiveProtected === 1 ? 'was' : 'were'} kept — try again later.`,
         );
       }
       if (result.changed > 0) {
@@ -201,23 +287,26 @@
         // legacy unbound work) — never promise automatic completion.
         parts.push('Some audio cleanup could not continue automatically and needs attention.');
       }
-      // Remaining-count (Codie S1): only from the store's POST-purge
-      // refresh, and only when that refresh succeeded — a failed reload
-      // must not invent a count (trashedError is set in that case).
-      if (recordings.trashedError === null && recordings.trashedTotal > 0) {
+      // Remaining-count (Codie S1 / M5): ONLY from a post-purge refresh that
+      // actually won the token and succeeded — a failed or superseded reload
+      // must not announce a stale pre-purge count.
+      if (remainingAfterRefresh !== null && remainingAfterRefresh > 0) {
         // T3: conjugate the verb with the count ("1 recording remains",
-        // "2 recordings remain"). The total itself still derives ONLY from
-        // the successful post-purge list read.
+        // "2 recordings remain").
         parts.push(
-          `${recordings.trashedTotal} ${noun(recordings.trashedTotal)} ${recordings.trashedTotal === 1 ? 'remains' : 'remain'} in Trash.`,
+          `${remainingAfterRefresh} ${noun(remainingAfterRefresh)} ${remainingAfterRefresh === 1 ? 'remains' : 'remain'} in Trash.`,
         );
       }
       const message = parts.join(' ');
       if (!mounted) {
-        // If the clinician switched tabs mid-purge, never silently drop a
-        // blocked PHI cleanup warning — surface it globally via toast.
+        // If the clinician switched tabs mid-purge, never silently drop
+        // outcomes: blocked cleanup stays a persistent error toast, and
+        // non-blocked outcomes (purged/protected/changed/pending) surface
+        // via toast so Spec #4 feedback is preserved across tab switches.
         if (result.cleanupBlocked) {
           toasts.error(message);
+        } else {
+          toasts.success(message);
         }
         return;
       }
@@ -230,15 +319,11 @@
     } finally {
       purgePreview = null;
       purgeBusy = false;
-      if (succeeded && mounted) {
-        // The purge button may now be disabled (Trash emptied) — focus()
-        // on a disabled button is a no-op, so move focus to the heading.
-        requestAnimationFrame(() => {
-          if (!mounted) return;
-          (
-            document.querySelector('[data-trash-heading]') as HTMLElement | null
-          )?.focus();
-        });
+      if (mounted) {
+        // On success, the purge button may now be disabled (Trash emptied) —
+        // move focus to the heading; on failure, return focus to the enabled
+        // Purge Now button so retry is one keypress away.
+        restoreFocusAfterPurge(succeeded);
       }
     }
   }
@@ -246,9 +331,11 @@
   /// "Restore all" — operates on EVERY trashed recording (the dialog says
   /// so), not the loaded page or the active search filter. Duplicate
   /// submissions are one restore: the dialog closes before the await and
-  /// the store's in-flight guard rejects any racing second call.
+  /// the entry guard + store's in-flight guard reject any racing second call.
   async function confirmRestoreAll() {
+    if (recordings.restoring || recordings.purging) return;
     showRestoreAll = false;
+    clearPoliteStatus();
     try {
       const count = await recordings.restoreAllFromTrash();
       if (!mounted) return;
@@ -281,6 +368,7 @@
     </span>
     <div class="trash-actions">
       <button
+        type="button"
         class="btn-restore-date"
         onclick={() => (showRestoreByDate = true)}
         disabled={restoreBulkDisabled}
@@ -288,6 +376,7 @@
         Restore by deletion date…
       </button>
       <button
+        type="button"
         class="btn-restore-all"
         onclick={() => (showRestoreAll = true)}
         disabled={restoreBulkDisabled}
@@ -295,7 +384,9 @@
         Restore all…
       </button>
       <button
+        type="button"
         class="btn-purge-now"
+        bind:this={purgeBtn}
         onclick={startPurge}
         disabled={purgeDisabled}
       >
@@ -312,7 +403,7 @@
     onSearch={(q) => (searchQuery = q)}
   />
 
-  {#if searchQuery.trim() !== ''}
+  {#if searchQuery.trim() !== '' && recordings.trashedTotal > 0}
     <!-- Static match count — deliberately NOT a live region (D9: one polite
          status region per view, reserved for previews/completions). -->
     <p class="match-line">
@@ -327,13 +418,27 @@
     role="status"
     aria-live="polite"
   >{#if statusSeverity !== 'warning' && statusMessage !== ''}{#key statusSeq}<span>{statusMessage}</span>{/key}{/if}</div>
-  {#if statusSeverity === 'warning' && statusMessage !== ''}
+  <div
+    class="trash-status-alert-wrap"
+    class:sr-only={statusSeverity !== 'warning' || statusMessage === ''}
+    aria-live="assertive"
+    aria-atomic="true"
+  >
     <div
       class="trash-status trash-status--warning"
-      role="alert"
-      aria-live="assertive"
-    >{#key statusSeq}<span>{statusMessage}</span>{/key}</div>
-  {/if}
+      role={statusSeverity === 'warning' && statusMessage !== '' ? 'alert' : undefined}
+    >{#if statusSeverity === 'warning' && statusMessage !== ''}{#key statusSeq}<span>{statusMessage}</span>{/key}{/if}</div>
+    {#if statusSeverity === 'warning' && statusMessage !== ''}
+      <button
+        type="button"
+        class="btn-dismiss-status"
+        onclick={clearStatus}
+        aria-label="Dismiss warning"
+      >
+        Dismiss
+      </button>
+    {/if}
+  </div>
 
   <div class="trash-list">
     {#if recordings.trashedLoading}
@@ -345,12 +450,12 @@
       <!-- A load failure must NEVER render as an empty trash. -->
       <div class="state-msg">
         <p>Couldn't load Trash. Try again.</p>
-        <button class="btn-retry" onclick={retryLoad}>Retry</button>
+        <button type="button" class="btn-retry" onclick={retryLoad}>Retry</button>
       </div>
 
     {:else if recordings.trashedTotal === 0}
       <div class="state-msg">
-        <div class="state-icon">🗑️</div>
+        <div class="state-icon" aria-hidden="true">🗑️</div>
         <p>Trash is empty.</p>
         <p class="hint">
           Recordings are eligible for permanent deletion after {retentionDays} days in Trash.
@@ -403,7 +508,7 @@
   </div>
 </div>
 
-{#if showRestoreAll && recordings.trashedTotal > 0}
+{#if showRestoreAll}
   {@const restoreAllN = recordings.trashedTotal}
   {@const restoreAllNoun = restoreAllN === 1 ? 'recording' : 'recordings'}
   <ConfirmDialog
@@ -417,9 +522,14 @@
   />
 {/if}
 
-{#if showRestoreByDate && recordings.trashedTotal > 0}
+{#if showRestoreByDate}
   <RestoreByDateDialog
-    onClose={() => (showRestoreByDate = false)}
+    onClose={() => {
+      showRestoreByDate = false;
+      if (recordings.trashedTotal === 0) {
+        restoreFocusAfterPurge(true);
+      }
+    }}
     onAnnounce={announce}
   />
 {/if}
@@ -434,10 +544,12 @@
     message={`This permanently deletes every recording in Trash — including any outside your current search and loaded pages — erasing their audio, transcripts, SOAP notes and generated documents forever. There is no undo.${protectedN > 0 ? ` ${protectedN} ${protectedN === 1 ? 'recording' : 'recordings'} still encrypting will be kept.` : ''}`}
     confirmLabel={`Purge ${purgeN} ${purgeNoun} now`}
     danger={true}
+    restoreFocusTo={purgeBtn ?? null}
     onConfirm={confirmPurge}
     onCancel={() => {
       showPurge = false;
       purgePreview = null;
+      restoreFocusAfterPurge(false);
     }}
   />
 {/if}
@@ -581,6 +693,38 @@
   .trash-status--warning {
     background: color-mix(in srgb, var(--warning) 12%, transparent);
     border-color: color-mix(in srgb, var(--warning) 45%, transparent);
+  }
+
+  .trash-status-alert-wrap {
+    display: flex;
+    flex-wrap: wrap;
+    align-items: flex-start;
+    gap: 8px;
+    margin: 8px 12px 0;
+    min-width: 0;
+  }
+
+  .trash-status-alert-wrap .trash-status {
+    flex: 1 1 auto;
+    margin: 0;
+  }
+
+  .btn-dismiss-status {
+    padding: 4px 10px;
+    font-size: 12px;
+    font-weight: 500;
+    color: var(--text-primary);
+    background-color: transparent;
+    border: 1px solid var(--border);
+    border-radius: var(--radius-sm);
+    cursor: pointer;
+    flex-shrink: 0;
+    max-width: 100%;
+  }
+
+  .btn-dismiss-status:hover {
+    background-color: var(--bg-hover);
+    border-color: var(--accent);
   }
 
   .trash-list {

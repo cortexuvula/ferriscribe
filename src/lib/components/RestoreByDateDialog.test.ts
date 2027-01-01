@@ -247,6 +247,56 @@ describe('RestoreByDateDialog — restore', () => {
     await waitFor(() => expect(onClose).toHaveBeenCalled());
     expect(mockRestoreTrashedOnDate).toHaveBeenCalledTimes(1);
   });
+
+  it('Escape does NOT close the dialog while restoring is in flight', async () => {
+    const onClose = vi.fn();
+    const onAnnounce = vi.fn();
+    await previewedDialog(onClose, onAnnounce);
+    let resolveRestore: (n: number) => void = () => {};
+    mockRestoreTrashedOnDate.mockImplementationOnce(
+      () => new Promise((res) => { resolveRestore = res; }),
+    );
+
+    await fireEvent.click(screen.getByRole('button', { name: 'Restore 4 recordings' }));
+    expect(screen.getByText('Restoring…')).toBeTruthy();
+
+    await fireEvent.keyDown(window, { key: 'Escape' });
+    expect(onClose).not.toHaveBeenCalled();
+
+    resolveRestore(4);
+    await waitFor(() => expect(onClose).toHaveBeenCalledTimes(1));
+  });
+
+  it('unmounting mid-restore followed by rejection does not fire an orphan recount IPC', async () => {
+    const errSpy = vi.spyOn(console, 'error').mockImplementation(() => {});
+    const onClose = vi.fn();
+    const onAnnounce = vi.fn();
+    mockCountTrashedOnDate.mockResolvedValueOnce(4);
+    const { unmount } = render(RestoreByDateDialog, {
+      onClose: () => onClose(),
+      onAnnounce: (m: string) => onAnnounce(m),
+    });
+    const day = new Date();
+    day.setDate(day.getDate() - 2);
+    const input = screen.getByLabelText('Deleted on') as HTMLInputElement;
+    await fireEvent.input(input, { target: { value: localIso(day) } });
+    await fireEvent.change(input, { target: { value: localIso(day) } });
+    await screen.findByRole('button', { name: 'Restore 4 recordings' });
+
+    let rejectRestore!: (e: Error) => void;
+    mockRestoreTrashedOnDate.mockImplementationOnce(
+      () => new Promise((_, rej) => { rejectRestore = rej; }),
+    );
+    await fireEvent.click(screen.getByRole('button', { name: 'Restore 4 recordings' }));
+    expect(mockCountTrashedOnDate).toHaveBeenCalledTimes(1);
+
+    unmount();
+    rejectRestore(new Error('db busy'));
+    await Promise.resolve();
+    await Promise.resolve();
+    expect(mockCountTrashedOnDate).toHaveBeenCalledTimes(1);
+    errSpy.mockRestore();
+  });
 });
 
 describe('RestoreByDateDialog — stale count guard', () => {

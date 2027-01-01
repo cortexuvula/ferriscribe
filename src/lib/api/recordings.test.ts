@@ -203,7 +203,7 @@ describe('recordings api — Purge Now', () => {
     expect(invokeMock).toHaveBeenCalledWith('count_soft_deleted_older_than', { days: 7 });
   });
 
-  it('purgeTrashNow forwards the EXACT reviewed candidate set and returns cleanupBlocked + purgedIds', async () => {
+  it('purgeTrashNow forwards the EXACT reviewed candidate set and returns cleanupBlocked + purgedIds + remainingProtected + blockedByCategory', async () => {
     const wireResult = {
       purged: 2,
       protected: 0,
@@ -214,6 +214,8 @@ describe('recordings api — Purge Now', () => {
         '3fa85f64-5717-4562-b3fc-2c963f66afa6',
         '0c0f1a2b-3c4d-5e6f-7a8b-9c0d1e2f3a4b',
       ],
+      remainingProtected: 1,
+      blockedByCategory: { surviving_owner: 1 },
     };
     invokeMock.mockResolvedValueOnce(wireResult);
     const candidates = [

@@ -31,6 +31,10 @@
      *  'dialog' for message-heavy prompts that don't demand immediate
      *  attention. */
     role?: 'alertdialog' | 'dialog';
+    /** Optional explicit element to restore focus to when the dialog closes.
+     *  Useful when an async pre-flight disabled the invoker (which causes
+     *  browsers to blur it to document.body before the dialog mounts). */
+    restoreFocusTo?: HTMLElement | null;
     onConfirm: () => void;
     onCancel: () => void;
   }
@@ -45,6 +49,7 @@
     confirmOnly = false,
     tallBody = false,
     role = 'alertdialog',
+    restoreFocusTo = null,
     onConfirm,
     onCancel,
   }: Props = $props();
@@ -63,7 +68,7 @@
   $effect(() => {
     if (open && root) {
       unregister = pushOverlay(root);
-      restoreFocus = (document.activeElement as HTMLElement) ?? null;
+      restoreFocus = restoreFocusTo ?? ((document.activeElement as HTMLElement) ?? null);
       const cancel = root.querySelector<HTMLButtonElement>('.btn-cancel');
       (cancel ?? root.querySelector<HTMLButtonElement>('.btn-confirm'))?.focus();
       return () => {
@@ -102,7 +107,7 @@
       aria-describedby={bodyId}
     >
       <div class="confirm-header">
-        <span class="confirm-icon" class:danger>{danger ? '⚠' : '?'}</span>
+        <span class="confirm-icon" class:danger aria-hidden="true">{danger ? '⚠' : '?'}</span>
         <span class="confirm-title">{title}</span>
       </div>
       <div class="confirm-body" class:tall={tallBody}>
@@ -110,9 +115,10 @@
       </div>
       <div class="confirm-actions">
         {#if !confirmOnly}
-          <button class="btn-cancel" onclick={onCancel}>{cancelLabel}</button>
+          <button type="button" class="btn-cancel" onclick={onCancel}>{cancelLabel}</button>
         {/if}
         <button
+          type="button"
           class="btn-confirm"
           class:danger={!confirmOnly && danger}
           class:solo={confirmOnly}

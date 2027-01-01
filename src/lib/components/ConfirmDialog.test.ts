@@ -133,4 +133,28 @@ describe('ConfirmDialog — long content and caller modes (Stage13 T1)', () => {
     expect(document.getElementById(describedBy)?.textContent).toBe(body);
     expect(screen.getByRole('button', { name: 'Delete' })).toBeTruthy();
   });
+
+  it('restores focus to explicit restoreFocusTo target even when document.activeElement was body on mount, and marks icon aria-hidden', () => {
+    const invoker = document.createElement('button');
+    invoker.textContent = 'Invoker';
+    document.body.appendChild(invoker);
+    document.body.focus();
+
+    const { unmount } = render(ConfirmDialog, {
+      open: true,
+      title: 'Purge?',
+      message: 'Confirm purge.',
+      restoreFocusTo: invoker,
+      onConfirm: () => {},
+      onCancel: () => {},
+    });
+
+    const icon = document.querySelector('.confirm-icon');
+    expect(icon?.getAttribute('aria-hidden')).toBe('true');
+    expect(document.activeElement).toBe(screen.getByRole('button', { name: 'Cancel' }));
+
+    unmount();
+    expect(document.activeElement).toBe(invoker);
+    invoker.remove();
+  });
 });

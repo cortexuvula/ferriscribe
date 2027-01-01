@@ -319,7 +319,9 @@ class AudioStore {
 
   /** Clear `lastRecordingId` (and its health verdict) when that recording has
    *  been trashed or permanently purged, so RecordTab never points "Process
-   *  Recording" at a recording that is no longer active. Never touches an
+   *  Recording" at a recording that is no longer active. When `state` was
+   *  `'stopped'`, resets to `'idle'` so stale "Your recording has been saved"
+   *  copy does not linger for a trashed/purged recording. Never touches an
    *  in-progress live capture (`recording` / `paused`). */
   clearLastRecordingIf(ids: Iterable<string>): void {
     const current = this.state.lastRecordingId;
@@ -330,6 +332,7 @@ class AudioStore {
       if (id === current) {
         this.state = {
           ...this.state,
+          state: this.state.state === 'stopped' ? 'idle' : this.state.state,
           lastRecordingId: null,
           lastRecordingHealth: null,
         };

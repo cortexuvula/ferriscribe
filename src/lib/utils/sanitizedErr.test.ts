@@ -14,7 +14,7 @@
  *   - The exact toast texts the trash surfaces render with it.
  */
 import { describe, it, expect } from 'vitest';
-import { sanitizedErr, GENERIC_ERROR_TEXT } from './sanitizedErr';
+import { sanitizedErr, GENERIC_ERROR_TEXT, SECURITY_ERROR_TEXT } from './sanitizedErr';
 
 const UUID = '3fa85f64-5717-4562-b3fc-2c963f66afa6';
 
@@ -63,6 +63,24 @@ describe('sanitizedErr — everything else collapses to the generic string', () 
 
   it('does not match an id reference embedded in a larger word', () => {
     expect(sanitizedErr(`avrecording ${UUID}`)).toBe(GENERIC_ERROR_TEXT);
+  });
+});
+
+describe('sanitizedErr — allowlisted structured AppError kinds', () => {
+  it('maps AppError::Security to static PHI-free keychain guidance without echoing raw text', () => {
+    const err = {
+      kind: 'Security',
+      message: 'Keychain locked while verifying Smith_John_2026.wav.enc',
+    };
+    expect(sanitizedErr(err)).toBe(SECURITY_ERROR_TEXT);
+    expect(sanitizedErr(err)).not.toContain('Smith');
+    expect(sanitizedErr(err)).not.toContain('2026.wav');
+  });
+
+  it('still keeps a safe recording <uuid> reference even on Security errors', () => {
+    expect(
+      sanitizedErr({ kind: 'Security', message: `cannot unlock key for recording ${UUID}` }),
+    ).toBe(`recording ${UUID}`);
   });
 });
 
