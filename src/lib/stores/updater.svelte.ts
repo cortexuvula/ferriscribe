@@ -1,12 +1,30 @@
-import { check } from '@tauri-apps/plugin-updater';
+import { check, type DownloadEvent, type Update } from '@tauri-apps/plugin-updater';
 import { invoke } from '@tauri-apps/api/core';
 import { settings } from './settings.svelte';
 import { toasts } from './toasts.svelte';
 import { formatError } from '../types/errors';
 
+/** Detect Windows where `tauri-plugin-updater`'s `install()` /
+ *  `downloadAndInstall()` launches the NSIS/MSI installer and immediately
+ *  exits the running process, bypassing `restart_app`'s coordinated
+ *  safe-shutdown barrier unless download and install are separated.
+ *  Uses word-boundary matching so `"darwin"` never false-positives on `"win"`. */
+export function isWindowsPlatform(): boolean {
+  if (typeof navigator === 'undefined') return false;
+  const uaDataPlatform = (
+    navigator as Navigator & { userAgentData?: { platform?: string } }
+  ).userAgentData?.platform;
+  const combined =
+    `${uaDataPlatform ?? ''} ${navigator.platform ?? ''} ${navigator.userAgent ?? ''}`.toLowerCase();
+  return /\bwin(dows|32|64)?\b/.test(combined) || combined.includes('windows');
+}
+
 /** Map backend `restart_app` errors (structured Rust `AppError` or plain
  *  `Error`/string) to clinician-actionable guidance. */
-export function formatRestartError(err: unknown): string {
+export function formatRestartError(
+  err: unknown,
+  options?: { stage?: 'restart' | 'install' },
+): string {
   const raw = formatError(err);
   if (raw.includes('RESTART_REFUSED_RECORDING_ACTIVE')) {
     return 'Restart paused — stop the recording first, then tap Restart now. Your recording is safe.';
@@ -16,6 +34,21 @@ export function formatRestartError(err: unknown): string {
   }
   if (raw.includes('RESTART_REFUSED_RETRY_DRAFTS_UNPERSISTED')) {
     return 'Restart paused — generated drafts are still waiting to be saved. Use Retry Save Draft, then tap Restart now.';
+  }
+  if (raw.includes('EDIT_FRONTIER_REFUSED: file export still writing')) {
+    return 'Restart paused — a file export is still writing. Wait for it to finish, then try again.';
+  }
+  if (raw.includes('EDIT_FRONTIER_REFUSED: recording/export active')) {
+    return 'Restart paused — a recording or file export is still active. Finish it first, then try again.';
+  }
+  if (raw.includes('EDIT_FRONTIER_REFUSED')) {
+    return 'Restart paused — pending edits could not be saved yet. Check the editor, save your work, then try again.';
+  }
+  if (raw.includes('EDIT_FRONTIER_BUSY')) {
+    return 'Restart paused — another shutdown or restart is already in progress. Try again in a moment.';
+  }
+  if (options?.stage === 'install') {
+    return `Could not launch the update installer: ${raw}. The update is still downloaded — try again when ready.`;
   }
   return `Could not restart automatically: ${raw}. Please save your work and restart FerriScribe manually.`;
 }
@@ -30,42 +63,84 @@ class UpdaterStore {
   availableVersion = $state<string | null>(null);
   downloadProgress = $state<number>(0);
   errorMessage = $state<string | null>(null);
-  /// Set when `relaunch()` fails — the update is installed but the restart
-  /// command itself refused or errored. The UI surfaces this inline and via
-  /// a toast so the user is never left staring at a dead "Restart now" button.
+  /// Set when `relaunch()` fails — the update is installed (or downloaded on
+  /// Windows) but the restart/install step itself refused or errored. The UI
+  /// surfaces this inline and via a toast so the user is never left staring
+  /// at a dead "Restart now" / "Install & Restart" button.
   restartError = $state<string | null>(null);
   lastCheckedAt = $state<Date | null>(null);
-  /// An update has been downloaded and installed but the app has NOT been
-  /// relaunched yet — including across a refused restart. This is SEPARATE
-  /// from `state` (banner visibility): "Later" after install dismisses the
-  /// banner without losing the restart obligation, and an intervening
-  /// auto-check (which finds the still-pending version) must not clobber
-  /// it. Cleared only by a successful relaunch.
+  /// An update has been downloaded/installed and is awaiting restart/apply —
+  /// including across a refused restart. This is SEPARATE from `state` (banner
+  /// visibility): "Later" after download/install dismisses the banner without
+  /// losing the restart obligation, and an intervening auto-check (which finds
+  /// the still-pending version) must not clobber it. Cleared only by a
+  /// successful relaunch/install.
   pendingRestart = $state<string | null>(null);
+  /// True on Windows when the installer package has been downloaded & verified
+  /// via `update.download()` and is waiting to run safe shutdown +
+  /// `update.install()` on user confirmation (`relaunch()`).
+  pendingWindowsInstall = $state<boolean>(false);
+  /// True while `relaunch()` (safe shutdown + restart or Windows installer
+  /// launch) is in flight, preventing duplicate concurrent clicks.
+  relaunching = $state<boolean>(false);
 
   private intervalId: ReturnType<typeof setInterval> | null = null;
+  /// Downloaded `Update` handle held on Windows between `update.download()`
+  /// and `update.install()` so the clinician can run safe shutdown first and
+  /// retry without re-downloading if shutdown is refused or UAC is cancelled.
+  private downloadedUpdate: Update | null = null;
+
+  private async releaseDownloadedUpdate(): Promise<void> {
+    const prev = this.downloadedUpdate;
+    this.downloadedUpdate = null;
+    this.pendingWindowsInstall = false;
+    if (prev && typeof prev.close === 'function') {
+      await prev.close().catch(() => {});
+    }
+  }
+
+  /// @internal Reset transient downloaded-update state (for unit tests).
+  async resetForTest(): Promise<void> {
+    this.stopAutoCheck();
+    await this.releaseDownloadedUpdate();
+    this.state = 'idle';
+    this.availableVersion = null;
+    this.downloadProgress = 0;
+    this.errorMessage = null;
+    this.restartError = null;
+    this.lastCheckedAt = null;
+    this.pendingRestart = null;
+    this.relaunching = false;
+  }
 
   /// Check GitHub Releases for a newer version. Safe to call regardless of the
   /// `auto_update_check` setting (manual check is always available). Sets
   /// `state` to `available` if a newer version exists, or back to `idle` if
   /// up-to-date. Errors set `state = 'error'` with a message.
   async checkForUpdate(): Promise<void> {
-    if (this.state === 'checking' || this.state === 'downloading') return;
+    if (this.state === 'checking' || this.state === 'downloading' || this.relaunching) return;
     this.state = 'checking';
     this.errorMessage = null;
     try {
       const update = await check();
       this.lastCheckedAt = new Date();
-      if (update?.available) {
-        this.availableVersion = update.version;
-        // If an update is already installed-but-not-restarted, "available"
-        // means the pending one — surface the restart, not a re-download.
-        this.state = this.pendingRestart !== null ? 'installed' : 'available';
-      } else {
-        this.availableVersion = null;
-        // No update available per the endpoint, but one is already
-        // installed and un-restarted: the restart obligation stands.
-        this.state = this.pendingRestart !== null ? 'installed' : 'idle';
+      try {
+        if (update?.available) {
+          this.availableVersion = update.version;
+          // If an update is already installed/downloaded-but-not-restarted,
+          // "available" means the pending one — surface the restart, not a
+          // re-download.
+          this.state = this.pendingRestart !== null ? 'installed' : 'available';
+        } else {
+          this.availableVersion = null;
+          // No update available per the endpoint, but one is already
+          // installed/downloaded and un-restarted: the obligation stands.
+          this.state = this.pendingRestart !== null ? 'installed' : 'idle';
+        }
+      } finally {
+        if (update && typeof update.close === 'function') {
+          await update.close().catch(() => {});
+        }
       }
     } catch (e) {
       this.availableVersion = null;
@@ -82,23 +157,40 @@ class UpdaterStore {
     }
   }
 
-  /// Download + verify signature + install the update. Called when the user
-  /// clicks "Download & Install" on the banner. On success, sets
-  /// `state = 'installed'` and the UI prompts to relaunch.
+  /// Download + verify signature (+ install on macOS/Linux). Called when the
+  /// user clicks "Download & Install" on the banner or Settings → About.
+  ///
+  /// - **macOS / Linux:** `update.downloadAndInstall()` stages the new bundle
+  ///   or AppImage and returns without exiting; the user then triggers
+  ///   `relaunch()` → `restart_app` (which runs `prepare_restart`).
+  /// - **Windows:** `update.downloadAndInstall()` launches the NSIS/MSI
+  ///   installer and IMMEDIATELY calls `std::process::exit(0)`, bypassing
+  ///   safe shutdown! Instead, we call `update.download()` here (which
+  ///   downloads + verifies the signature while keeping the app usable), hold
+  ///   the downloaded `Update` handle, and transition to `'installed'`
+  ///   (`pendingWindowsInstall = true`) so `relaunch()` runs the safe-shutdown
+  ///   barrier (`prepare_external_install`) BEFORE invoking `update.install()`.
   async downloadAndInstall(): Promise<void> {
-    if (this.state === 'downloading') return;
+    if (this.state === 'downloading' || this.relaunching) return;
     this.state = 'downloading';
     this.downloadProgress = 0;
     this.errorMessage = null;
+    this.restartError = null;
+    let update: Update | null = null;
+    let keepUpdateHandle = false;
     try {
-      const update = await check();
+      update = await check();
       if (!update?.available) {
-        this.state = 'idle';
+        this.state = this.pendingRestart !== null ? 'installed' : 'idle';
         return;
+      }
+      const version = update.version || this.availableVersion;
+      if (update.version) {
+        this.availableVersion = update.version;
       }
       let totalContentLength = 0;
       let downloaded = 0;
-      await update.downloadAndInstall((event) => {
+      const onProgress = (event: DownloadEvent) => {
         switch (event.event) {
           case 'Started':
             totalContentLength = event.data.contentLength ?? 0;
@@ -113,11 +205,23 @@ class UpdaterStore {
             this.downloadProgress = 100;
             break;
         }
-      });
+      };
+
+      if (isWindowsPlatform()) {
+        await update.download(onProgress);
+        await this.releaseDownloadedUpdate();
+        this.downloadedUpdate = update;
+        this.pendingWindowsInstall = true;
+        keepUpdateHandle = true;
+      } else {
+        await update.downloadAndInstall(onProgress);
+        await this.releaseDownloadedUpdate();
+      }
+
       this.state = 'installed';
       // Track the pending restart independently of banner visibility —
       // see the field doc. Survives dismiss() and intervening checks.
-      this.pendingRestart = this.availableVersion;
+      this.pendingRestart = version;
     } catch (e) {
       this.state = 'error';
       const raw = formatError(e);
@@ -126,45 +230,106 @@ class UpdaterStore {
       } else {
         this.errorMessage = raw;
       }
+    } finally {
+      if (!keepUpdateHandle && update && typeof update.close === 'function') {
+        await update.close().catch(() => {});
+      }
     }
   }
 
-  /// Relaunch the app after a successful install. Uses the backend's
-  /// `restart_app` — NOT the plugin-process `relaunch()`: the plugin path
-  /// ends in std::process::exit(0), whose C++ static-destructor run aborts
-  /// (ONNX Runtime / kaldi-native-fbank teardown with live worker
-  /// threads — a SIGABRT crash report on every update relaunch before the
-  /// fix; see src-tauri/src/commands/restart.rs). restart_app runs the
-  /// coordinated-shutdown checks first and sets the exit-guard flag so
-  /// the process terminates via _exit instead.
+  /// Apply and relaunch the app after a successful download/install.
   ///
-  /// A refused restart (recording active / pending save failed / unpersisted
-  /// retry drafts) or other restart failure is caught here, translated into
-  /// actionable clinician guidance via `formatRestartError`, recorded on
-  /// `restartError`, and surfaced once via toast so both update surfaces
-  /// (UpdateBanner, Settings → About) show inline + toast guidance without
-  /// double-toasting. The `'installed'` state and `pendingRestart` are
-  /// preserved so the restart can be retried once the work is resolved.
+  /// - **macOS / Linux:** Uses the backend's `restart_app` — NOT the
+  ///   plugin-process `relaunch()` (which calls `std::process::exit(0)` without
+  ///   coordinated shutdown or re-arming the ORT/knf atexit guard).
+  /// - **Windows (`downloadedUpdate` held):** Runs the backend's coordinated
+  ///   safe-shutdown barrier FIRST via `restart_app({ action: 'prepare_external_install' })`.
+  ///   If shutdown is refused (active recording, in-flight export, unsaved edit,
+  ///   unpersisted retry drafts), `update.install()` is NEVER called and the
+  ///   already-downloaded update stays ready for retry. If `update.install()`
+  ///   itself fails (e.g. UAC cancelled or `ShellExecuteW` error), invokes
+  ///   `restart_app({ action: 'abort_external_install' })` to release the
+  ///   closing lease and unfreeze the editor so the app is never wedged.
+  ///
+  /// Refusals and failures are caught here, translated into actionable
+  /// clinician guidance via `formatRestartError`, recorded on `restartError`,
+  /// and surfaced once via toast so both update surfaces (UpdateBanner,
+  /// Settings → About) show inline + toast guidance without double-toasting.
   async relaunch(): Promise<void> {
+    if (this.relaunching) return;
+    this.relaunching = true;
     this.restartError = null;
     try {
-      await invoke('restart_app');
-      // Only a successful restart clears the pending-restart obligation.
-      this.pendingRestart = null;
-    } catch (e) {
-      this.restartError = formatRestartError(e);
-      console.error('Failed to relaunch:', e);
-      toasts.error(this.restartError);
+      if (this.downloadedUpdate !== null) {
+        try {
+          await invoke('restart_app', { action: 'prepare_external_install' });
+        } catch (prepareErr) {
+          this.restartError = formatRestartError(prepareErr);
+          console.error('Failed to prepare safe shutdown for update install:', prepareErr);
+          toasts.error(this.restartError);
+          return;
+        }
+
+        const pendingUpdate = this.downloadedUpdate;
+        try {
+          await pendingUpdate.install();
+        } catch (installErr) {
+          // Roll back the backend ClosingLease so the editor frontier,
+          // producer admission, and QUITTING gate recover cleanly.
+          try {
+            await invoke('restart_app', { action: 'abort_external_install' });
+          } catch (abortErr) {
+            console.error('Failed to abort prepared external install:', abortErr);
+          }
+
+          const rawInstallErr = formatError(installErr);
+          if (
+            rawInstallErr.includes('called before Update.download') ||
+            rawInstallErr.toLowerCase().includes('invalid resource')
+          ) {
+            await this.releaseDownloadedUpdate();
+            this.pendingRestart = null;
+            this.state = 'available';
+            this.restartError = null;
+            toasts.error('The downloaded update package expired. Please download the update again.');
+            return;
+          }
+
+          this.restartError = formatRestartError(installErr, { stage: 'install' });
+          console.error('Failed to launch update installer:', installErr);
+          toasts.error(this.restartError);
+          return;
+        }
+
+        // On real Windows, `update.install()` exits the process after
+        // launching the installer. Clearing here handles non-exiting runtimes/mocks.
+        this.downloadedUpdate = null;
+        this.pendingWindowsInstall = false;
+        this.pendingRestart = null;
+        return;
+      }
+
+      try {
+        await invoke('restart_app');
+        // Only a successful restart clears the pending-restart obligation.
+        this.pendingRestart = null;
+      } catch (e) {
+        this.restartError = formatRestartError(e);
+        console.error('Failed to relaunch:', e);
+        toasts.error(this.restartError);
+      }
+    } finally {
+      this.relaunching = false;
     }
   }
 
   /// Dismiss the banner (state → idle) without installing. The next auto-check
   /// or manual check will re-surface the banner if the version is still newer.
-  /// A pending restart SURVIVES dismissal — `pendingRestart` is separate from
-  /// banner visibility, so "Later" after an install keeps the restart
-  /// obligation reachable from Settings → About.
+  /// A pending restart (or downloaded Windows installer) SURVIVES dismissal —
+  /// `pendingRestart` is separate from banner visibility, so "Later" keeps the
+  /// restart/install obligation reachable from Settings → About.
   dismiss(): void {
-    if (this.state !== 'downloading') {
+    if (this.state !== 'downloading' && !this.relaunching) {
       this.state = 'idle';
     }
   }

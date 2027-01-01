@@ -92,7 +92,7 @@
     <button
       class="btn-check"
       onclick={checkNow}
-      disabled={updater.state === 'checking' || updater.state === 'downloading'}
+      disabled={updater.state === 'checking' || updater.state === 'downloading' || updater.relaunching}
     >
       {updater.state === 'checking' ? 'Checking…' : 'Check for updates now'}
     </button>
@@ -113,18 +113,42 @@
     </div>
   {:else if updater.state === 'installed'}
     <div class="update-status installed">
-      ✓ Update installed.
-      <button class="btn-install" onclick={() => handleRestart()}>Restart now</button>
+      {updater.pendingWindowsInstall ? '✓ Update ready to install.' : '✓ Update installed.'}
+      <button
+        class="btn-install"
+        disabled={updater.relaunching}
+        onclick={() => handleRestart()}
+      >
+        {#if updater.relaunching}
+          {updater.pendingWindowsInstall ? 'Installing…' : 'Restarting…'}
+        {:else}
+          {updater.pendingWindowsInstall ? 'Install & Restart' : 'Restart now'}
+        {/if}
+      </button>
       {#if updater.restartError}
         <span class="restart-error">⚠ {updater.restartError}</span>
       {/if}
     </div>
   {:else if updater.pendingRestart !== null}
-    <!-- Banner dismissed ("Later") but a restart is still owed: the
+    <!-- Banner dismissed ("Later") but a restart/install is still owed: the
          obligation must stay reachable here even though state === 'idle'. -->
     <div class="update-status installed">
-      ✓ FerriScribe {updater.pendingRestart} is installed — restart to finish.
-      <button class="btn-install" onclick={() => handleRestart()}>Restart now</button>
+      {#if updater.pendingWindowsInstall}
+        ✓ FerriScribe {updater.pendingRestart} is ready — install &amp; restart to finish.
+      {:else}
+        ✓ FerriScribe {updater.pendingRestart} is installed — restart to finish.
+      {/if}
+      <button
+        class="btn-install"
+        disabled={updater.relaunching}
+        onclick={() => handleRestart()}
+      >
+        {#if updater.relaunching}
+          {updater.pendingWindowsInstall ? 'Installing…' : 'Restarting…'}
+        {:else}
+          {updater.pendingWindowsInstall ? 'Install & Restart' : 'Restart now'}
+        {/if}
+      </button>
       {#if updater.restartError}
         <span class="restart-error">⚠ {updater.restartError}</span>
       {/if}
@@ -223,7 +247,8 @@
     background-color: var(--accent-solid); border: none;
     border-radius: var(--radius-sm); cursor: pointer;
   }
-  .btn-install:hover { background-color: var(--accent-solid-hover); }
+  .btn-install:hover:not(:disabled) { background-color: var(--accent-solid-hover); }
+  .btn-install:disabled { opacity: 0.6; cursor: not-allowed; }
   .progress-bar { flex: 1; min-width: 100px; height: 6px; background-color: var(--border); border-radius: 3px; overflow: hidden; }
   .progress-fill { height: 100%; background-color: var(--accent); transition: width 0.3s ease; }
   .restart-error { width: 100%; color: var(--danger-text); font-size: 12px; }
