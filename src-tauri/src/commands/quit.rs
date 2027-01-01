@@ -863,11 +863,13 @@ async fn stop_tts_for_shutdown_with_timeout(state: &AppState, timeout: Duration)
     }
 }
 
-/// Best-effort synchronous local TTS stop for Tauri's `RunEvent::Exit`
+/// Best-effort synchronous local TTS stop and seal for Tauri's `RunEvent::Exit`
 /// callback (cannot `.await`, and catches any exit path that bypassed
-/// `settle_recoverable` or any speech started during teardown). Uses
-/// `try_state` (safe on recovery/fatal/restore boots) and `try_lock` (never
-/// blocks if `get_or_init_tts` holds the mutex).
+/// `settle_recoverable` or any speech started during teardown). Sealing
+/// ensures no racing Tokio task can enqueue new TTS speech between
+/// `RunEvent::Exit` and process termination. Uses `try_state` (safe on
+/// recovery/fatal/restore boots) and `try_lock` (never blocks if
+/// `get_or_init_tts` holds the mutex).
 pub(crate) fn stop_tts_sync_on_exit(app: &tauri::AppHandle) {
     let Some(state) = app.try_state::<AppState>() else {
         return;
@@ -887,7 +889,7 @@ pub(crate) fn stop_tts_sync_if_initialized(state: &AppState, timeout: Duration) 
         return false;
     };
     drop(guard);
-    if let Err(e) = tts.stop_blocking(timeout) {
+    if let Err(e) = tts.stop_and_seal_blocking(timeout) {
         tracing::warn!(
             error_kind = e.kind_str(),
             "local TTS sync stop failed during exit — continuing"
@@ -1785,6 +1787,62 @@ mod tests {
                 Duration::from_secs(1)
             ));
             assert_eq!(stop_calls.load(Ordering::SeqCst), 1);
+        });
+    }
+
+    #[test]
+    fn stop_tts_sync_seals_on_exit_while_settle_keeps_tts_usable() {
+        use medical_core::types::tts::TtsConfig;
+        use std::sync::Arc;
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
+        run_serialized_quit_test(|| async {
+            let state = quit_test_state().await;
+            let stop_calls = Arc::new(AtomicUsize::new(0));
+            let stop_calls_hook = Arc::clone(&stop_calls);
+            let tts = Arc::new(
+                medical_tts_providers::local_tts::LocalTtsProvider::new_stop_hook_for_test(
+                    move || {
+                        stop_calls_hook.fetch_add(1, Ordering::SeqCst);
+                        Ok(())
+                    },
+                )
+                .expect("test hook TTS provider"),
+            );
+            *state.tts.lock().await = Some(Arc::clone(&tts));
+
+            // 1. `settle_recoverable` (`stop_tts_for_shutdown`) stops WITHOUT
+            //    sealing so a post-settle refusal (e.g. unpersisted retry
+            //    drafts) leaves TTS usable.
+            settle_recoverable(&state)
+                .await
+                .expect("settle_recoverable must succeed");
+            assert_eq!(
+                stop_calls.load(Ordering::SeqCst),
+                1,
+                "settle_recoverable must stop initialized local TTS"
+            );
+            tts.synthesize("Still usable after refused quit", TtsConfig::default())
+                .await
+                .expect("settle_recoverable must not seal TTS");
+
+            // 2. `stop_tts_sync_if_initialized` (called by `RunEvent::Exit`)
+            //    both stops AND seals the provider so no racing task can
+            //    enqueue speech before process exit.
+            assert!(stop_tts_sync_if_initialized(&state, Duration::from_secs(1)));
+            assert_eq!(
+                stop_calls.load(Ordering::SeqCst),
+                2,
+                "stop_tts_sync_if_initialized must stop initialized local TTS"
+            );
+            let err = tts
+                .synthesize("Blocked after RunEvent::Exit seal", TtsConfig::default())
+                .await
+                .expect_err("synthesize after stop_tts_sync_if_initialized must fail");
+            assert!(
+                err.to_string().contains("shutting down"),
+                "expected shutting-down error after exit seal, got: {err}"
+            );
         });
     }
 
