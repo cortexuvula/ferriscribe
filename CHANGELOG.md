@@ -9,6 +9,38 @@ library crates version independently and are not bumped with app releases.
 Releases before 0.86.0 were recorded only as version-bump commits (e.g.
 `chore(release): vX.Y.Z`) — see `git log --oneline --grep='release' --grep='bump version'`.
 
+## [0.99.1] — 2027-01-01 — OCR, Translate/TTS, Corpus Export, FHIR R4, Lifecycle & Security hardening
+
+Hardens six FerriScribe subsystems across OCR, Translate & Local TTS, Training
+Corpus Curation & Export, Lifecycle & UX, Document & Audio Export, and
+Specialty Packs / Support / Model Management:
+
+### Security
+- **Canadian PHI identifiers & Aggressive redaction (`crates/security/src/phi_redactor.rs`, `src-tauri/src/corpus_export/{mod,jsonl_writer,manifest,readme}.rs`, `src-tauri/src/commands/training_corpus_export.rs`):**
+  Added MOD-11 validated BC Personal Health Number (`[PHN]`) and Luhn + prefix validated Canadian Social Insurance Number (`[SIN]`) detection by default, implemented `RedactionStrictness::Aggressive` (`[FACILITY]`, `[LOCATION]`, `[PROVIDER]`, Canadian postal codes, Unicode/French names, and bare ambiguous patient surnames while preserving clinical TNM/OB codes and diarized `Provider:`/`Clinician:` utterances), redacted patient names stored in `recordings.metadata` (`patient_context.patient_name`) and `generations.input_context_json`, scrubbed user-supplied prompts before `SAFETY_BLOCK` assembly, recorded PHI-free `EXPORT_RUN` HIPAA audit entries while holding `FileExportGuard`, and switched corpus exports (`train.jsonl`, `manifest.json`, `README.md`) to atomic `0o600` writes with `0o700` leaf directories.
+- **Atomic `0o600` unencrypted WAV & document exports (`src-tauri/src/commands/export.rs`):**
+  Refactored `export_audio` (and document exports) to stream into exclusive sibling temp files (`0o600` on Unix), finalize `hound::WavWriter`, flush + `fsync`, close handles before `rename`, and shred-and-unlink partial temp files via RAII on any error or panic.
+- **Specialty pack symlink & junction containment (`crates/processing/src/specialty/mod.rs`):**
+  Blocked symlink escapes, directory traversal, and Windows NTFS reparse points across pack roots, directories, intermediate subdirectories, `manifest.json`, and prompt artifacts using `symlink_metadata`, `open_readonly_nofollow`, canonical containment, and bounded reads.
+- **Support bundle privacy (`src-tauri/src/commands/support.rs`):**
+  Scrubbed runtime and cross-platform OS usernames, home directories (including spaced usernames and Windows UNC paths), and macOS `/var/folders` temp paths from support bundles, skipped symlinks in `log_dir`, used basename-only headers, and wrote bundles atomically with `0o600` permissions.
+- **Hardened `delete_local_model` (`src-tauri/src/commands/models.rs`, `crates/stt-providers/src/{diarization,community1}.rs`):**
+  Added strict catalog/ID validation, `exit_committed()` shutdown gating, active recording/pipeline/translation/diarizer-pool guards, per-model download/delete mutual exclusion, pre-unlink Whisper & ONNX cache eviction, and symlink/reparse-point + canonical `models_dir` containment checks.
+- **TTS silence on exit (`crates/tts-providers/src/{local_tts,linux_tts}.rs`, `src-tauri/src/{commands/quit,commands/translation,lib}.rs`):**
+  Stopped initialized local TTS in `settle_recoverable`, sealed `LocalTtsProvider` via `stop_and_seal_blocking` on `RunEvent::Exit`, skipped buffered `Speak` commands on `Drop`, gated `translation_speak`/`get_or_init_tts` on `exit_committed()`, and ensured Linux `espeak-ng`/`spd-say -C` teardown completes cleanly without affecting idle systems.
+
+### Fixed
+- **OCR pipeline (`src-tauri/src/commands/{mod,ocr,screenshot_ocr,quit}.rs`, `src-tauri/src/screen_capture.rs`, `crates/processing/src/ocr/{pdf,office}.rs`, `src/lib/{api/ocr,composables/useOcr.svelte}.ts`):**
+  Allowed macOS drag-and-drop files under the current user's canonical Darwin `/private/var/folders/.../{T,C}` roots (while blocking `/var/folders/zz/**` and other users), scoped OCR cancellation per batch ID with short-TTL pre-registration tombstones to prevent cross-tab cancellation, enforced early stop at the 50-page vision limit and 500-page hybrid PDF cap with accurate truncation notices, formatted Excel serial dates/datetimes/times/durations cleanly across 1900 and 1904 epochs, and tracked/cancelled/drained screenshot OCR (including macOS/Wayland subprocess reaping and temp PNG shredding) during application shutdown.
+- **Translate & Local TTS (`crates/tts-providers/src/{local_tts,linux_tts}.rs`, `src-tauri/src/{state,commands/translation,commands/audio,commands/quit}.rs`, `src/lib/{api/translation,stores/translation.svelte,pages/TranslateTab}.*`):**
+  Refreshed OS voice lists live without restarting FerriScribe, introduced explicit `Processing` and `StoppedPendingRetry` capture states so throwaway WAVs survive offline/missing-model/Open-Settings errors with Retry/Discard UI without blocking quit (while shredding on cancel, discard, and shutdown), and closed startup-cancellation races with atomic `Starting` claim, `StartingCaptureGuard`, `captureEpoch`/`sessionEpoch` fencing, and cancel-safe WAV cleanup.
+- **Training corpus JSONL prompts (`src-tauri/src/corpus_export/{mod,jsonl_writer}.rs`):**
+  Resolved the actual clinical system prompt per `output_type`, template, and specialty pack instead of emitting the literal string `"soap"`.
+- **FHIR R4 document conformance (`crates/export/src/fhir.rs`):**
+  Aligned exported bundles with HL7 FHIR R4 v4.0.1 (`Bundle.identifier`, `Composition` as `entry[0]` with LOINC SOAP sections ignoring markdown bullet vitals, `urn:uuid` `fullUrl` + internal reference resolution, R4 `terminology.hl7.org` URIs, `Condition`/`AllergyIntolerance`/`MedicationStatement`/`DocumentReference` resources, XML-escaped XHTML narratives, and zero null/empty JSON values).
+- **Lifecycle, Editor, Onboarding & Windows Updater (`src/lib/components/{RichEditor,rich_editor/FindPanel,onboarding/StepProvider,onboarding/StepLanguage,GeneratedDraftsBanner,UpdateBanner,settings/About,settings/Prompts}.svelte`, `src/lib/stores/{generatedDrafts,updater}.svelte.ts`, `src-tauri/src/{edit_coordinator,live_diarization,lib,commands/{restart,quit,edit_barrier,generated_drafts,specialty,generation/*}}.rs`):**
+  Switched Editor Find to literal search (`disableRegex: true`) so clinical punctuation never crashes Find; wired frontend `discard_retry_generated_draft` UI and hardened atomic retry-draft commit/discard/bounded-drain shutdown paths; saved onboarding provider API keys to canonical keychain slots (`lmstudio_api_key`, `ollama_api_key`, `omlx_api_key`); routed Windows updates through `prepare_external_install` (`edit_barrier::prepare_restart`) before `update.install()` with reload/quit/rollback recovery and `LiveDiarizationManager::resume()`; and refreshed custom specialty packs on focus/manual refresh while hashing user-pack prompt digests for immediate staleness detection without invalidating pre-upgrade bundled-specialty notes.
+
 ## [0.99.0] — 2026-12-31 — Backup & disaster-recovery hardening
 
 Hardens the Backup & Disaster-Recovery pipeline across clean-machine restores,
