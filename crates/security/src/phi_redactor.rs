@@ -1,32 +1,39 @@
 //! PHI/PII redactor using regular-expression pattern matching.
 //!
 //! `PhiRedactor::redact` replaces sensitive tokens with bracketed placeholders
-//! such as `[SSN]`, `[PHONE]`, `[EMAIL]`, `[DOB]`, `[MRN]`, `[ADDRESS]`,
-//! and `[ZIP]`.
+//! such as `[SSN]`, `[PHN]`, `[SIN]`, `[PHONE]`, `[EMAIL]`, `[DOB]`, `[MRN]`,
+//! `[ADDRESS]`, `[ZIP]`, and `[POSTAL]`.
 //!
 //! # Pattern ordering and false-positive avoidance
 //!
-//! Patterns are applied in a fixed order (SSN → PHONE → EMAIL → DOB → MRN →
-//! ADDRESS → ZIP). The SSN, MRN, DOB, and ZIP patterns require a **keyword
-//! prefix** (e.g. `SSN:`, `DOB:`, `zip code`) to avoid false positives on
+//! Patterns are applied in a fixed order (SSN → labeled PHN → labeled SIN →
+//! DOB → MRN → EMAIL → unlabeled BC PHN → unlabeled Canadian SIN → PHONE →
+//! ADDRESS → ZIP → POSTAL). Labeled patterns (`SSN`, `DOB`, `MRN`, `ZIP`,
+//! `POSTAL`, and labeled `PHN`/`SIN`) require a **keyword prefix** (e.g.
+//! `SSN:`, `PHN:`, `SIN:`, `DOB:`, `zip code`) to avoid false positives on
 //! lab values, reference numbers, and clinical fractions like `BP 120/80`.
-//! Adding a new regex that matches bare 9-digit or 5-digit numbers will
-//! redact legitimate clinical content — always require contextual keywords.
+//! Unlabeled BC PHNs (`9XXX XXX XXX`, `9XXX-XXX-XXX`, `9XXXXXXXXX`) and
+//! unlabeled formatted Canadian SINs (`XXX-XXX-XXX`, `XXX XXX XXX`) require
+//! cryptographic/check-digit validation (BC Ministry of Health MOD-11 and
+//! Service Canada Luhn + valid prefix, respectively) so arbitrary numeric
+//! sequences and North American 3-3-4 phone numbers are not misclassified.
 //!
 //! # Extensions
 //!
-//! Per-recording patterns (patient name, datetime) are passed as
-//! [`Extension`]s via [`PhiRedactor::redact_with`]. Structured static patterns
-//! (`SSN`, `PHONE`, `EMAIL`, `DOB`, `MRN`, `ADDRESS`, `ZIP`, `POSTAL`) run
-//! first, followed by structured extensions (such as datetime), and finally
-//! free-text patient-name extensions (`[PT_NAME]`). Running structured patterns
-//! first ensures compound identifiers like `"john.smith@acme-clinic.org"` or
-//! `"DOB: April 15, 1985"` are redacted whole instead of being fragmented into
-//! partial placeholders that would defeat `EMAIL` or `DOB` matching. Use
-//! [`names::build_patient_name_extension`] and
-//! [`datetime::build_datetime_extension`] rather than hand-rolling the
-//! regex — they handle possessives, salutations, and date-format edge
-//! cases.
+//! Per-recording patterns (patient name, datetime) and optional aggressive
+//! redaction patterns (providers, facilities, locations/postal codes via
+//! [`build_aggressive_extensions`]) are passed as [`Extension`]s via
+//! [`PhiRedactor::redact_with`]. Structured static patterns run first,
+//! followed by non-name extensions (such as datetime, `[FACILITY]`,
+//! `[PROVIDER]`, `[LOCATION]`), and finally free-text patient-name extensions
+//! (`[PT_NAME]`). Running structured patterns first ensures compound
+//! identifiers like `"john.smith@acme-clinic.org"` or `"DOB: April 15, 1985"`
+//! are redacted whole instead of being fragmented into partial placeholders
+//! that would defeat `EMAIL` or `DOB` matching. Use
+//! [`names::build_patient_name_extension`] (Standard),
+//! [`names::build_patient_name_extension_aggressive`] (Aggressive),
+//! [`datetime::build_datetime_extension`], and [`build_aggressive_extensions`]
+//! rather than hand-rolling regexes.
 //!
 //! # Where it is used
 //!
@@ -37,53 +44,212 @@
 use lazy_static::lazy_static;
 use regex::Regex;
 
+// ─── Canadian identifier check-digit validators ───────────────────────────────
+
+/// Validate a British Columbia Personal Health Number (PHN) using the
+/// official BC Ministry of Health MOD-11 check-digit algorithm.
+///
+/// A BC PHN is 10 digits starting with `9` (spaces and hyphens are ignored).
+/// Digits 2..=9 (0-indexed `1..=8`) are multiplied by weights
+/// `[2, 4, 8, 5, 10, 9, 7, 3]`; each product is reduced modulo 11, the
+/// remainders are summed and reduced modulo 11, and the expected check digit
+/// is `(11 - (sum % 11)) % 11`. When `sum % 11 == 1`, the expected value is
+/// `10`, which cannot match any single decimal digit `0..=9` and is invalid.
+pub fn is_valid_bc_phn(input: &str) -> bool {
+    let mut digits = [0u32; 10];
+    let mut count = 0usize;
+    for b in input.bytes() {
+        match b {
+            b'0'..=b'9' => {
+                if count >= 10 {
+                    return false;
+                }
+                digits[count] = (b - b'0') as u32;
+                count += 1;
+            }
+            b' ' | b'-' => {}
+            _ => return false,
+        }
+    }
+    if count != 10 || digits[0] != 9 {
+        return false;
+    }
+    const WEIGHTS: [u32; 8] = [2, 4, 8, 5, 10, 9, 7, 3];
+    let sum: u32 = digits[1..9]
+        .iter()
+        .zip(WEIGHTS.iter())
+        .map(|(&d, &w)| (d * w) % 11)
+        .sum();
+    let expected = (11 - (sum % 11)) % 11;
+    expected == digits[9]
+}
+
+/// Validate a Canadian Social Insurance Number (SIN) using the official
+/// Service Canada Luhn check-digit algorithm and valid first-digit prefixes.
+///
+/// A Canadian SIN is 9 digits (spaces and hyphens are ignored) starting with
+/// `1..=7` or `9` (`0` is reserved for test/unassigned values and `8` is
+/// reserved for business numbers). Every second digit (0-indexed `1, 3, 5, 7`)
+/// is doubled (subtracting `9` if `>= 10`), and the total digit sum must be
+/// divisible by `10`.
+pub fn is_valid_canadian_sin(input: &str) -> bool {
+    let mut digits = [0u32; 9];
+    let mut count = 0usize;
+    for b in input.bytes() {
+        match b {
+            b'0'..=b'9' => {
+                if count >= 9 {
+                    return false;
+                }
+                digits[count] = (b - b'0') as u32;
+                count += 1;
+            }
+            b' ' | b'-' => {}
+            _ => return false,
+        }
+    }
+    if count != 9 || digits[0] == 0 || digits[0] == 8 {
+        return false;
+    }
+    let sum: u32 = digits
+        .iter()
+        .enumerate()
+        .map(|(i, &d)| {
+            if i % 2 == 1 {
+                let doubled = d * 2;
+                if doubled >= 10 { doubled - 9 } else { doubled }
+            } else {
+                d
+            }
+        })
+        .sum();
+    sum.is_multiple_of(10)
+}
+
 // ─── Pattern definitions ──────────────────────────────────────────────────────
+
+type MatchValidator = fn(&str) -> bool;
 
 struct RedactionPattern {
     regex: Regex,
     placeholder: &'static str,
+    validator: Option<MatchValidator>,
+}
+
+impl RedactionPattern {
+    fn replace_all(&self, text: &str) -> String {
+        match self.validator {
+            None => self.regex.replace_all(text, self.placeholder).into_owned(),
+            Some(is_valid) => self
+                .regex
+                .replace_all(text, |caps: &regex::Captures| {
+                    let matched = caps.get(0).map_or("", |m| m.as_str());
+                    if is_valid(matched) {
+                        self.placeholder.to_string()
+                    } else {
+                        matched.to_string()
+                    }
+                })
+                .into_owned(),
+        }
+    }
+
+    fn is_match(&self, text: &str) -> bool {
+        match self.validator {
+            None => self.regex.is_match(text),
+            Some(is_valid) => self.regex.find_iter(text).any(|m| is_valid(m.as_str())),
+        }
+    }
 }
 
 lazy_static! {
     static ref PATTERNS: Vec<RedactionPattern> = {
-        let defs: &[(&str, &'static str)] = &[
+        let defs: &[(&str, &'static str, Option<MatchValidator>)] = &[
             // Social Security Number: require keyword prefix to avoid false positives
             // on lab values, reference numbers, and other 9-digit sequences.
-            (r"(?i)(?:SSN|Social\s+Security(?:\s+Number)?|Social\s+Sec|SS#|SS\s+#)\s*:?\s*\d{3}-?\d{2}-?\d{4}", "[SSN]"),
-            // Phone numbers (US-centric, optional country code)
             (
-                r"\b(?:\+?1[-.\s]?)?\(?\d{3}\)?[-.\s]?\d{3}[-.\s]?\d{4}\b",
-                "[PHONE]",
+                r"(?i)(?:SSN|Social\s+Security(?:\s+Number)?|Social\s+Sec|SS#|SS\s+#)\s*:?\s*\d{3}-?\d{2}-?\d{4}",
+                "[SSN]",
+                None,
             ),
-            // E-mail addresses
+            // Labeled BC Personal Health Number (PHN): 10-digit identifier starting
+            // with 9 (compact or grouped). Explicit PHN label redacts even if a digit
+            // was misheard in dictation.
             (
-                r"\b[A-Za-z0-9._%+\-]+@[A-Za-z0-9.\-]+\.[A-Za-z]{2,}\b",
-                "[EMAIL]",
+                r"(?i)\b(?:BC[ \t]+PHN|PHN|Personal[ \t]+Health[ \t]+(?:Number|No\.?)|CareCard(?:[ \t]+(?:Number|No\.?|#))?)[ \t]*(?:#[ \t]*)?:?[ \t]*(?:9\d{3}(?:[- ]?\d{3}){2}|9\d{2}[- ]\d{3}[- ]\d{4})\b",
+                "[PHN]",
+                None,
+            ),
+            // Labeled Canadian Social Insurance Number (SIN): 9-digit identifier
+            // (compact or 3-3-3 grouped) with explicit SIN label.
+            (
+                r"(?i)\b(?:Social[ \t]+Insurance[ \t]+(?:Number|No\.?)|S\.I\.N\.?|SIN)(?:[ \t]*#)?[ \t]*:?[ \t]*\d{3}(?:[- ]?\d{3}){2}\b",
+                "[SIN]",
+                None,
             ),
             // Date of birth with keyword prefix (US/slash, ISO YYYY-MM-DD, or named month)
             (
                 r"(?i)\b(?:DOB|Date\s+of\s+Birth|Born|D\.O\.B\.?)\s*:?\s*(?:\d{4}[-/]\d{1,2}[-/]\d{1,2}|\d{1,2}[-/]\d{1,2}[-/]\d{2,4}|(?:Jan|Feb|Mar|Apr|May|Jun|Jul|Aug|Sep|Oct|Nov|Dec)[a-z]*\s+\d{1,2},?\s+\d{4})\b",
                 "[DOB]",
+                None,
             ),
             // Medical record number with keyword prefix
             (
                 r"(?i)\b(?:MRN|Medical\s+Record|Record\s*#?|Chart\s*#?)\s*:?\s*[A-Z0-9\-]{4,20}\b",
                 "[MRN]",
+                None,
+            ),
+            // E-mail addresses (before unlabeled numeric IDs/phones so numeric
+            // local-parts are never fragmented)
+            (
+                r"\b[A-Za-z0-9._%+\-]+@[A-Za-z0-9.\-]+\.[A-Za-z]{2,}\b",
+                "[EMAIL]",
+                None,
+            ),
+            // Unlabeled BC Personal Health Number (PHN): 4-3-3 grouped or compact
+            // 10 digits starting with 9, validated with BC MOD-11 check digit.
+            // Runs before PHONE so valid bare BC PHNs become [PHN], while 3-3-4
+            // North American phone numbers (e.g. 905-555-1234, (905) 555-1234)
+            // do not match here and fall through to PHONE.
+            (
+                r"\b(?:9\d{3}[- ]\d{3}[- ]\d{3}|9\d{9})\b",
+                "[PHN]",
+                Some(is_valid_bc_phn),
+            ),
+            // Unlabeled Canadian Social Insurance Number (SIN): 3-3-3 formatted
+            // with valid prefix (1-7, 9) and Luhn check digit. Bare unseparated
+            // 9-digit numbers require an explicit SIN label above.
+            (
+                r"\b(?:[1-79]\d{2}-\d{3}-\d{3}|[1-79]\d{2} \d{3} \d{3})\b",
+                "[SIN]",
+                Some(is_valid_canadian_sin),
+            ),
+            // Phone numbers (North American, optional country code)
+            (
+                r"\b(?:\+?1[-.\s]?)?\(?\d{3}\)?[-.\s]?\d{3}[-.\s]?\d{4}\b",
+                "[PHONE]",
+                None,
             ),
             // Street addresses: "123 Main Street", "456 Oak Ave", etc.
             (
                 r"\b\d{1,5}\s+[A-Za-z]+(?:\s+[A-Za-z]+)*\s+(?:St|Street|Ave|Avenue|Blvd|Boulevard|Dr|Drive|Ln|Lane|Rd|Road|Ct|Court|Way|Pl|Place)\.?\b",
                 "[ADDRESS]",
+                None,
             ),
             // US ZIP codes: require "zip"/"zip code" keyword or a two-UPPERCASE-letter
             // US state abbreviation (word-boundary anchored, case-sensitive match)
             // before the 5-digit code to avoid false positives on medical values.
-            (r"(?:(?i)zip(?:\s+code)?|(?-i)\b[A-Z]{2}\b)\s+\d{5}(?:-\d{4})?", "[ZIP]"),
+            (
+                r"(?:(?i)zip(?:\s+code)?|(?-i)\b[A-Z]{2}\b)\s+\d{5}(?:-\d{4})?",
+                "[ZIP]",
+                None,
+            ),
             // Canadian postal codes: require postal keyword or Canadian province
             // abbreviation before `A1A 1A1` / `A1A-1A1` / `A1A1A1`.
             (
                 r"(?:(?i)postal(?:\s+code)?\s*:?|(?-i)\b(?:AB|BC|MB|NB|NL|NS|NT|NU|ON|PE|QC|SK|YT)\b)\s+[ABCEGHJ-NPRSTVXYabceghj-nprstvxy]\d[ABCEGHJ-NPRSTV-Zabceghj-nprstv-z][-\s]?\d[ABCEGHJ-NPRSTV-Zabceghj-nprstv-z]\d\b",
                 "[POSTAL]",
+                None,
             ),
         ];
 
@@ -92,8 +258,12 @@ lazy_static! {
         // fallback means an unlikely runtime failure degrades gracefully
         // instead of killing the process on startup.
         defs.iter()
-            .filter_map(|(pat, placeholder)| match Regex::new(pat) {
-                Ok(regex) => Some(RedactionPattern { regex, placeholder }),
+            .filter_map(|(pat, placeholder, validator)| match Regex::new(pat) {
+                Ok(regex) => Some(RedactionPattern {
+                    regex,
+                    placeholder,
+                    validator: *validator,
+                }),
                 Err(e) => {
                     tracing::error!("Invalid PHI regex `{pat}`: {e} — pattern skipped");
                     None
@@ -101,6 +271,185 @@ lazy_static! {
             })
             .collect()
     };
+
+    static ref AGGRESSIVE_EXTENSIONS: Vec<Extension> = {
+        // Note: inside `(?x)` extended regexes, Rust's `regex` crate ignores
+        // unescaped spaces even inside `[...]` character classes, so horizontal
+        // whitespace is written `[[:blank:]]` (space or tab, never newline).
+
+        // 1. Named healthcare facilities / clinics / hospitals / health authorities / pharmacies -> [FACILITY]
+        //
+        // Uses strict case-sensitivity on proper-name tokens to avoid redacting
+        // generic lowercase clinical prose ("follow up in clinic", "go to hospital",
+        // "send to pharmacy") and SOAP headings ("Hospital Course:", "Mental Health:").
+        let facility_pat = r#"(?x)
+            # (a) Explicitly labeled facility lines with proper-name value
+            (?i:\b(?:Facility|Hospital|Clinic|Pharmacy)[[:blank:]]*:[[:blank:]]*)
+                (?-i:(?:St\.?|Saint|Mt\.?|Mount|[A-Z]{2,5}|[A-Z][a-zA-Z'\-]{2,})
+                (?:[[:blank:]]+(?:of|and|the|on|de|du|des|la|le|&|St\.?|Saint|Mt\.?|Mount|[A-Z]{2,5}|[A-Z][a-zA-Z'\-]+)){0,5})
+            |
+            # (b) Canadian provincial/regional health authorities that omit 'Authority'
+            (?-i:\b(?:Fraser|Vancouver[[:blank:]]+Coastal|Island|Interior|Northern|First[[:blank:]]+Nations|Saskatchewan|Nova[[:blank:]]+Scotia|Horizon|Vitalit[eé]|Eastern|Central|Western|Labrador-Grenfell)[[:blank:]]+Health(?:[[:blank:]]+Authority)?\b)
+            |
+            # (c) Named facilities ending in an explicit healthcare institution suffix
+            (?-i:\b
+                (?:St\.?|Saint|Mt\.?|Mount|Dr\.?|[A-Z]{2,4}|[A-Z][a-zA-Z'\-]{2,})
+                (?:[[:blank:]]+(?:of|and|the|de|du|des|la|le|&|St\.?|Saint|Mt\.?|Mount|[A-Z]{2,4}|[A-Z][a-zA-Z'\-]+)){0,4}
+                [[:blank:]]+
+                (?:
+                    (?:General|Memorial|Regional|Community|University|Children'?s|Women'?s|Teaching|Psychiatric|Rehabilitation)[[:blank:]]+Hospital
+                    | Hospital
+                    | (?:Medical|Health|Family|Walk-[Ii]n|Urgent[[:blank:]]+Care|Specialty|Outpatient|Dental|Eye|Skin|Heart|Pain|Cancer|Maternity|Pediatric|Women'?s|Men'?s)[[:blank:]]+Clinic
+                    | Clinic
+                    | (?:Medical|Health(?:[[:blank:]]+Care|[[:blank:]]+Sciences)?|Urgent(?:[[:blank:]]+and[[:blank:]]+Primary)?[[:blank:]]+Care|Cancer|Surgical|Diagnostic|Rehabilitation|Wellness|Care|Treatment)[[:blank:]]+Cent(?:re|er)
+                    | Urgent(?:[[:blank:]]+and[[:blank:]]+Primary)?[[:blank:]]+Care(?:[[:blank:]]+(?:Clinic|Cent(?:re|er)))?
+                    | (?:Drug[[:blank:]]+Mart[[:blank:]]+)?Pharmacy
+                    | (?:Medical|Family)[[:blank:]]+(?:Practice|Associates|Group)
+                    | Health[[:blank:]]+(?:Authority|Services(?:[[:blank:]]+Authority)?|System|Network)
+                    | (?:Nursing|Care)[[:blank:]]+Home
+                    | Infirmary
+                    | Hospice
+                )
+            \b)
+        "#;
+
+        // 2. Provider / clinician names -> [PROVIDER]
+        //
+        // Uses Title-Case name tokens (never matching all-caps clinical acronyms like
+        // BP/CT/MRI/PO/BID/PA or lowercase prose) and horizontal whitespace only so
+        // matches never cross line breaks into SOAP headings.
+        let provider_pat = r#"(?x)
+            # (a) Labeled clinician lines that exclusively introduce a clinician name
+            (?i:\b(?:Attending(?:[[:blank:]]+(?:Physician|Doctor|MD))?|Referring[[:blank:]]+(?:Physician|Doctor|Provider|MD)|Referred[[:blank:]]+by|Family[[:blank:]]+(?:Physician|Doctor)|Primary[[:blank:]]+Care[[:blank:]]+(?:Physician|Provider)|Consulting[[:blank:]]+Physician|Dictated[[:blank:]]+by|(?:Electronically[[:blank:]]+|Co-?)?Signed[[:blank:]]+by)[[:blank:]]*:?[[:blank:]]*)
+                (?-i:(?:Dr\.?[[:blank:]]+)?
+                    (?:(?:[A-Z]\.|(?:Mc|Mac|O'|D'|De|Di|Da|La|Le|Van|Von|Al-)?[A-Z][a-z]{1,20}(?:-[A-Z][a-z]{1,20})?))
+                    (?:(?:,[[:blank:]]+|[[:blank:]]+(?:(?:van|von|de|del|della|da|di|la|le|du|des)[[:blank:]]+)?)(?:[A-Z]\.|(?:Mc|Mac|O'|D'|De|Di|Da|La|Le|Van|Von|Al-)?[A-Z][a-z]{1,20}(?:-[A-Z][a-z]{1,20})?)){0,3}
+                    (?:,?[[:blank:]]+(?:M\.?D\.?|D\.?O\.?|N\.?P\.?|R\.?N\.?|P\.?A\.?(?:-C)?|MBBS|MBChB|FRCPC|FRCSC|CCFP|FACS|FACP|PharmD|DPM|DDS|DMD|OD|PhD))*)
+            |
+            # (b) Provider:/Clinician: labels — require Dr. title, 2+ name tokens, or a
+            # credential so diarized transcript lines ("Provider: How are you feeling?")
+            # are never corrupted.
+            (?i:\b(?:(?:Healthcare|Care)[[:blank:]]+)?(?:Provider|Clinician)[[:blank:]]*:[[:blank:]]*)
+                (?-i:(?:
+                    Dr\.?[[:blank:]]+
+                        (?:[A-Z]\.|(?:Mc|Mac|O'|D'|De|Di|Da|La|Le|Van|Von|Al-)?[A-Z][a-z]{1,20}(?:-[A-Z][a-z]{1,20})?)
+                        (?:[[:blank:]]+(?:(?:van|von|de|del|della|da|di|la|le|du|des)[[:blank:]]+)?(?:[A-Z]\.|(?:Mc|Mac|O'|D'|De|Di|Da|La|Le|Van|Von|Al-)?[A-Z][a-z]{1,20}(?:-[A-Z][a-z]{1,20})?)){0,3}
+                        (?:,?[[:blank:]]+(?:M\.?D\.?|D\.?O\.?|N\.?P\.?|R\.?N\.?|P\.?A\.?(?:-C)?|MBBS|MBChB|FRCPC|FRCSC|CCFP|FACS|FACP|PharmD|DPM|DDS|DMD|OD|PhD))*
+                    |
+                    (?:[A-Z]\.|(?:Mc|Mac|O'|D'|De|Di|Da|La|Le|Van|Von|Al-)?[A-Z][a-z]{1,20}(?:-[A-Z][a-z]{1,20})?)
+                        (?:(?:,[[:blank:]]+|[[:blank:]]+(?:(?:van|von|de|del|della|da|di|la|le|du|des)[[:blank:]]+)?)(?:[A-Z]\.|(?:Mc|Mac|O'|D'|De|Di|Da|La|Le|Van|Von|Al-)?[A-Z][a-z]{1,20}(?:-[A-Z][a-z]{1,20})?)){1,3}
+                        (?:,?[[:blank:]]+(?:M\.?D\.?|D\.?O\.?|N\.?P\.?|R\.?N\.?|P\.?A\.?(?:-C)?|MBBS|MBChB|FRCPC|FRCSC|CCFP|FACS|FACP|PharmD|DPM|DDS|DMD|OD|PhD))*
+                ))
+            |
+            # (c) Dr. / Dr titled clinician names ("Dr. Sarah Chen", "Dr. Smith", "Dr Jane Doe, MD")
+            (?-i:\bDr\.?[[:blank:]]+
+                (?:[A-Z]\.|(?:Mc|Mac|O'|D'|De|Di|Da|La|Le|Van|Von|Al-)?[A-Z][a-z]{1,20}(?:-[A-Z][a-z]{1,20})?)
+                (?:[[:blank:]]+(?:(?:van|von|de|del|della|da|di|la|le|du|des)[[:blank:]]+)?(?:[A-Z]\.|(?:Mc|Mac|O'|D'|De|Di|Da|La|Le|Van|Von|Al-)?[A-Z][a-z]{1,20}(?:-[A-Z][a-z]{1,20})?)){0,3}
+                (?:,?[[:blank:]]+(?:M\.?D\.?|D\.?O\.?|N\.?P\.?|R\.?N\.?|P\.?A\.?(?:-C)?|MBBS|MBChB|FRCPC|FRCSC|CCFP|FACS|FACP|PharmD|DPM|DDS|DMD|OD|PhD))*
+                (?:'s)?
+            \b)
+            |
+            # (d) Credentialed clinician names without Dr.:
+            # First [Middle-Initial(s)] [particle(s)] Last + comma-separated credential
+            # (MD/DO/NP/RN/PA/MBBS/FRCPC/CCFP) or space-separated unambiguous credential.
+            # Limiting to 2 full name words (+ optional initials/particles) prevents
+            # sentence-initial verbs ("Consult Priya Nair, MBBS") from being swallowed.
+            (?-i:\b
+                (?:[A-Z]\.|(?:Mc|Mac|O'|D'|De|Di|Da|La|Le|Van|Von|Al-)?[A-Z][a-z]{1,20}(?:-[A-Z][a-z]{1,20})?)
+                (?:[[:blank:]]+[A-Z]\.){0,2}
+                [[:blank:]]+(?:(?:van|von|de|del|della|da|di|la|le|du|des)[[:blank:]]+){0,2}
+                (?:Mc|Mac|O'|D'|De|Di|Da|La|Le|Van|Von|Al-)?[A-Z][a-z]{1,20}(?:-[A-Z][a-z]{1,20})?
+                (?:
+                    ,[[:blank:]]+(?:M\.?D\.?|D\.?O\.?|N\.?P\.?|R\.?N\.?|P\.?A\.?(?:-C)?|MBBS|MBChB|FRCPC|FRCSC|CCFP|FACS|FACP|PharmD|DPM|DDS|DMD|OD)
+                    |
+                    [[:blank:]]+(?:M\.D\.|MD|D\.O\.|PA-C|MBBS|MBChB|FRCPC|FRCSC|CCFP|PharmD)
+                )
+                (?:,?[[:blank:]]+(?:M\.?D\.?|D\.?O\.?|N\.?P\.?|R\.?N\.?|P\.?A\.?(?:-C)?|MBBS|MBChB|FRCPC|FRCSC|CCFP|FACS|FACP|PharmD|DPM|DDS|DMD|OD|PhD))*
+            \b)
+        "#;
+
+        // 3. Locations / street addresses / Canadian postal codes -> [LOCATION]
+        let location_pat = r#"(?x)
+            # (a) Labeled address lines (stops at newline or semicolon)
+            (?i:\b(?:(?:Home|Mailing|Street|Residential)[[:blank:]]+)?Address[[:blank:]]*:[[:blank:]]*[^\n;]+)
+            |
+            # (b) Labeled city fields
+            (?i:\bCity[[:blank:]]*:[[:blank:]]*)
+                (?-i:[A-Z][a-zA-Z'\-]+(?:[[:blank:]]+(?:of|the|on|de|la|du|[A-Z][a-zA-Z'\-]+)){0,3}(?:,[[:blank:]]*(?:[A-Z]{2}|[A-Z][a-zA-Z'\-]+(?:[[:blank:]]+[A-Z][a-zA-Z'\-]+)?))?)
+            |
+            # (c) Residence phrases with Title-Case place name (avoids lowercase social
+            # history like 'Lives in a 2-story house' or 'Lives in an apartment')
+            (?i:\b(?:Lives|Living|Resides|Residing)[[:blank:]]+in[[:blank:]]+)
+                (?-i:[A-Z][a-zA-Z'\-]+(?:[[:blank:]]+(?:of|the|on|de|la|du|[A-Z][a-zA-Z'\-]+)){0,3}(?:,[[:blank:]]*(?:[A-Z]{2}|[A-Z][a-zA-Z'\-]+(?:[[:blank:]]+[A-Z][a-zA-Z'\-]+)?))?)
+            |
+            # (d) Compound address wrappers around static [ADDRESS] placeholder
+            # (e.g. '450-1200 Burrard Street' -> '450-[ADDRESS]', 'Suite 300, [ADDRESS]',
+            # '[ADDRESS], Unit 4B')
+            (?i:(?:\b(?:Suite|Ste\.?|Unit|Apt\.?)[[:blank:]]+[A-Za-z0-9\-]+,?[[:blank:]]+|\#[A-Za-z0-9\-]+[[:blank:]]*[-,]?[[:blank:]]+)?)\b\d{1,5}[A-Za-z]?-\[ADDRESS\](?i:(?:,?[[:blank:]]+(?:Suite|Ste\.?|Unit|Apt\.?|\#)[[:blank:]]*[A-Za-z0-9\-]+)?)
+            |
+            (?i:(?:\b(?:Suite|Ste\.?|Unit|Apt\.?)[[:blank:]]+[A-Za-z0-9\-]+,?[[:blank:]]+|\#[A-Za-z0-9\-]+[[:blank:]]*[-,]?[[:blank:]]+))\[ADDRESS\](?i:(?:,?[[:blank:]]+(?:Suite|Ste\.?|Unit|Apt\.?|\#)[[:blank:]]*[A-Za-z0-9\-]+)?)
+            |
+            \[ADDRESS\](?i:,?[[:blank:]]+(?:Suite|Ste\.?|Unit|Apt\.?|\#)[[:blank:]]*[A-Za-z0-9\-]+)
+            |
+            # (e) Full street addresses (with optional Suite/Unit/Apt or hyphenated unit-number
+            # prefix, expanded street types including Broadway/Kingsway/Crescent/Parkway/etc.)
+            (?-i:
+                (?:(?i:\b(?:Suite|Ste\.?|Unit|Apt\.?)[[:blank:]]+[A-Za-z0-9\-]+,?[[:blank:]]+|\#[A-Za-z0-9\-]+[[:blank:]]*[-,]?[[:blank:]]+))?
+                \b(?:\d{1,5}[A-Za-z]?-)?\d{1,5}[A-Za-z]?[[:blank:]]+
+                (?:
+                    (?:(?:[NSEW]\.?|NE|NW|SE|SW|North|South|East|West)[[:blank:]]+)?
+                    (?:[A-Z][a-zA-Z'\.]*|\d+(?:st|nd|rd|th))
+                    (?:[[:blank:]]+(?:[A-Z][a-zA-Z'\.]*|\d+(?:st|nd|rd|th))){0,3}
+                    [[:blank:]]+
+                    (?:St|Street|Ave|Avenue|Blvd|Boulevard|Dr|Drive|Ln|Lane|Rd|Road|Ct|Court|Way|Pl|Place|Cres|Crescent|Pkwy|Parkway|Hwy|Highway|Terr|Terrace|Trl|Trail|Cir|Circle|Sq|Square|Mews|Close|Gate|Quay|Loop)\.?
+                    |
+                    (?:(?:[NSEW]\.?|NE|NW|SE|SW|North|South|East|West)[[:blank:]]+)?
+                    (?:Broadway|Kingsway)
+                )
+                (?i:(?:,?[[:blank:]]+(?:Suite|Ste\.?|Unit|Apt\.?|\#)[[:blank:]]*[A-Za-z0-9\-]+)?)
+                \b
+            )
+            |
+            # (f) Bare Canadian postal codes (case-insensitive, word-bounded;
+            # W and Z are valid in positions 3 and 5, e.g. V6Z 1Y6)
+            (?i:\b[ABCEGHJ-NPRSTVXY]\d[ABCEGHJ-NPRSTV-Z][[:blank:]\-]?\d[ABCEGHJ-NPRSTV-Z]\d\b)
+        "#;
+
+        vec![
+            Extension {
+                regex: Regex::new(facility_pat).expect("hardcoded aggressive facility regex"),
+                placeholder: "[FACILITY]",
+            },
+            Extension {
+                regex: Regex::new(provider_pat).expect("hardcoded aggressive provider regex"),
+                placeholder: "[PROVIDER]",
+            },
+            Extension {
+                regex: Regex::new(location_pat).expect("hardcoded aggressive location regex"),
+                placeholder: "[LOCATION]",
+            },
+        ]
+    };
+}
+
+/// Build the compiled [`Extension`] set for aggressive PHI redaction beyond
+/// Standard mode.
+///
+/// Intended for callers such as `corpus_export` when
+/// `RedactionStrictness::Aggressive` is selected. Returns extensions (backed
+/// by lazily compiled static regexes, cheap to clone) that redact:
+///
+/// 1. **Healthcare facilities / clinics / hospitals** → `[FACILITY]`
+/// 2. **Provider / clinician names** (`Dr. ...`, credentialed names, labeled
+///    clinician fields) → `[PROVIDER]`
+/// 3. **Locations / street addresses / Canadian postal codes** (including
+///    unit/suite prefixes, bare `A1A 1A1` postal codes, and labeled
+///    `Address:` / `City:` / `Lives in ...` fields) → `[LOCATION]`
+///
+/// Pair with [`names::build_patient_name_extension_aggressive`] for full
+/// aggressive de-identification of known patient names.
+pub fn build_aggressive_extensions() -> Vec<Extension> {
+    AGGRESSIVE_EXTENSIONS.clone()
 }
 
 // ─── Extension API ───────────────────────────────────────────────────────────
@@ -148,21 +497,18 @@ impl PhiRedactor {
 
     /// Replace all detected PHI tokens in `text` with bracketed placeholders.
     ///
-    /// Patterns are applied in order (SSN → PHONE → EMAIL → DOB → MRN →
-    /// ADDRESS → ZIP), so a more specific pattern wins if it matches first.
-    /// Returns the input unchanged when no patterns match.
+    /// Patterns are applied in order (SSN → labeled PHN → labeled SIN → DOB →
+    /// MRN → EMAIL → unlabeled BC PHN → unlabeled Canadian SIN → PHONE →
+    /// ADDRESS → ZIP → POSTAL), so a more specific pattern wins if it matches
+    /// first. Returns the input unchanged when no patterns match.
     ///
     /// Use [`PhiRedactor::redact_with`] instead when per-recording context
-    /// (patient name, datetime) is available — those identifiers are not
-    /// covered by the static pattern set.
+    /// (patient name, datetime) or aggressive extensions are available — those
+    /// identifiers are not covered by the static pattern set.
     pub fn redact(text: &str) -> String {
         let mut result = text.to_string();
         for pattern in PATTERNS.iter() {
-            let replaced = pattern
-                .regex
-                .replace_all(&result, pattern.placeholder)
-                .into_owned();
-            result = replaced;
+            result = pattern.replace_all(&result);
         }
         result
     }
@@ -171,32 +517,28 @@ impl PhiRedactor {
     /// the static pattern set.
     ///
     /// Use [`PhiRedactor::contains_phi_with`] to also check per-recording
-    /// extensions (patient name, datetime).
+    /// extensions (patient name, datetime) and aggressive extensions.
     pub fn contains_phi(text: &str) -> bool {
-        PATTERNS.iter().any(|p| p.regex.is_match(text))
+        PATTERNS.iter().any(|p| p.is_match(text))
     }
 
     /// Same as [`PhiRedactor::redact`], but also applies the given `extensions`.
     ///
     /// Ordering is security-critical:
-    /// 1. Structured static patterns (`SSN`, `PHONE`, `EMAIL`, `DOB`, `MRN`,
-    ///    `ADDRESS`, `ZIP`, `POSTAL`) run **first** so compound tokens such as
-    ///    `john.smith@acme-clinic.org` or `DOB: April 15, 1985` are redacted
-    ///    whole before a patient-name extension can rewrite a sub-token into
-    ///    `[PT_NAME]` and defeat `EMAIL`/`DOB` matching.
-    /// 2. Structured/non-name extensions (e.g. `[DATE]`) run next so month
-    ///    names that double as patient names (`April`, `May`, `June`) do not
-    ///    fragment long-form dates like `April 15, 2026`.
+    /// 1. Structured static patterns (`SSN`, `PHN`, `SIN`, `DOB`, `MRN`,
+    ///    `EMAIL`, `PHONE`, `ADDRESS`, `ZIP`, `POSTAL`) run **first** so
+    ///    compound tokens such as `john.smith@acme-clinic.org` or
+    ///    `DOB: April 15, 1985` are redacted whole before a patient-name
+    ///    extension can rewrite a sub-token into `[PT_NAME]` and defeat
+    ///    `EMAIL`/`DOB` matching.
+    /// 2. Structured/non-name extensions (e.g. `[DATE]`, `[FACILITY]`,
+    ///    `[PROVIDER]`, `[LOCATION]`) run next so month names or facility/
+    ///    provider names that overlap with patient names (`April`, `May`,
+    ///    `June`, `St. Paul's Hospital`) are not fragmented.
     /// 3. Free-text `[PT_NAME]` extensions run last to catch remaining patient
     ///    name mentions.
     pub fn redact_with(text: &str, extensions: &[Extension]) -> String {
-        let mut result = text.to_string();
-        for pattern in PATTERNS.iter() {
-            result = pattern
-                .regex
-                .replace_all(&result, pattern.placeholder)
-                .into_owned();
-        }
+        let mut result = Self::redact(text);
         for ext in extensions.iter().filter(|e| e.placeholder != "[PT_NAME]") {
             result = ext.regex.replace_all(&result, ext.placeholder).into_owned();
         }
@@ -213,8 +555,7 @@ impl PhiRedactor {
     /// if this still returns `true` after `redact_with`, a manifest
     /// warning is emitted.
     pub fn contains_phi_with(text: &str, extensions: &[Extension]) -> bool {
-        extensions.iter().any(|e| e.regex.is_match(text))
-            || PATTERNS.iter().any(|p| p.regex.is_match(text))
+        extensions.iter().any(|e| e.regex.is_match(text)) || Self::contains_phi(text)
     }
 }
 
@@ -438,8 +779,31 @@ pub mod names {
     }
 
     /// Build a compiled [`Extension`] that replaces occurrences of
-    /// `patient_name` with `[PT_NAME]`.
+    /// `patient_name` with `[PT_NAME]` (Standard mode: skips bare surnames
+    /// that collide with common clinical/English words in
+    /// `AMBIGUOUS_COMMON_SURNAMES`).
     pub fn build_patient_name_extension(patient_name: &str) -> Option<Extension> {
+        build_patient_name_extension_inner(patient_name, false)
+    }
+
+    /// Build a compiled [`Extension`] that replaces occurrences of
+    /// `patient_name` with `[PT_NAME]` in Aggressive mode: in addition to
+    /// everything matched by [`build_patient_name_extension`], bare surname
+    /// components are redacted even when they appear in the ambiguous common
+    /// surname list (e.g. `Brown`, `White`, `Green`, `Young`, `Long`).
+    ///
+    /// Single-character surname tokens are still skipped bare to avoid
+    /// redacting single-letter English articles (`"a"`, `"I"`). Using this
+    /// helper under `RedactionStrictness::Aggressive` eliminates
+    /// `ambiguous_surname_residual` for known patient names.
+    pub fn build_patient_name_extension_aggressive(patient_name: &str) -> Option<Extension> {
+        build_patient_name_extension_inner(patient_name, true)
+    }
+
+    fn build_patient_name_extension_inner(
+        patient_name: &str,
+        redact_ambiguous_surnames: bool,
+    ) -> Option<Extension> {
         let norm = normalize_patient_name(patient_name)?;
 
         let escape = |s: &str| regex::escape(s);
@@ -470,7 +834,8 @@ pub mod names {
         }
 
         // 4) Salutation + surname (full trailing phrase and final token) AND
-        // every non-ambiguous surname component
+        // bare surname components (skipping ambiguous common words in Standard
+        // mode, or including all 2+ letter surname components in Aggressive mode).
         if let Some(ref last) = norm.surname {
             let last_pat = last
                 .split_whitespace()
@@ -492,7 +857,12 @@ pub mod names {
                 ));
             }
             for comp in &norm.surname_components {
-                if !is_ambiguous_surname_token(comp) {
+                let include = if redact_ambiguous_surnames {
+                    comp.trim_matches(|c: char| !c.is_alphabetic()).len() >= 2
+                } else {
+                    !is_ambiguous_surname_token(comp)
+                };
+                if include {
                     let comp_pat = comp
                         .split_whitespace()
                         .map(&escape)
@@ -830,5 +1200,493 @@ mod names_tests {
             );
             assert!(!PhiRedactor::contains_phi_with(&out, &exts));
         }
+    }
+
+    #[test]
+    fn aggressive_patient_name_redacts_bare_ambiguous_surnames() {
+        for (full_name, surname) in [
+            ("Alice Brown", "Brown"),
+            ("Robert White", "White"),
+            ("Clara Green", "Green"),
+            ("David Young", "Young"),
+            ("Sarah Long", "Long"),
+            ("Brown, Alice", "Brown"),
+            ("Alice Smith-Brown", "Brown"),
+            ("Alice Brown Smith", "Brown"),
+        ] {
+            let text = format!("{surname} reports persistent cough. {surname}'s labs reviewed.");
+
+            // Standard mode preserves conservative behavior (leaves bare ambiguous surname).
+            let std_ext = names::build_patient_name_extension(full_name).unwrap();
+            let std_out = PhiRedactor::redact_with(&text, &[std_ext]);
+            assert!(
+                names::contains_ambiguous_bare_surname(full_name, &std_out),
+                "Standard mode should remain conservative for {full_name}: {std_out}"
+            );
+
+            // Aggressive mode redacts bare ambiguous surnames, clearing residual check.
+            let agg_ext = names::build_patient_name_extension_aggressive(full_name).unwrap();
+            let agg_out = PhiRedactor::redact_with(&text, std::slice::from_ref(&agg_ext));
+            assert_eq!(
+                agg_out, "[PT_NAME] reports persistent cough. [PT_NAME] labs reviewed.",
+                "Aggressive mode failed for {full_name}: {agg_out}"
+            );
+            assert!(
+                !names::contains_ambiguous_bare_surname(full_name, &agg_out),
+                "Aggressive mode left ambiguous residual for {full_name}: {agg_out}"
+            );
+            assert!(!PhiRedactor::contains_phi_with(&agg_out, &[agg_ext]));
+        }
+    }
+
+    #[test]
+    fn aggressive_patient_name_skips_single_letter_surname_bare() {
+        let ext = names::build_patient_name_extension_aggressive("Alice A").unwrap();
+        let out = PhiRedactor::redact_with(
+            "Alice presents with a cough and a mild fever.",
+            std::slice::from_ref(&ext),
+        );
+        assert_eq!(out, "[PT_NAME] presents with a cough and a mild fever.");
+        assert!(!PhiRedactor::contains_phi_with(&out, &[ext]));
+    }
+}
+
+#[cfg(test)]
+mod canadian_id_tests {
+    use super::*;
+
+    #[test]
+    fn bc_phn_mod11_validation_vectors() {
+        // Official valid test vectors (including check digit 0: 9123456780)
+        assert!(is_valid_bc_phn("9698658215"));
+        assert!(is_valid_bc_phn("9698 658 215"));
+        assert!(is_valid_bc_phn("9698-658-215"));
+        assert!(is_valid_bc_phn("9735353315"));
+        assert!(is_valid_bc_phn("9123456780"));
+        assert!(is_valid_bc_phn("9123 456 780"));
+
+        // Invalid check digits
+        assert!(!is_valid_bc_phn("9698658216"));
+        assert!(!is_valid_bc_phn("9698658210"));
+        assert!(!is_valid_bc_phn("9123456789"));
+
+        // sum % 11 == 1 yields expected == 10, which is invalid for every check digit 0..=9
+        for d in 0..=9 {
+            let candidate = format!("972345678{d}");
+            assert!(
+                !is_valid_bc_phn(&candidate),
+                "sum % 11 == 1 case {candidate} must be invalid"
+            );
+        }
+
+        // Must start with 9 and have exactly 10 digits
+        assert!(!is_valid_bc_phn("8698658215"));
+        assert!(!is_valid_bc_phn("969865821"));
+        assert!(!is_valid_bc_phn("96986582150"));
+        assert!(!is_valid_bc_phn("969865821a"));
+    }
+
+    #[test]
+    fn redacts_bc_phn_formats_and_labels() {
+        // Unlabeled valid BC PHNs (compact and 4-3-3 grouped)
+        assert_eq!(
+            PhiRedactor::redact("Patient ID 9698658215 verified."),
+            "Patient ID [PHN] verified."
+        );
+        assert_eq!(
+            PhiRedactor::redact("Card 9698 658 215 on file."),
+            "Card [PHN] on file."
+        );
+        assert_eq!(
+            PhiRedactor::redact("Card 9698-658-215 on file."),
+            "Card [PHN] on file."
+        );
+        assert_eq!(
+            PhiRedactor::redact("Check-zero ID 9123456780."),
+            "Check-zero ID [PHN]."
+        );
+
+        // Explicitly labeled BC PHNs (including mistyped check digit)
+        for sample in [
+            "PHN: 9698658215",
+            "PHN 9698 658 215",
+            "BC PHN: 9698-658-215",
+            "BC PHN 9698658215",
+            "Personal Health Number: 9698 658 215",
+            "Personal Health No. 9698-658-215",
+            "CareCard: 9698 658 215",
+            "PHN: 9123456789",
+            "PHN: 9123 456 789",
+        ] {
+            let out = PhiRedactor::redact(sample);
+            assert_eq!(out, "[PHN]", "failed for labeled sample `{sample}`");
+            assert!(!PhiRedactor::contains_phi(&out));
+        }
+
+        // Unlabeled invalid MOD-11 4-3-3 numbers are NOT redacted
+        assert_eq!(
+            PhiRedactor::redact("Batch 9123 456 789 logged."),
+            "Batch 9123 456 789 logged."
+        );
+        assert_eq!(
+            PhiRedactor::redact("Batch 9123-456-789 logged."),
+            "Batch 9123-456-789 logged."
+        );
+        assert!(!PhiRedactor::contains_phi("Batch 9123 456 789 logged."));
+    }
+
+    #[test]
+    fn bc_phn_does_not_break_phones_mrn_or_email() {
+        // 3-3-4 North American phone numbers starting with 9 remain [PHONE]
+        for phone in [
+            "(905) 555-1234",
+            "905-555-1234",
+            "905 555 1234",
+            "905.555.1234",
+            "+1-905-555-1234",
+            "1-905-555-1234",
+        ] {
+            let out = PhiRedactor::redact(&format!("Call {phone}"));
+            assert!(
+                out.contains("[PHONE]") && !out.contains("[PHN]") && !out.contains("555"),
+                "phone broken for `{phone}` -> `{out}`"
+            );
+        }
+
+        // Labeled MRN and email containing a valid PHN digit sequence stay whole
+        assert_eq!(PhiRedactor::redact("MRN: 9698658215"), "[MRN]");
+        assert_eq!(
+            PhiRedactor::redact("Contact 9698658215@clinic.ca"),
+            "Contact [EMAIL]"
+        );
+    }
+
+    #[test]
+    fn canadian_sin_luhn_and_prefix_validation_vectors() {
+        // Valid SINs across prefixes 1, 7 (BC), 9 (temp resident)
+        assert!(is_valid_canadian_sin("130-692-544"));
+        assert!(is_valid_canadian_sin("130 692 544"));
+        assert!(is_valid_canadian_sin("130692544"));
+        assert!(is_valid_canadian_sin("721-543-890"));
+        assert!(is_valid_canadian_sin("912-345-675"));
+
+        // Invalid Luhn check digits
+        assert!(!is_valid_canadian_sin("130-692-545"));
+        assert!(!is_valid_canadian_sin("721-543-891"));
+        assert!(!is_valid_canadian_sin("912-345-674"));
+
+        // Invalid first-digit prefixes 0 and 8 (even when Luhn sum % 10 == 0)
+        assert!(!is_valid_canadian_sin("046-454-286"));
+        assert!(!is_valid_canadian_sin("812-345-676"));
+
+        // Wrong length or invalid characters
+        assert!(!is_valid_canadian_sin("130-692-54"));
+        assert!(!is_valid_canadian_sin("130-692-5440"));
+        assert!(!is_valid_canadian_sin("130-692-54a"));
+    }
+
+    #[test]
+    fn redacts_canadian_sin_and_avoids_false_positives() {
+        // Formatted unlabeled valid SINs
+        assert_eq!(
+            PhiRedactor::redact("Identifier 130-692-544 recorded."),
+            "Identifier [SIN] recorded."
+        );
+        assert_eq!(
+            PhiRedactor::redact("Identifier 130 692 544 recorded."),
+            "Identifier [SIN] recorded."
+        );
+        assert_eq!(
+            PhiRedactor::redact("BC SIN 721-543-890 and temp 912 345 675."),
+            "BC [SIN] and temp [SIN]."
+        );
+
+        // Explicitly labeled SINs (compact and formatted)
+        for sample in [
+            "SIN: 130692544",
+            "SIN: 130-692-544",
+            "SIN 721 543 890",
+            "SIN # 912-345-675",
+            "Social Insurance Number: 130-692-544",
+            "Social Insurance No. 721 543 890",
+            "S.I.N.: 912-345-675",
+        ] {
+            let out = PhiRedactor::redact(sample);
+            assert_eq!(out, "[SIN]", "failed for labeled SIN `{sample}`");
+            assert!(!PhiRedactor::contains_phi(&out));
+        }
+
+        // Invalid Luhn, invalid prefix (0 / 8), bare 9 digits, US SSN format, and clinical prose
+        for safe in [
+            "Code 130-692-545 invalid Luhn.",
+            "Code 130 692 545 invalid Luhn.",
+            "Test 046-454-286 starts with zero.",
+            "BN 812-345-676 starts with eight.",
+            "Bare reference 130692544 without label.",
+            "Acute sinus infection 130692544.",
+        ] {
+            assert_eq!(
+                PhiRedactor::redact(safe),
+                safe,
+                "false positive on `{safe}`"
+            );
+            assert!(!PhiRedactor::contains_phi(safe));
+        }
+
+        // US SSN and phone numbers stay classified as [SSN] and [PHONE]
+        assert_eq!(PhiRedactor::redact("SSN: 123-45-6789"), "[SSN]");
+        assert_eq!(PhiRedactor::redact("Call 1-721-543-8901"), "Call [PHONE]");
+    }
+}
+
+#[cfg(test)]
+mod aggressive_tests {
+    use super::*;
+
+    #[test]
+    fn redacts_provider_names_credentials_and_labels() {
+        let exts = build_aggressive_extensions();
+
+        let cases = [
+            (
+                "Seen by Dr. Sarah Chen for follow-up.",
+                "Seen by [PROVIDER] for follow-up.",
+            ),
+            ("Follow up with Dr. Smith.", "Follow up with [PROVIDER]."),
+            ("Seen by Dr Jane Doe.", "Seen by [PROVIDER]."),
+            ("Referred by Dr Jane Doe.", "[PROVIDER]."),
+            (
+                "Reviewed by Dr. Robert O'Connor, MD, FRCPC.",
+                "Reviewed by [PROVIDER].",
+            ),
+            ("Consult Dr. Raymond Ng.", "Consult [PROVIDER]."),
+            (
+                "Dr. Smith's note was reviewed.",
+                "[PROVIDER] note was reviewed.",
+            ),
+            ("Signed: Sarah Chen, MD", "Signed: [PROVIDER]"),
+            ("Evaluator: John Doe, DO", "Evaluator: [PROVIDER]"),
+            ("Reviewed by Jane Roe, NP.", "Reviewed by [PROVIDER]."),
+            ("Triage by Mary Johnson, RN.", "Triage by [PROVIDER]."),
+            ("Exam by Mark Vance, PA.", "Exam by [PROVIDER]."),
+            ("Exam by Mark Vance, PA-C.", "Exam by [PROVIDER]."),
+            ("Consult Priya Nair, MBBS.", "Consult [PROVIDER]."),
+            ("Specialist Emily Park, FRCPC.", "Specialist [PROVIDER]."),
+            ("PCP Lisa Wong, CCFP.", "PCP [PROVIDER]."),
+            ("Attending: Dr. Sarah Chen", "[PROVIDER]"),
+            ("Attending: Sarah Chen, MD", "[PROVIDER]"),
+            ("Referring Physician: Dr. James Park", "[PROVIDER]"),
+            ("Family Physician: Dr. Lisa Wong, CCFP", "[PROVIDER]"),
+            ("Provider: Jane Doe, NP", "[PROVIDER]"),
+            ("Clinician: Mark Vance, PA", "[PROVIDER]"),
+            ("Dictated by: Dr. Michael Lee", "[PROVIDER]"),
+            ("Signed by: Dr. Sarah Chen, MD, FRCPC", "[PROVIDER]"),
+        ];
+
+        for (input, expected) in cases {
+            let out = PhiRedactor::redact_with(input, &exts);
+            assert_eq!(out, expected, "input: `{input}`");
+            assert!(
+                !PhiRedactor::contains_phi_with(&out, &exts),
+                "not idempotent for `{input}` -> `{out}`"
+            );
+        }
+    }
+
+    #[test]
+    fn redacts_healthcare_facilities() {
+        let exts = build_aggressive_extensions();
+
+        let cases = [
+            (
+                "Admitted to Vancouver General Hospital overnight.",
+                "Admitted to [FACILITY] overnight.",
+            ),
+            (
+                "Seen at St. Paul's Hospital emergency.",
+                "Seen at [FACILITY] emergency.",
+            ),
+            (
+                "Follow up at Oakridge Medical Clinic next week.",
+                "Follow up at [FACILITY] next week.",
+            ),
+            (
+                "Transferred via Fraser Health to Burnaby Medical Centre.",
+                "Transferred via [FACILITY] to [FACILITY].",
+            ),
+            (
+                "Referred by Vancouver Coastal Health.",
+                "Referred by [FACILITY].",
+            ),
+            (
+                "Patient visited City Centre Urgent Care yesterday.",
+                "Patient visited [FACILITY] yesterday.",
+            ),
+            (
+                "City Centre Urgent Care called with results.",
+                "[FACILITY] called with results.",
+            ),
+            (
+                "Prescription sent to Shoppers Drug Mart Pharmacy.",
+                "Prescription sent to [FACILITY].",
+            ),
+            (
+                "Referred to BC Children's Hospital.",
+                "Referred to [FACILITY].",
+            ),
+            ("Hospital: Lions Gate Hospital", "[FACILITY]"),
+            ("Clinic: Pacific Family Practice", "[FACILITY]"),
+        ];
+
+        for (input, expected) in cases {
+            let out = PhiRedactor::redact_with(input, &exts);
+            assert_eq!(out, expected, "input: `{input}`");
+            assert!(
+                !PhiRedactor::contains_phi_with(&out, &exts),
+                "not idempotent for `{input}` -> `{out}`"
+            );
+        }
+    }
+
+    #[test]
+    fn redacts_locations_addresses_and_bare_canadian_postal_codes() {
+        let exts = build_aggressive_extensions();
+
+        // Street addresses (standard + unit-prefixed + suite/Broadway)
+        let out_simple = PhiRedactor::redact_with("Located at 1234 Main St.", &exts);
+        assert!(
+            !out_simple.contains("1234 Main St"),
+            "street leaked: {out_simple}"
+        );
+        assert!(!PhiRedactor::contains_phi_with(&out_simple, &exts));
+
+        let cases = [
+            (
+                "Office at 450-1200 Burrard Street.",
+                "Office at [LOCATION].",
+            ),
+            ("Suite 300, 750 West Broadway.", "[LOCATION]."),
+            ("Suite 300, 1200 Burrard Street.", "[LOCATION]."),
+            ("1234 Main St, Suite 200.", "[LOCATION]."),
+            ("Unit 4B, 2150 W 4th Ave.", "[LOCATION]."),
+            ("Code V6Z 1Y6 on file.", "Code [LOCATION] on file."),
+            (
+                "Code v5z-1m9 and M5V 3L9 and K1A0B1.",
+                "Code [LOCATION] and [LOCATION] and [LOCATION].",
+            ),
+            ("Postal V6Z 1Y6 on file.", "[POSTAL] on file."),
+            ("Address: 1234 Main St, Vancouver, BC V6Z 1Y6", "[LOCATION]"),
+            ("City: Vancouver", "[LOCATION]"),
+            ("City: North Vancouver, BC", "[LOCATION]"),
+            ("Lives in Burnaby with spouse.", "[LOCATION] with spouse."),
+            (
+                "Resides in North Vancouver, BC with family.",
+                "[LOCATION] with family.",
+            ),
+        ];
+
+        for (input, expected) in cases {
+            let out = PhiRedactor::redact_with(input, &exts);
+            assert_eq!(out, expected, "input: `{input}`");
+            assert!(
+                !PhiRedactor::contains_phi_with(&out, &exts),
+                "not idempotent for `{input}` -> `{out}`"
+            );
+        }
+
+        // Invalid Canadian postal code first letters (D, F, I, O, Q, U, W, Z) must NOT match
+        let invalid_postal = "Lot codes D1A 1A1 and F2B 3C4 noted.";
+        assert_eq!(
+            PhiRedactor::redact_with(invalid_postal, &exts),
+            invalid_postal
+        );
+    }
+
+    #[test]
+    fn aggressive_mode_preserves_rich_clinical_soap_note() {
+        let mut exts = build_aggressive_extensions();
+        exts.push(datetime::build_datetime_extension());
+
+        let clinical_note = "\
+Subjective:
+History of Present Illness: 54-year-old male presents with 3-day history of productive cough and fever to 38.7 C.
+Denies chest pain, dyspnea, or hemoptysis. Lives in a 2-story house with his wife.
+Provider: How are you feeling today?
+Clinician: Take 500 mg PO BID and return if fever persists.
+Past Medical History: Hypertension, Type 2 Diabetes Mellitus, GERD.
+Medications:
+- Metformin 500 mg PO BID
+- Lisinopril 10 mg PO daily
+- Atorvastatin 20 mg PO QHS
+- Amoxicillin-Clavulanate 875/125 mg PO BID x 7 days
+Allergies: Penicillin (rash), Sulfa drugs.
+
+Objective:
+Vitals: BP 128/78 mmHg, HR 84 bpm, RR 16, Temp 37.8 C, SpO2 97% on RA.
+General: Alert, oriented x3, no acute distress.
+Lungs: Bibasilar crackles right lower lobe, no wheezing.
+Labs: WBC 12.4 x 10^9/L, Hgb 142 g/L, Platelets 245000, Cr 88 umol/L, eGFR > 60, HbA1c 6.8%.
+Imaging: Chest X-ray PA and lateral shows right lower lobe infiltrate.
+
+Assessment:
+1. Community-acquired pneumonia (ICD-9: 486)
+2. Essential hypertension, controlled (ICD-9: 401.9)
+3. Type 2 diabetes mellitus (ICD-9: 250.00)
+Mental Health: Stable, PHQ-9 score 2.
+Hospital Course: Uncomplicated.
+
+Plan:
+- Start Azithromycin 500 mg PO day 1, then 250 mg PO daily x 4 days.
+- Follow up in clinic in 1 week, or go to urgent care / hospital if worsening dyspnea.
+- Send prescription to pharmacy.";
+
+        let out = PhiRedactor::redact_with(clinical_note, &exts);
+        assert_eq!(out, clinical_note, "clinical content was falsely redacted");
+        assert!(!PhiRedactor::contains_phi_with(&out, &exts));
+    }
+
+    #[test]
+    fn aggressive_end_to_end_canadian_note_is_clean_and_idempotent() {
+        let mut exts = build_aggressive_extensions();
+        exts.push(datetime::build_datetime_extension());
+        exts.push(names::build_patient_name_extension_aggressive("Jane Brown").unwrap());
+
+        let note = "\
+Patient: Jane Brown (DOB: 1985-04-15, PHN: 9698 658 215, SIN: 721-543-890)
+Address: Suite 300, 750 West Broadway, Vancouver, BC V5Z 1M9
+Referring Physician: Dr. Robert O'Connor, CCFP
+Seen at Vancouver General Hospital on 2026-05-11.
+Brown reports improved dyspnea on Metformin 500 mg PO BID.
+Lives in Burnaby. Pick up refills at Shoppers Drug Mart Pharmacy.
+Signed by: Dr. Sarah Chen, MD, FRCPC";
+
+        let out = PhiRedactor::redact_with(note, &exts);
+        for leaked in [
+            "Jane",
+            "Brown",
+            "1985-04-15",
+            "9698",
+            "721-543-890",
+            "750 West Broadway",
+            "V5Z 1M9",
+            "O'Connor",
+            "Vancouver General Hospital",
+            "2026-05-11",
+            "Burnaby",
+            "Shoppers Drug Mart",
+            "Sarah Chen",
+        ] {
+            assert!(!out.contains(leaked), "leaked `{leaked}` in:\n{out}");
+        }
+        // Clinical content survives intact
+        assert!(out.contains("Metformin 500 mg PO BID"), "got:\n{out}");
+        assert!(
+            !names::contains_ambiguous_bare_surname("Jane Brown", &out),
+            "ambiguous surname residual remained:\n{out}"
+        );
+        assert!(
+            !PhiRedactor::contains_phi_with(&out, &exts),
+            "residual PHI flagged after aggressive redaction:\n{out}"
+        );
     }
 }
