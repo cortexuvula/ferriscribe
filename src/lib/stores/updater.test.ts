@@ -350,6 +350,7 @@ describe('UpdaterStore — Windows safe-shutdown updater flow', () => {
       'download',
       'invoke:restart_app:{"action":"prepare_external_install"}',
       'install',
+      'invoke:restart_app:{"action":"abort_external_install"}',
     ]);
     expect(vi.mocked(pluginRelaunch)).not.toHaveBeenCalled();
     expect(updater.pendingRestart).toBeNull();
@@ -488,10 +489,15 @@ describe('UpdaterStore — Windows safe-shutdown updater flow', () => {
     expect(toasts.list[0].type).toBe('error');
 
     // Second attempt: retries prepare -> install cleanly without re-downloading.
+    // Because the mock `install()` resolves without exiting, `abort_external_install`
+    // also runs afterward to ensure the backend lease is never left wedged.
     invokeCalls.length = 0;
     await updater.relaunch();
 
-    expect(invokeCalls).toEqual([['restart_app', { action: 'prepare_external_install' }]]);
+    expect(invokeCalls).toEqual([
+      ['restart_app', { action: 'prepare_external_install' }],
+      ['restart_app', { action: 'abort_external_install' }],
+    ]);
     expect(downloadSpy).toHaveBeenCalledTimes(1);
     expect(installSpy).toHaveBeenCalledTimes(2);
     expect(updater.pendingRestart).toBeNull();
@@ -502,7 +508,7 @@ describe('UpdaterStore — Windows safe-shutdown updater flow', () => {
     toasts.destroy();
   });
 
-  it('recovers UI state even if abort_external_install itself rejects after install() failure', async () => {
+  it('retries abort_external_install once and surfaces rollback error if both attempts fail after install() failure', async () => {
     const errorSpy = vi.spyOn(console, 'error').mockImplementation(() => {});
     const { toasts } = await import('./toasts.svelte');
 
@@ -521,12 +527,120 @@ describe('UpdaterStore — Windows safe-shutdown updater flow', () => {
 
     vi.mocked(invoke)
       .mockResolvedValueOnce(undefined) // prepare_external_install
-      .mockRejectedValueOnce(new Error('ipc transient failure')); // abort_external_install
+      .mockRejectedValueOnce(new Error('ipc transient failure 1')) // abort attempt 1
+      .mockRejectedValueOnce(new Error('ipc transient failure 2')); // abort attempt 2
 
     await expect(updater.relaunch()).resolves.toBeUndefined();
     expect(updater.relaunching).toBe(false);
     expect(updater.state).toBe('installed');
     expect(updater.restartError).toContain('installer failed');
+    expect(updater.restartError).toContain('Shutdown rollback also failed');
+    expect(updater.restartError).toContain('ipc transient failure 2');
+    expect(toasts.list.some((t) => t.message.includes('Shutdown rollback also failed'))).toBe(true);
+
+    // A single transient abort error recovers cleanly on retry without surfacing rollback failure.
+    toasts.destroy();
+    vi.mocked(invoke)
+      .mockResolvedValueOnce(undefined) // prepare_external_install
+      .mockRejectedValueOnce(new Error('transient hiccup')) // abort attempt 1
+      .mockResolvedValueOnce(undefined); // abort attempt 2 succeeds
+
+    await expect(updater.relaunch()).resolves.toBeUndefined();
+    expect(updater.restartError).toContain('installer failed');
+    expect(updater.restartError).not.toContain('Shutdown rollback also failed');
+
+    errorSpy.mockRestore();
+    toasts.destroy();
+  });
+
+  it('aborts prepared external install and surfaces failure if non-exiting install() rollback fails (#138.1)', async () => {
+    const errorSpy = vi.spyOn(console, 'error').mockImplementation(() => {});
+    const { toasts } = await import('./toasts.svelte');
+
+    vi.mocked(check).mockResolvedValueOnce({
+      available: true,
+      version: '2.5.0',
+      download: vi.fn(async () => {}),
+      install: vi.fn(async () => {}), // resolves without exiting process
+      downloadAndInstall: vi.fn(),
+      close: vi.fn(async () => {}),
+    } as never);
+
+    await updater.downloadAndInstall();
+
+    vi.mocked(invoke)
+      .mockResolvedValueOnce(undefined) // prepare_external_install
+      .mockRejectedValueOnce(new Error('rollback failed 1'))
+      .mockRejectedValueOnce(new Error('rollback failed 2'));
+
+    await expect(updater.relaunch()).resolves.toBeUndefined();
+    expect(updater.pendingRestart).toBeNull();
+    expect(updater.pendingWindowsInstall).toBe(false);
+    expect(updater.restartError).toContain('shutdown rollback failed');
+    expect(updater.restartError).toContain('rollback failed 2');
+    expect(toasts.list.some((t) => t.message.includes('shutdown rollback failed'))).toBe(true);
+
+    errorSpy.mockRestore();
+    toasts.destroy();
+  });
+
+  it('matches Tauri 2 BadResourceId string ("The resource id N is invalid.") and preserves availableVersion (#138.5 + #138.6)', async () => {
+    const errorSpy = vi.spyOn(console, 'error').mockImplementation(() => {});
+    const { toasts } = await import('./toasts.svelte');
+    const closeSpy = vi.fn(async () => {});
+
+    vi.mocked(check).mockResolvedValueOnce({
+      available: true,
+      version: '2.5.0',
+      download: vi.fn(async () => {}),
+      install: vi.fn(async () => {
+        throw new Error('The resource id 42 is invalid.');
+      }),
+      downloadAndInstall: vi.fn(),
+      close: closeSpy,
+    } as never);
+
+    await updater.downloadAndInstall();
+
+    // Simulate an intervening offline checkForUpdate() that nulls `availableVersion`
+    // while `pendingRestart` still holds `'2.5.0'`.
+    vi.mocked(check).mockRejectedValueOnce(new Error('offline'));
+    await updater.checkForUpdate();
+    expect(updater.availableVersion).toBeNull();
+    expect(updater.pendingRestart).toBe('2.5.0');
+
+    await updater.relaunch();
+
+    expect(vi.mocked(invoke)).toHaveBeenCalledWith('restart_app', {
+      action: 'abort_external_install',
+    });
+    expect(closeSpy).toHaveBeenCalledTimes(1);
+    expect(updater.pendingWindowsInstall).toBe(false);
+    expect(updater.pendingRestart).toBeNull();
+    expect(updater.availableVersion).toBe('2.5.0');
+    expect(updater.state).toBe('available');
+    expect(toasts.list.some((t) => t.message.includes('download the update again'))).toBe(true);
+
+    // If neither `availableVersion` nor `pendingRestart` has a version, fall
+    // back to `'idle'` so UI never renders "FerriScribe null is available".
+    await updater.resetForTest();
+    toasts.destroy();
+    vi.mocked(check).mockResolvedValueOnce({
+      available: true,
+      version: '',
+      download: vi.fn(async () => {}),
+      install: vi.fn(async () => {
+        throw new Error('The resource id 7 is invalid.');
+      }),
+      downloadAndInstall: vi.fn(),
+      close: vi.fn(async () => {}),
+    } as never);
+    await updater.downloadAndInstall();
+    updater.availableVersion = null;
+    updater.pendingRestart = null;
+    await updater.relaunch();
+    expect(updater.availableVersion).toBeNull();
+    expect(updater.state).toBe('idle');
 
     errorSpy.mockRestore();
     toasts.destroy();
@@ -591,7 +705,15 @@ describe('UpdaterStore — Windows safe-shutdown updater flow', () => {
     resolvePrepare();
     await Promise.all([first, second]);
 
-    expect(vi.mocked(invoke)).toHaveBeenCalledTimes(1);
+    // First call triggers prepare_external_install (+ post-install abort on
+    // non-exiting mock); second click is ignored so prepare runs exactly once.
+    expect(
+      vi.mocked(invoke).mock.calls.filter(
+        ([cmd, arg]) =>
+          cmd === 'restart_app' &&
+          (arg as { action?: string } | undefined)?.action === 'prepare_external_install',
+      ),
+    ).toHaveLength(1);
     expect(installSpy).toHaveBeenCalledTimes(1);
     expect(updater.relaunching).toBe(false);
   });

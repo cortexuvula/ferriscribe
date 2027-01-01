@@ -99,6 +99,24 @@ class UpdaterStore {
     }
   }
 
+  /// Roll back a prepared Windows external-install `ClosingLease` on the
+  /// backend, retrying once on transient IPC failure. Returns `null` when
+  /// rollback succeeded, or the formatted error string if both attempts failed
+  /// so the caller can surface recovery guidance instead of silently wedging.
+  private async abortPreparedExternalInstall(): Promise<string | null> {
+    let lastErr: unknown = null;
+    for (let attempt = 0; attempt < 2; attempt++) {
+      try {
+        await invoke('restart_app', { action: 'abort_external_install' });
+        return null;
+      } catch (err) {
+        lastErr = err;
+      }
+    }
+    console.error('Failed to abort prepared external install:', lastErr);
+    return formatError(lastErr);
+  }
+
   /// @internal Reset transient downloaded-update state (for unit tests).
   async resetForTest(): Promise<void> {
     this.stopAutoCheck();
@@ -275,37 +293,56 @@ class UpdaterStore {
           await pendingUpdate.install();
         } catch (installErr) {
           // Roll back the backend ClosingLease so the editor frontier,
-          // producer admission, and QUITTING gate recover cleanly.
-          try {
-            await invoke('restart_app', { action: 'abort_external_install' });
-          } catch (abortErr) {
-            console.error('Failed to abort prepared external install:', abortErr);
-          }
+          // producer admission, live diarization, and QUITTING gate recover cleanly.
+          const abortErrMsg = await this.abortPreparedExternalInstall();
 
           const rawInstallErr = formatError(installErr);
+          // Match Tauri 2's `Error::BadResourceId` ("The resource id {0} is invalid.")
+          // as well as legacy/generic "invalid resource" messages (#138.5).
           if (
             rawInstallErr.includes('called before Update.download') ||
-            rawInstallErr.toLowerCase().includes('invalid resource')
+            /resource id\b.*\bis invalid|invalid resource/i.test(rawInstallErr)
           ) {
+            // Preserve the known version before clearing `pendingRestart` so
+            // an intervening `checkForUpdate()` that nulled `availableVersion`
+            // never renders "FerriScribe null is available" (#138.6).
+            const recoveredVersion = this.availableVersion ?? this.pendingRestart;
             await this.releaseDownloadedUpdate();
             this.pendingRestart = null;
-            this.state = 'available';
-            this.restartError = null;
-            toasts.error('The downloaded update package expired. Please download the update again.');
+            this.availableVersion = recoveredVersion;
+            this.state = recoveredVersion !== null ? 'available' : 'idle';
+            if (abortErrMsg !== null) {
+              this.restartError = `The downloaded update expired and shutdown rollback failed (${abortErrMsg}). Please reload or restart FerriScribe.`;
+              toasts.error(this.restartError);
+            } else {
+              this.restartError = null;
+              toasts.error('The downloaded update package expired. Please download the update again.');
+            }
             return;
           }
 
-          this.restartError = formatRestartError(installErr, { stage: 'install' });
+          const baseInstallError = formatRestartError(installErr, { stage: 'install' });
+          this.restartError =
+            abortErrMsg !== null
+              ? `${baseInstallError} Shutdown rollback also failed (${abortErrMsg}) — please reload or restart FerriScribe if editing remains paused.`
+              : baseInstallError;
           console.error('Failed to launch update installer:', installErr);
           toasts.error(this.restartError);
           return;
         }
 
         // On real Windows, `update.install()` exits the process after
-        // launching the installer. Clearing here handles non-exiting runtimes/mocks.
+        // launching the installer. If it resolves without terminating the
+        // process, explicitly abort the prepared ClosingLease so the backend
+        // never stays wedged with QUITTING=true and a frozen editor (#138.1).
+        const postInstallAbortErr = await this.abortPreparedExternalInstall();
         this.downloadedUpdate = null;
         this.pendingWindowsInstall = false;
         this.pendingRestart = null;
+        if (postInstallAbortErr !== null) {
+          this.restartError = `The installer returned without restarting, and shutdown rollback failed (${postInstallAbortErr}). Please reload or restart FerriScribe.`;
+          toasts.error(this.restartError);
+        }
         return;
       }
 

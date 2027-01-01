@@ -382,6 +382,20 @@ impl LiveDiarizationManager {
         self.cancel();
     }
 
+    /// Clear the `shut_down` latch so live streaming diarization can start and
+    /// cache results again after a refused quit/close or aborted external
+    /// update install (`ClosingLease::resume`). Idempotent when not shut down.
+    pub fn resume(&self) {
+        let mut cache = self
+            .cache
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        if cache.shut_down {
+            cache.shut_down = false;
+            tracing::info!("Live diarization manager resumed after aborted shutdown");
+        }
+    }
+
     /// Consume and remove a cached [`PrecomputedDiarization`] for
     /// `recording_id`, pruning any expired entries first.
     pub fn take_precomputed(&self, recording_id: &Uuid) -> Option<PrecomputedDiarization> {
@@ -762,5 +776,50 @@ mod tests {
             tx.try_send(vec![0.0_f32; 16]).is_err(),
             "worker must have exited and dropped rx after pre-join cancel"
         );
+    }
+
+    #[test]
+    fn resume_clears_shutdown_latch_and_restores_start_and_caching() {
+        let tmp = tempfile::tempdir().unwrap();
+        for model in stt_models::available_pyannote_models(tmp.path()) {
+            let path = stt_models::pyannote_model_path(tmp.path(), &model.filename);
+            std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+            let f = std::fs::File::create(&path).unwrap();
+            f.set_len(model.size_bytes).unwrap();
+        }
+
+        let mgr = LiveDiarizationManager::new();
+        mgr.shutdown();
+
+        // While shut down, both `start()` and `insert_cached()` refuse.
+        assert!(
+            mgr.start(16_000, 1, tmp.path().to_path_buf(), None)
+                .is_none(),
+            "start() must return None while shut down"
+        );
+        assert!(
+            !mgr.insert_cached(Uuid::new_v4(), sample_precomputed("community-1", 0)),
+            "insert_cached() must reject entries while shut down"
+        );
+
+        // Resuming clears the shutdown latch so both caching and new workers work again.
+        mgr.resume();
+        mgr.resume(); // idempotent
+
+        let id = Uuid::new_v4();
+        let pre = sample_precomputed("community-1", 2);
+        assert!(
+            mgr.insert_cached(id, pre.clone()),
+            "insert_cached() must succeed after resume()"
+        );
+        assert_eq!(mgr.take_precomputed(&id), Some(pre));
+
+        let tx = mgr
+            .start(16_000, 1, tmp.path().to_path_buf(), Some(2))
+            .expect("start() must spawn worker again after resume()");
+        assert!(mgr.has_active_worker());
+        drop(tx);
+        mgr.cancel();
+        assert!(!mgr.has_active_worker());
     }
 }

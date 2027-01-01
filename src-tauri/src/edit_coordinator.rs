@@ -661,6 +661,22 @@ struct Inner {
     publication_transport: StdMutex<Option<PublicationTransport>>,
     #[cfg(test)]
     publication_pause: StdMutex<Option<TestPublicationPause>>,
+    #[cfg(test)]
+    retry_persist_pause: StdMutex<Option<(RetryPersistPausePoint, TestBlockingPause)>>,
+}
+
+#[cfg(test)]
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(crate) enum RetryPersistPausePoint {
+    BeforeCommitLock,
+    InsideCommitLockBeforeCommit,
+    BeforeTerminalEviction,
+}
+
+#[cfg(test)]
+struct TestBlockingPause {
+    entered: std::sync::mpsc::SyncSender<()>,
+    release: std::sync::mpsc::Receiver<()>,
 }
 
 /// Callback invoked strictly after a real first-commit edit transaction commits.
@@ -698,6 +714,8 @@ impl EditCoordinator {
                 publication_transport: StdMutex::new(None),
                 #[cfg(test)]
                 publication_pause: StdMutex::new(None),
+                #[cfg(test)]
+                retry_persist_pause: StdMutex::new(None),
             }),
         }
     }
@@ -725,6 +743,8 @@ impl EditCoordinator {
                 publication_transport: StdMutex::new(None),
                 #[cfg(test)]
                 publication_pause: StdMutex::new(None),
+                #[cfg(test)]
+                retry_persist_pause: StdMutex::new(None),
             }),
         }
     }
@@ -2082,6 +2102,19 @@ impl EditCoordinator {
             match active_row {
                 Some(false) => {
                     let _ = tx.rollback();
+                    #[cfg(test)]
+                    Self::maybe_pause_retry_persist(
+                        &inner,
+                        RetryPersistPausePoint::BeforeTerminalEviction,
+                    );
+                    // #138.2: remove inside `spawn_blocking` so outer timeout
+                    // cancellation can never strand a terminally evicted draft.
+                    inner
+                        .retry_state
+                        .lock()
+                        .unwrap_or_else(|e| e.into_inner())
+                        .drafts
+                        .remove(&job_id);
                     return Ok(RetryPersistOutcome::EvictedNotActive);
                 }
                 None => {
@@ -2094,6 +2127,17 @@ impl EditCoordinator {
                         .unwrap_or(false);
                     let _ = tx.rollback();
                     if exists_in_purged {
+                        #[cfg(test)]
+                        Self::maybe_pause_retry_persist(
+                            &inner,
+                            RetryPersistPausePoint::BeforeTerminalEviction,
+                        );
+                        inner
+                            .retry_state
+                            .lock()
+                            .unwrap_or_else(|e| e.into_inner())
+                            .drafts
+                            .remove(&job_id);
                         return Ok(RetryPersistOutcome::EvictedPurged);
                     }
                     return Err(format!("recording {} not found", new_draft.recording_id));
@@ -2110,6 +2154,17 @@ impl EditCoordinator {
                 .map_err(|e| format!("identity read: {e}"))?;
             if live.incarnation != new_draft.incarnation {
                 let _ = tx.rollback();
+                #[cfg(test)]
+                Self::maybe_pause_retry_persist(
+                    &inner,
+                    RetryPersistPausePoint::BeforeTerminalEviction,
+                );
+                inner
+                    .retry_state
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .drafts
+                    .remove(&job_id);
                 return Ok(RetryPersistOutcome::EvictedSupersededIncarnation(format!(
                     "recording {} was purged and reinserted — a new incarnation ({}) \
                      cannot bind this draft (incarnation {}); evicted stale output",
@@ -2120,38 +2175,42 @@ impl EditCoordinator {
             GeneratedDraftsRepo::insert_in_tx(&tx, &new_draft)
                 .map_err(|e| format!("insert: {e}"))?;
 
-            // Guard against a concurrent `discard_retry_draft(job_id)` / eviction
-            // arriving while this blocking transaction was in flight: never
-            // commit a draft the user explicitly discarded. `retry_state` is
-            // strictly a leaf mutex (never acquires DB or registry locks), so
-            // checking it here cannot deadlock.
-            let still_present = inner
-                .retry_state
-                .lock()
-                .unwrap_or_else(|e| e.into_inner())
-                .drafts
-                .contains_key(&job_id);
-            if !still_present {
+            #[cfg(test)]
+            Self::maybe_pause_retry_persist(&inner, RetryPersistPausePoint::BeforeCommitLock);
+
+            // Hold the strictly-leaf `retry_state` mutex atomically across the
+            // final presence check, `tx.commit()`, and `drafts.remove(&job_id)`:
+            // - #138.3: closes the TOCTOU window where a concurrent
+            //   `discard_retry_draft(job_id)` could return `true` right before
+            //   `tx.commit()` persisted the discarded draft anyway.
+            // - #138.2: removes `job_id` inside the un-cancellable blocking task
+            //   immediately after `tx.commit()` so outer timeout cancellation
+            //   can never leave a committed draft duplicated in `retry_state`.
+            // Lock ordering: `retry_state` is strictly a leaf lock (never
+            // acquires DB connections or any other mutex), so acquiring it
+            // inside the DB transaction cannot deadlock.
+            let mut retry_state = inner.retry_state.lock().unwrap_or_else(|e| e.into_inner());
+            if !retry_state.drafts.contains_key(&job_id) {
+                drop(retry_state);
                 let _ = tx.rollback();
                 return Ok(RetryPersistOutcome::EvictedDiscarded);
             }
 
+            #[cfg(test)]
+            Self::maybe_pause_retry_persist(
+                &inner,
+                RetryPersistPausePoint::InsideCommitLockBeforeCommit,
+            );
+
             tx.commit().map_err(|e| format!("commit: {e}"))?;
+            retry_state.drafts.remove(&job_id);
+            drop(retry_state);
             Ok(RetryPersistOutcome::Persisted)
         })
         .await;
 
         match result {
-            Ok(Ok(RetryPersistOutcome::Persisted)) => {
-                // Remove from memory only after durable commit.
-                self.inner
-                    .retry_state
-                    .lock()
-                    .unwrap_or_else(|e| e.into_inner())
-                    .drafts
-                    .remove(&job_id);
-                Ok(())
-            }
+            Ok(Ok(RetryPersistOutcome::Persisted)) => Ok(()),
             Ok(Ok(RetryPersistOutcome::EvictedDiscarded)) => {
                 tracing::info!(
                     recording_id = %draft.recording_id,
@@ -2161,12 +2220,6 @@ impl EditCoordinator {
                 Err(format!("draft for job {job_id} was discarded"))
             }
             Ok(Ok(RetryPersistOutcome::EvictedPurged)) => {
-                self.inner
-                    .retry_state
-                    .lock()
-                    .unwrap()
-                    .drafts
-                    .remove(&job_id);
                 tracing::info!(
                     recording_id = %draft.recording_id,
                     "edit_coordinator: evicted retry draft for permanently purged recording"
@@ -2174,12 +2227,6 @@ impl EditCoordinator {
                 Ok(())
             }
             Ok(Ok(RetryPersistOutcome::EvictedNotActive)) => {
-                self.inner
-                    .retry_state
-                    .lock()
-                    .unwrap()
-                    .drafts
-                    .remove(&job_id);
                 tracing::info!(
                     recording_id = %draft.recording_id,
                     job_id = %job_id,
@@ -2191,12 +2238,6 @@ impl EditCoordinator {
                 ))
             }
             Ok(Ok(RetryPersistOutcome::EvictedSupersededIncarnation(reason))) => {
-                self.inner
-                    .retry_state
-                    .lock()
-                    .unwrap()
-                    .drafts
-                    .remove(&job_id);
                 tracing::info!(
                     recording_id = %draft.recording_id,
                     job_id = %job_id,
@@ -2213,6 +2254,49 @@ impl EditCoordinator {
                 Err(format!("task panicked: {e}"))
             }
         }
+    }
+
+    #[cfg(test)]
+    fn maybe_pause_retry_persist(inner: &Inner, point: RetryPersistPausePoint) {
+        let pause = {
+            let mut slot = inner
+                .retry_persist_pause
+                .lock()
+                .unwrap_or_else(|e| e.into_inner());
+            if slot.as_ref().is_some_and(|(p, _)| *p == point) {
+                slot.take().map(|(_, pause)| pause)
+            } else {
+                None
+            }
+        };
+        if let Some(pause) = pause {
+            let _ = pause.entered.send(());
+            let _ = pause.release.recv();
+        }
+    }
+
+    #[cfg(test)]
+    pub(crate) fn pause_next_retry_persist(
+        &self,
+        point: RetryPersistPausePoint,
+    ) -> (
+        std::sync::mpsc::Receiver<()>,
+        std::sync::mpsc::SyncSender<()>,
+    ) {
+        let (entered_tx, entered_rx) = std::sync::mpsc::sync_channel(1);
+        let (release_tx, release_rx) = std::sync::mpsc::sync_channel(1);
+        *self
+            .inner
+            .retry_persist_pause
+            .lock()
+            .unwrap_or_else(|e| e.into_inner()) = Some((
+            point,
+            TestBlockingPause {
+                entered: entered_tx,
+                release: release_rx,
+            },
+        ));
+        (entered_rx, release_tx)
     }
 
     /// Store a draft into process-owned retry memory (E2 preservation-failure
@@ -4153,5 +4237,272 @@ mod tests {
                 .unwrap()
                 .is_empty()
         );
+    }
+
+    /// #138.2 regression: when an outer timeout cancels `retry_preserve_draft`
+    /// while `spawn_blocking` is already in flight, the blocking thread still
+    /// finishes `tx.commit()` (or terminal eviction) and MUST remove `job_id`
+    /// from `retry_state.drafts` inside the blocking closure so the draft is
+    /// never duplicated in both SQLite and `retry_state`.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn retry_preserve_draft_removes_from_retry_state_even_if_outer_future_cancelled() {
+        let db = Arc::new(medical_db::Database::open_in_memory().unwrap());
+        let co = EditCoordinator::new(Arc::clone(&db));
+
+        let active_rec = medical_core::types::recording::Recording::new(
+            "cancel-commit.wav",
+            std::path::PathBuf::from("/tmp/cancel-commit.wav"),
+        );
+        let trashed_rec = medical_core::types::recording::Recording::new(
+            "cancel-evict.wav",
+            std::path::PathBuf::from("/tmp/cancel-evict.wav"),
+        );
+        let (active_inc, trashed_inc) = {
+            let conn = db.conn().unwrap();
+            medical_db::recordings::RecordingsRepo::insert(&conn, &active_rec).unwrap();
+            medical_db::recordings::RecordingsRepo::insert(&conn, &trashed_rec).unwrap();
+            let a_inc = ContentIdentityRepo::snapshot(&conn, &active_rec.id)
+                .unwrap()
+                .incarnation;
+            let t_inc = ContentIdentityRepo::snapshot(&conn, &trashed_rec.id)
+                .unwrap()
+                .incarnation;
+            medical_db::recordings::RecordingsRepo::soft_delete(&conn, &trashed_rec.id).unwrap();
+            (a_inc, t_inc)
+        };
+
+        // 1. Committed draft cancelled by outer timeout.
+        let job_commit = Uuid::new_v4();
+        co.store_retry_draft(
+            job_commit,
+            active_rec.id,
+            active_inc,
+            ContentField::SoapNote,
+            "soap",
+            "SOAP body surviving outer cancel",
+            "{}",
+            0,
+            "{}",
+            "ollama",
+            "m",
+            "db_pool",
+            "busy",
+        )
+        .unwrap();
+
+        let (entered, release) =
+            co.pause_next_retry_persist(RetryPersistPausePoint::BeforeCommitLock);
+        let co_bg = co.clone();
+        let task = tokio::spawn(async move { co_bg.retry_preserve_draft(job_commit).await });
+        entered
+            .recv_timeout(std::time::Duration::from_secs(2))
+            .expect("blocking task must reach pre-commit pause");
+
+        // Cancel the outer future while `spawn_blocking` is in flight!
+        task.abort();
+        let _ = task.await;
+        // Release the blocking thread so it completes `tx.commit()`.
+        release.send(()).unwrap();
+
+        // Wait briefly for the blocking thread to finish commit + removal.
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(2);
+        while co.retry_draft_count() > 0 && std::time::Instant::now() < deadline {
+            tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+        }
+        assert_eq!(
+            co.retry_draft_count(),
+            0,
+            "committed draft must be removed from retry_state inside spawn_blocking even after outer cancellation"
+        );
+        {
+            let conn = db.conn().unwrap();
+            assert!(
+                GeneratedDraftsRepo::find_by_job_id(&conn, &job_commit)
+                    .unwrap()
+                    .is_some(),
+                "draft must be durably committed in SQLite"
+            );
+        }
+
+        // 2. Terminal eviction (`EvictedNotActive`) cancelled by outer timeout.
+        let job_evict = Uuid::new_v4();
+        co.store_retry_draft(
+            job_evict,
+            trashed_rec.id,
+            trashed_inc,
+            ContentField::SoapNote,
+            "soap",
+            "Trashed draft",
+            "{}",
+            0,
+            "{}",
+            "ollama",
+            "m",
+            "db_pool",
+            "busy",
+        )
+        .unwrap();
+
+        let (entered2, release2) =
+            co.pause_next_retry_persist(RetryPersistPausePoint::BeforeTerminalEviction);
+        let co_bg2 = co.clone();
+        let task2 = tokio::spawn(async move { co_bg2.retry_preserve_draft(job_evict).await });
+        entered2
+            .recv_timeout(std::time::Duration::from_secs(2))
+            .expect("blocking task must reach terminal eviction pause");
+        task2.abort();
+        let _ = task2.await;
+        release2.send(()).unwrap();
+
+        let deadline2 = std::time::Instant::now() + std::time::Duration::from_secs(2);
+        while co.retry_draft_count() > 0 && std::time::Instant::now() < deadline2 {
+            tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+        }
+        assert_eq!(
+            co.retry_draft_count(),
+            0,
+            "terminally evicted draft must be removed inside spawn_blocking even after outer cancellation"
+        );
+    }
+
+    /// #138.3 regression: `retry_preserve_draft` holds the leaf `retry_state`
+    /// mutex atomically across final presence check, `tx.commit()`, and
+    /// `drafts.remove(&job_id)` so concurrent `discard_retry_draft` can never
+    /// race `tx.commit()` and resurrect a discarded draft.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn retry_preserve_draft_serializes_commit_and_removal_against_concurrent_discard() {
+        let db = Arc::new(medical_db::Database::open_in_memory().unwrap());
+        let co = EditCoordinator::new(Arc::clone(&db));
+
+        let rec = medical_core::types::recording::Recording::new(
+            "toctou.wav",
+            std::path::PathBuf::from("/tmp/toctou.wav"),
+        );
+        let inc = {
+            let conn = db.conn().unwrap();
+            medical_db::recordings::RecordingsRepo::insert(&conn, &rec).unwrap();
+            ContentIdentityRepo::snapshot(&conn, &rec.id)
+                .unwrap()
+                .incarnation
+        };
+
+        // Case A: discard arrives BEFORE the atomic commit lock -> discard
+        // returns `true` and `retry_preserve_draft` rolls back (draft NEVER persisted).
+        let job_a = Uuid::new_v4();
+        co.store_retry_draft(
+            job_a,
+            rec.id,
+            inc,
+            ContentField::SoapNote,
+            "soap",
+            "Discarded before commit",
+            "{}",
+            0,
+            "{}",
+            "ollama",
+            "m",
+            "db_pool",
+            "busy",
+        )
+        .unwrap();
+
+        let (entered_a, release_a) =
+            co.pause_next_retry_persist(RetryPersistPausePoint::BeforeCommitLock);
+        let co_a = co.clone();
+        let task_a = tokio::spawn(async move { co_a.retry_preserve_draft(job_a).await });
+        entered_a
+            .recv_timeout(std::time::Duration::from_secs(2))
+            .expect("must reach BeforeCommitLock");
+        assert!(
+            co.discard_retry_draft(job_a),
+            "discard before lock must return true"
+        );
+        release_a.send(()).unwrap();
+
+        let err_a = task_a
+            .await
+            .unwrap()
+            .expect_err("discarded draft must not commit");
+        assert!(err_a.contains("discarded"), "unexpected error: {err_a}");
+        {
+            let conn = db.conn().unwrap();
+            assert!(
+                GeneratedDraftsRepo::find_by_job_id(&conn, &job_a)
+                    .unwrap()
+                    .is_none(),
+                "discarded draft must never be resurrected in SQLite"
+            );
+        }
+
+        // Case B: `retry_preserve_draft` ALREADY acquired the atomic commit lock
+        // before `discard_retry_draft` runs -> `discard_retry_draft` MUST block
+        // until `tx.commit()` + `drafts.remove(&job_b)` complete and return `false`
+        // (never falsely claiming "discarded" for a committed draft).
+        let job_b = Uuid::new_v4();
+        co.store_retry_draft(
+            job_b,
+            rec.id,
+            inc,
+            ContentField::Letter,
+            "letter",
+            "Committed atomically under lock",
+            "{}",
+            0,
+            "{}",
+            "ollama",
+            "m",
+            "db_pool",
+            "busy",
+        )
+        .unwrap();
+
+        let (entered_b, release_b) =
+            co.pause_next_retry_persist(RetryPersistPausePoint::InsideCommitLockBeforeCommit);
+        let co_b = co.clone();
+        let task_b = tokio::spawn(async move { co_b.retry_preserve_draft(job_b).await });
+        entered_b
+            .recv_timeout(std::time::Duration::from_secs(2))
+            .expect("must reach InsideCommitLockBeforeCommit");
+
+        // Launch concurrent `discard_retry_draft` on an OS thread; it must block
+        // on `retry_state` until `tx.commit()` + `remove` release the lock.
+        let co_discard = co.clone();
+        let (discard_done_tx, discard_done_rx) = std::sync::mpsc::sync_channel(1);
+        let discard_thread = std::thread::spawn(move || {
+            let removed = co_discard.discard_retry_draft(job_b);
+            let _ = discard_done_tx.send(removed);
+        });
+
+        // Confirm `discard_retry_draft` cannot slip past the held commit lock.
+        assert!(
+            discard_done_rx
+                .recv_timeout(std::time::Duration::from_millis(80))
+                .is_err(),
+            "discard_retry_draft must block while retry_preserve_draft holds retry_state across tx.commit()"
+        );
+
+        release_b.send(()).unwrap();
+        task_b
+            .await
+            .unwrap()
+            .expect("retry_preserve_draft must commit cleanly");
+        let discard_result = discard_done_rx
+            .recv_timeout(std::time::Duration::from_secs(2))
+            .expect("discard thread must unblock after commit");
+        discard_thread.join().unwrap();
+        assert!(
+            !discard_result,
+            "concurrent discard arriving during atomic commit must return false (draft committed, not discarded)"
+        );
+        assert_eq!(co.retry_draft_count(), 0);
+        {
+            let conn = db.conn().unwrap();
+            assert!(
+                GeneratedDraftsRepo::find_by_job_id(&conn, &job_b)
+                    .unwrap()
+                    .is_some(),
+                "committed draft must exist in SQLite"
+            );
+        }
     }
 }

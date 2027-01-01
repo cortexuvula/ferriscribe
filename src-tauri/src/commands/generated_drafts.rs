@@ -207,18 +207,26 @@ pub async fn list_generated_drafts(
     recording_id: String,
     include_resolved: Option<bool>,
 ) -> AppResult<Vec<DraftSummaryResponse>> {
+    list_generated_drafts_inner(&state, recording_id, include_resolved).await
+}
+
+pub(crate) async fn list_generated_drafts_inner(
+    state: &AppState,
+    recording_id: String,
+    include_resolved: Option<bool>,
+) -> AppResult<Vec<DraftSummaryResponse>> {
     let uuid = Uuid::parse_str(&recording_id)
         .map_err(|e| AppError::InvalidInput(format!("Invalid recording ID: {e}")))?;
     let include_resolved = include_resolved.unwrap_or(false);
     let db = Arc::clone(&state.db);
 
-    let (is_active, mut summaries) =
-        tokio::task::spawn_blocking(move || -> AppResult<(bool, Vec<_>)> {
+    let (is_active, mut summaries, persisted_job_ids) = tokio::task::spawn_blocking(
+        move || -> AppResult<(bool, Vec<_>, std::collections::HashSet<String>)> {
             let conn = db.conn()?;
             // W1-lifecycle: a trashed recording hides Active review (rows stay
             // retained and reappear on restore).
             if !recording_is_active(&conn, &uuid) {
-                return Ok((false, Vec::new()));
+                return Ok((false, Vec::new(), std::collections::HashSet::new()));
             }
             let drafts = GeneratedDraftsRepo::list_summaries(&conn, &uuid, include_resolved)?;
             let mut result = Vec::with_capacity(drafts.len());
@@ -245,21 +253,39 @@ pub async fn list_generated_drafts(
                     model_name: s.model_name,
                 });
             }
-            Ok((true, result))
-        })
-        .await
-        .map_err(crate::commands::join_err)??;
+            // Defense in depth (#138.2): collect ALL persisted `job_id`s for
+            // this recording (including resolved rows) so `retry_memory` can
+            // never emit a duplicate `job_id` alongside a persisted SQLite row
+            // (which would crash Svelte 5's `{#each matching as d (d.jobId)}`).
+            let mut stmt = conn
+                .prepare("SELECT job_id FROM recording_generated_drafts WHERE recording_id = ?1")
+                .map_err(|e| AppError::Other(format!("query persisted job ids: {e}")))?;
+            let persisted: std::collections::HashSet<String> = stmt
+                .query_map([uuid.to_string()], |row| row.get::<_, String>(0))
+                .map_err(|e| AppError::Other(format!("read persisted job ids: {e}")))?
+                .filter_map(|r| r.ok())
+                .collect();
+            Ok((true, result, persisted))
+        },
+    )
+    .await
+    .map_err(crate::commands::join_err)??;
 
     if !is_active {
         return Ok(Vec::new());
     }
 
     // Session-memory retry entries for THIS recording only (#9.9 — avoids
-    // cloning every recording's full body/metadata in memory).
+    // cloning every recording's full body/metadata in memory), deduplicated
+    // against already-persisted SQLite `job_id`s (#138.2).
     for entry in state.edit_coordinator.list_retry_drafts_for_recording(uuid) {
+        let job_id_str = entry.job_id.to_string();
+        if persisted_job_ids.contains(&job_id_str) {
+            continue;
+        }
         summaries.push(DraftSummaryResponse {
             draft_id: String::new(), // not yet persisted — keyed by job
-            job_id: entry.job_id.to_string(),
+            job_id: job_id_str,
             recording_id: entry.recording_id.to_string(),
             field: entry.field.as_str().to_string(),
             doc_type: entry.doc_type,
@@ -1015,5 +1041,100 @@ mod tests {
         .expect("idempotent repeat dismiss ok");
         assert_eq!(dismissed_again, "dismissed");
         assert_eq!(state.edit_coordinator.persist_all_retry_drafts().await, 0);
+    }
+
+    /// #138.2 defense-in-depth regression: if a `job_id` exists in BOTH SQLite
+    /// and `retry_state.drafts` (for either an unapplied or resolved DB row),
+    /// `list_generated_drafts_inner` must deduplicate by `job_id` so Svelte 5's
+    /// `{#each matching as d (d.jobId)}` never receives duplicate keys.
+    #[tokio::test]
+    async fn list_generated_drafts_deduplicates_retry_memory_against_persisted_db_rows() {
+        let (state, rec_id, incarnation, draft_id, soap_gen) =
+            test_state_with_unapplied_draft().await;
+
+        let persisted_job_id = {
+            let conn = state.db.conn().expect("conn");
+            GeneratedDraftsRepo::find_by_draft_id(&conn, &draft_id)
+                .expect("find")
+                .expect("exists")
+                .job_id
+        };
+        let unique_retry_job_id = Uuid::new_v4();
+
+        // Inject BOTH a duplicate of `persisted_job_id` AND a genuinely
+        // unpersisted `unique_retry_job_id` into retry memory.
+        state
+            .edit_coordinator
+            .store_retry_draft(
+                persisted_job_id,
+                rec_id,
+                incarnation,
+                ContentField::SoapNote,
+                "soap",
+                "Duplicate stale retry copy",
+                "{}",
+                soap_gen,
+                "{}",
+                "ollama",
+                "test",
+                "db_pool",
+                "busy",
+            )
+            .expect("store dup");
+        state
+            .edit_coordinator
+            .store_retry_draft(
+                unique_retry_job_id,
+                rec_id,
+                incarnation,
+                ContentField::Letter,
+                "letter",
+                "Genuine unpersisted retry draft",
+                "{}",
+                0,
+                "{}",
+                "ollama",
+                "test",
+                "db_pool",
+                "busy",
+            )
+            .expect("store unique");
+
+        let listed = list_generated_drafts_inner(&state, rec_id.to_string(), Some(false))
+            .await
+            .expect("list ok");
+        assert_eq!(
+            listed.len(),
+            2,
+            "must return 1 DB row + 1 unique retry row, never duplicate persisted job_id: {listed:?}"
+        );
+        let dup_matches: Vec<_> = listed
+            .iter()
+            .filter(|d| d.job_id == persisted_job_id.to_string())
+            .collect();
+        assert_eq!(dup_matches.len(), 1);
+        assert_eq!(dup_matches[0].source, "db");
+        assert!(
+            listed
+                .iter()
+                .any(|d| d.job_id == unique_retry_job_id.to_string() && d.source == "retry_memory")
+        );
+
+        // Even after the persisted DB row is dismissed (hidden when
+        // `include_resolved=false`), its duplicate retry-memory entry must NOT
+        // reappear as a phantom `retry_memory` item.
+        dismiss_generated_draft_inner(
+            &state,
+            DismissDraftRequest {
+                draft_id: draft_id.to_string(),
+            },
+        )
+        .await
+        .expect("dismiss ok");
+        let after_dismiss = list_generated_drafts_inner(&state, rec_id.to_string(), Some(false))
+            .await
+            .expect("list ok");
+        assert_eq!(after_dismiss.len(), 1);
+        assert_eq!(after_dismiss[0].job_id, unique_retry_job_id.to_string());
     }
 }

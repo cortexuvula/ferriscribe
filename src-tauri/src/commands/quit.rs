@@ -362,11 +362,50 @@ impl QuitRefusal {
     }
 }
 
+/// Side-effect summary returned by [`settle_recoverable_with_report`] so a
+/// subsequent rollback (`ClosingLease::resume`) knows whether Office Sharing
+/// was stopped and should log/emit a rollback notice.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub(crate) struct SettleReport {
+    pub sharing_was_stopped: bool,
+}
+
+/// If `restart::exit_committed()` is true ONLY because an un-exited Windows
+/// external-install `ClosingLease` is still held (and `!restart::is_restarting()`),
+/// atomically take over that lease so Quit/Close can complete exit instead of
+/// silently wedging the app (#138.1). Returns `None` when a normal quit or
+/// committed restart owns exit.
+pub(crate) fn try_take_over_prepared_external_install() -> Option<super::edit_barrier::ClosingLease>
+{
+    if restart::is_restarting() {
+        return None;
+    }
+    restart::take_prepared_external_install()
+}
+
 /// Entry point from the menu event. Idempotent: a second Cmd+Q during
 /// the settle window is ignored (the first request owns the sequence),
 /// and a quit request during a committed update relaunch is swallowed.
+/// If an un-exited Windows external-install lease is held, takes over
+/// that lease and exits cleanly instead of leaving Quit unresponsive.
 pub fn on_quit_requested(app: &tauri::AppHandle) {
     if restart::exit_committed() {
+        if let Some(lease) = try_take_over_prepared_external_install() {
+            tracing::info!(
+                "quit requested while un-exited external-install lease was held — taking over exit"
+            );
+            let handle = app.clone();
+            let _shutdown_task = tauri::async_runtime::spawn(async move {
+                lease.commit_and_forget();
+                exit_through_guard(&handle).await;
+            });
+            #[cfg(feature = "synthetic-native")]
+            rust_medical_assistant_lib::synthetic_native::shutdown::track(
+                rust_medical_assistant_lib::synthetic_native::shutdown::Surface::Menu,
+                _shutdown_task.inner().abort_handle(),
+            );
+            return;
+        }
         tracing::info!("quit requested while an exit is already committed — ignoring");
         return;
     }
@@ -410,6 +449,17 @@ pub fn on_quit_requested(app: &tauri::AppHandle) {
 /// with a code, and a blanket block there would break both.
 pub(crate) async fn on_close_requested(app: &tauri::AppHandle, window: &tauri::WebviewWindow) {
     if restart::exit_committed() {
+        if let Some(lease) = try_take_over_prepared_external_install() {
+            tracing::info!(
+                "window close took over un-exited external-install lease — proceeding to close"
+            );
+            if close_through_guard(window).await {
+                lease.commit_and_forget();
+            } else {
+                lease.resume().await;
+            }
+            return;
+        }
         tracing::info!("window close while an exit is already committed — ignoring");
         return;
     }
@@ -461,19 +511,37 @@ pub(crate) async fn on_close_requested(app: &tauri::AppHandle, window: &tauri::W
             // retry-draft / active-publish barrier so only actual unpersisted
             // drafts or post-inference publishes block close (never
             // cancellable pre-inference pipelines).
-            let settle_refusal =
-                match tokio::time::timeout(QUIT_SETTLE_TIMEOUT, settle_recoverable(&state)).await {
-                    Ok(Ok(())) => None,
-                    Ok(Err(reason)) => Some(reason),
-                    Err(_) => {
-                        // Kinds/counts only (PHI); recovery mirrors quit.
-                        tracing::warn!(
-                            timeout_secs = QUIT_SETTLE_TIMEOUT.as_secs(),
-                            "window-close settle timed out — proceeding to close"
-                        );
-                        None
+            let sharing_was_running = state.sharing.read().await.is_some();
+            let settle_refusal = match tokio::time::timeout(
+                QUIT_SETTLE_TIMEOUT,
+                settle_recoverable_with_report(&state),
+            )
+            .await
+            {
+                Ok(Ok(report)) => {
+                    if report.sharing_was_stopped
+                        && let Some(lease) = frontier.as_mut()
+                    {
+                        lease.mark_sharing_stopped();
                     }
-                };
+                    None
+                }
+                Ok(Err(reason)) => Some(reason),
+                Err(_) => {
+                    if sharing_was_running
+                        && state.sharing.read().await.is_none()
+                        && let Some(lease) = frontier.as_mut()
+                    {
+                        lease.mark_sharing_stopped();
+                    }
+                    // Kinds/counts only (PHI); recovery mirrors quit.
+                    tracing::warn!(
+                        timeout_secs = QUIT_SETTLE_TIMEOUT.as_secs(),
+                        "window-close settle timed out — proceeding to close"
+                    );
+                    None
+                }
+            };
             // C2 (Stage17 R3): FINAL live retry-draft check AFTER the
             // pipeline/sharing settle — any stored retry draft or active
             // post-inference publish blocks close so completed work is never
@@ -597,7 +665,7 @@ async fn quit_sequence(app: tauri::AppHandle, gate: super::edit_barrier::ExitGat
 
     // Edits have their OWN refusal-on-timeout barrier; only recoverable
     // pipeline/sharing work runs under the historical proceed-on-timeout.
-    let frontier = match prepare_quit_frontier(&app, &state).await {
+    let mut frontier = match prepare_quit_frontier(&app, &state).await {
         Ok(lease) => lease,
         Err(reason) => {
             show_refusal_dialog(&app, reason);
@@ -610,21 +678,32 @@ async fn quit_sequence(app: tauri::AppHandle, gate: super::edit_barrier::ExitGat
     // retry-draft / active-publish barrier so only actual stored retry drafts
     // or active post-inference publishes block exit — never cancellable
     // pre-inference pipelines.
-    let refusal = match tokio::time::timeout(QUIT_SETTLE_TIMEOUT, settle_recoverable(&state)).await
-    {
-        Ok(Ok(())) => None,
-        Ok(Err(reason)) => Some(reason),
-        Err(_) => {
-            // Kinds/counts only (PHI): what was still settling is
-            // recoverable by the boot sweeps named in the module docs.
-            tracing::warn!(
-                timeout_secs = QUIT_SETTLE_TIMEOUT.as_secs(),
-                pipelines_cancelled = cancelled_pipeline_count(&state),
-                "quit settle timed out — proceeding to exit"
-            );
-            None
-        }
-    };
+    let sharing_was_running = state.sharing.read().await.is_some();
+    let refusal =
+        match tokio::time::timeout(QUIT_SETTLE_TIMEOUT, settle_recoverable_with_report(&state))
+            .await
+        {
+            Ok(Ok(report)) => {
+                if report.sharing_was_stopped {
+                    frontier.mark_sharing_stopped();
+                }
+                None
+            }
+            Ok(Err(reason)) => Some(reason),
+            Err(_) => {
+                if sharing_was_running && state.sharing.read().await.is_none() {
+                    frontier.mark_sharing_stopped();
+                }
+                // Kinds/counts only (PHI): what was still settling is
+                // recoverable by the boot sweeps named in the module docs.
+                tracing::warn!(
+                    timeout_secs = QUIT_SETTLE_TIMEOUT.as_secs(),
+                    pipelines_cancelled = cancelled_pipeline_count(&state),
+                    "quit settle timed out — proceeding to exit"
+                );
+                None
+            }
+        };
     // C2 (Stage17 R3): FINAL live retry-draft check AFTER the settle — any
     // stored retry draft or active post-inference publish must block the exit,
     // never losing completed output.
@@ -722,7 +801,14 @@ pub(crate) async fn preflight_for_quit(state: &AppState) -> Result<(), QuitRefus
     Ok(())
 }
 
+#[cfg(test)]
 pub(crate) async fn settle_recoverable(state: &AppState) -> Result<(), QuitRefusal> {
+    settle_recoverable_with_report(state).await.map(|_| ())
+}
+
+pub(crate) async fn settle_recoverable_with_report(
+    state: &AppState,
+) -> Result<SettleReport, QuitRefusal> {
     // Step 3a — REFUSE over live capture. Medical recordings and
     // translation captures share `recording_active`; finalization lives
     // in the stop path's task, not under our control.
@@ -821,14 +907,18 @@ pub(crate) async fn settle_recoverable(state: &AppState) -> Result<(), QuitRefus
     // (`sharing-server.json`) is deliberately NOT cleared — quit stops
     // keep the marker so office-server mode auto-resumes on next launch;
     // only the explicit Stop sharing command clears it.
+    let sharing_was_running = state.sharing.read().await.is_some();
     if let Err(e) = super::sharing::stop_sharing_inner(state).await {
         tracing::warn!(
             error_kind = e.kind_str(),
             "sharing stop failed during quit — continuing"
         );
     }
+    let sharing_was_stopped = sharing_was_running && state.sharing.read().await.is_none();
 
-    Ok(())
+    Ok(SettleReport {
+        sharing_was_stopped,
+    })
 }
 
 /// Best-effort bounded stop of any initialized local TTS playback during
@@ -1999,5 +2089,131 @@ mod tests {
                 0
             );
         });
+    }
+
+    /// #138.1 regression: when `exit_committed()` is true ONLY because an
+    /// un-exited `PREPARED_EXTERNAL_INSTALL` lease is held, Quit/Close must
+    /// atomically take over that lease instead of silently ignoring the user.
+    /// When `QUITTING` is held by a normal quit (no external-install lease),
+    /// takeover returns `None` so duplicate Quit/Close remains idempotent.
+    #[test]
+    fn quit_and_close_take_over_unexited_prepared_external_install_lease() {
+        run_serialized_quit_test(|| async {
+            struct SlotCleanup;
+            impl Drop for SlotCleanup {
+                fn drop(&mut self) {
+                    if let Some(lease) = restart::take_prepared_external_install_for_test() {
+                        lease.commit_and_forget();
+                    }
+                    restart::clear_quitting();
+                }
+            }
+            let _cleanup = SlotCleanup;
+
+            // Case 1: Normal quit owns QUITTING (no external-install lease) ->
+            // takeover returns None (duplicate quit/close stays ignored).
+            assert!(restart::try_mark_quitting());
+            assert!(restart::exit_committed());
+            assert!(
+                try_take_over_prepared_external_install().is_none(),
+                "normal quit must not be taken over as an external-install lease"
+            );
+            restart::clear_quitting();
+
+            // Case 2: PREPARED_EXTERNAL_INSTALL holds ClosingLease ->
+            // first Quit/Close takes over ownership; second sees None.
+            let db = std::sync::Arc::new(medical_db::Database::open_in_memory().expect("db"));
+            let coordinator =
+                std::sync::Arc::new(crate::edit_coordinator::EditCoordinator::new(db));
+            let live_diar =
+                std::sync::Arc::new(crate::live_diarization::LiveDiarizationManager::new());
+            let ctx = crate::edit_coordinator::TrustedContext {
+                webview_label: "main".into(),
+            };
+            let session = coordinator.begin_session(&ctx).await.expect("session");
+            coordinator
+                .ready_frontier(&ctx, session.session_id)
+                .await
+                .expect("ready");
+            assert!(restart::try_mark_quitting());
+            let gate = super::super::edit_barrier::ExitGate;
+            let (attempt, owner) = coordinator.begin_frontier().await.expect("frontier");
+            assert!(owner);
+            coordinator.seal_producer_admission();
+            live_diar.shutdown();
+
+            restart::store_prepared_external_install_for_test(
+                super::super::edit_barrier::ClosingLease::new_for_test(
+                    Some(gate),
+                    attempt,
+                    std::sync::Arc::clone(&coordinator),
+                    Some(std::sync::Arc::clone(&live_diar)),
+                    false,
+                ),
+            );
+            assert!(restart::exit_committed());
+            assert!(restart::has_prepared_external_install());
+
+            let taken = try_take_over_prepared_external_install()
+                .expect("Quit/Close must take over un-exited external-install lease");
+            assert!(
+                !restart::has_prepared_external_install(),
+                "slot must be empty after takeover"
+            );
+            assert!(
+                restart::exit_committed(),
+                "QUITTING must stay held by the taken lease with no TOCTOU gap"
+            );
+            assert!(
+                try_take_over_prepared_external_install().is_none(),
+                "second Quit/Close after takeover must be ignored"
+            );
+
+            // If close fails (`window.destroy()` error), resuming the taken
+            // lease cleanly unwinds QUITTING, frontier, and live diarization.
+            taken.resume().await;
+            assert!(!restart::exit_committed());
+            assert!(live_diar.insert_cached(
+                uuid::Uuid::new_v4(),
+                medical_core::types::PrecomputedDiarization {
+                    turns: vec![],
+                    exclusive_turns: None,
+                    engine: "community-1".into(),
+                },
+            ));
+        });
+    }
+
+    /// Structural pin (#138.1): both `on_quit_requested` and
+    /// `on_close_requested` must attempt `try_take_over_prepared_external_install`
+    /// when `restart::exit_committed()` is true rather than silently ignoring.
+    #[test]
+    fn quit_and_close_wire_prepared_external_install_takeover() {
+        let code: String = include_str!("quit.rs")
+            .lines()
+            .filter(|l| {
+                let t = l.trim_start();
+                !(t.starts_with("///") || t.starts_with("//!") || t.starts_with("//"))
+            })
+            .collect::<Vec<_>>()
+            .join("\n");
+        let quit_body = code
+            .split("pub fn on_quit_requested(")
+            .nth(1)
+            .and_then(|rest| rest.split("pub(crate) async fn on_close_requested(").next())
+            .expect("on_quit_requested must exist");
+        assert!(
+            quit_body.contains("try_take_over_prepared_external_install()"),
+            "on_quit_requested must take over an un-exited external-install lease"
+        );
+        let close_body = code
+            .split("pub(crate) async fn on_close_requested(")
+            .nth(1)
+            .and_then(|rest| rest.split("async fn close_through_guard(").next())
+            .expect("on_close_requested must exist");
+        assert!(
+            close_body.contains("try_take_over_prepared_external_install()"),
+            "on_close_requested must take over an un-exited external-install lease"
+        );
     }
 }
