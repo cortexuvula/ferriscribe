@@ -23,7 +23,7 @@ use medical_processing::soap_generator::{SoapPromptConfig, build_soap_prompt};
 use medical_processing::specialty::{DocType, LoadedPack, PackSource, discover_packs};
 use medical_security::phi_redactor::datetime::build_datetime_extension;
 use medical_security::phi_redactor::names::{
-    build_patient_name_extension, build_patient_name_extension_aggressive,
+    build_patient_names_extension, build_patient_names_extension_aggressive,
     contains_ambiguous_bare_surname,
 };
 use medical_security::phi_redactor::{Extension, PhiRedactor, build_aggressive_extensions};
@@ -125,11 +125,22 @@ pub(crate) fn write_file_atomic<F, T>(dest: &Path, write_fn: F) -> std::io::Resu
 where
     F: FnOnce(&mut std::fs::File) -> std::io::Result<T>,
 {
-    if dest.is_dir() {
-        return Err(std::io::Error::new(
-            std::io::ErrorKind::InvalidInput,
-            "destination path is a directory",
-        ));
+    match std::fs::symlink_metadata(dest) {
+        Ok(meta) if meta.file_type().is_symlink() => {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::InvalidInput,
+                "destination path must not be a symlink",
+            ));
+        }
+        Ok(meta) if meta.is_dir() => {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::InvalidInput,
+                "destination path is a directory",
+            ));
+        }
+        Ok(_) => {}
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+        Err(e) => return Err(e),
     }
     let parent = dest.parent().ok_or_else(|| {
         std::io::Error::new(
@@ -151,14 +162,19 @@ where
         open_opts.mode(0o600);
     }
 
-    let mut file = open_opts.open(&tmp_path)?;
+    let file = open_opts.open(&tmp_path)?;
     let mut guard = TempFileGuard::new(tmp_path.clone());
 
-    let out = write_fn(&mut file)?;
-    file.flush()?;
-    file.sync_all()?;
-    // Drop handle before rename for Windows compatibility.
-    drop(file);
+    // Move `file` into an inner scope so the OS handle is always closed BEFORE
+    // `std::fs::rename` (required on Windows) and BEFORE `guard` drops on any
+    // error or panic unwind.
+    let out = {
+        let mut file = file;
+        let res = write_fn(&mut file)?;
+        file.flush()?;
+        file.sync_all()?;
+        res
+    };
 
     std::fs::rename(&tmp_path, dest)?;
     guard.disarm();
@@ -227,6 +243,15 @@ pub fn export(conn: &Connection, opts: ExportOptions) -> Result<ExportResult, St
     } else {
         Vec::new()
     };
+    // Static + non-patient-name extensions for scrubbing raw user-supplied custom
+    // prompts and user specialty pack bodies BEFORE SAFETY_BLOCK & placeholder
+    // assembly (never runs per-recording bare-surname checks over compiled-in
+    // prompt text).
+    let mut system_extensions: Vec<Extension> = Vec::with_capacity(1 + aggressive_exts.len());
+    system_extensions.push(datetime_ext.clone());
+    if is_aggressive {
+        system_extensions.extend(aggressive_exts.iter().cloned());
+    }
     let mut warnings: Vec<manifest::Warning> = Vec::new();
     let mut training_records: Vec<jsonl_writer::TrainingRecord> = Vec::new();
     let mut exported_recording_ids: Vec<uuid::Uuid> = Vec::new();
@@ -238,28 +263,21 @@ pub fn export(conn: &Connection, opts: ExportOptions) -> Result<ExportResult, St
         let patient_names =
             lookup_patient_names(conn, &row.recording_id, row.input_context_json.as_deref());
         let mut extensions: Vec<Extension> = Vec::new();
-        for name in &patient_names {
-            let ext = if is_aggressive {
-                build_patient_name_extension_aggressive(name)
-            } else {
-                build_patient_name_extension(name)
-            };
-            if let Some(ext) = ext {
-                extensions.push(ext);
-            }
+        let pt_ext = if is_aggressive {
+            build_patient_names_extension_aggressive(&patient_names)
+        } else {
+            build_patient_names_extension(&patient_names)
+        };
+        if let Some(ext) = pt_ext {
+            extensions.push(ext);
         }
         extensions.push(datetime_ext.clone()); // Extension derives Clone
         if is_aggressive {
             extensions.extend(aggressive_exts.iter().cloned());
         }
 
-        let (raw_system, is_user_supplied_system) =
-            resolve_system_prompt(row, &config, selected_pack.as_ref());
-        let system_prompt = if is_user_supplied_system {
-            PhiRedactor::redact_with(&raw_system, &extensions)
-        } else {
-            raw_system
-        };
+        let (system_prompt, system_has_residual_phi) =
+            resolve_system_prompt(row, &config, selected_pack.as_ref(), &system_extensions);
 
         let user_input = format_user_input(row);
         let final_text_raw = row.final_text.as_deref().unwrap_or("");
@@ -274,8 +292,6 @@ pub fn export(conn: &Connection, opts: ExportOptions) -> Result<ExportResult, St
         let ambiguous_surname_residual = patient_names.iter().any(|name| {
             contains_ambiguous_bare_surname(name, &redacted_user)
                 || contains_ambiguous_bare_surname(name, &redacted_final)
-                || (is_user_supplied_system
-                    && contains_ambiguous_bare_surname(name, &system_prompt))
         });
 
         if ambiguous_surname_residual {
@@ -289,8 +305,7 @@ pub fn export(conn: &Connection, opts: ExportOptions) -> Result<ExportResult, St
 
         if PhiRedactor::contains_phi_with(&redacted_user, &extensions)
             || PhiRedactor::contains_phi_with(&redacted_final, &extensions)
-            || (is_user_supplied_system
-                && PhiRedactor::contains_phi_with(&system_prompt, &extensions))
+            || system_has_residual_phi
         {
             // A row the redactor could not fully clean must never reach
             // the exported corpus — record it and skip it.
@@ -544,94 +559,96 @@ fn parse_soap_template_name(raw: Option<&str>, fallback: &SoapTemplate) -> SoapT
     }
 }
 
+/// Scrub ONLY a raw user-supplied prompt body (custom prompt or user specialty
+/// pack artifact) using static + non-patient-name extensions BEFORE `SAFETY_BLOCK`
+/// and built-in placeholders (`{icd_label}`, `{template_guidance}`, etc.) are
+/// assembled, returning `(scrubbed_body, has_residual_phi)`.
+fn scrub_user_prompt_body(raw_body: &str, system_extensions: &[Extension]) -> (String, bool) {
+    let scrubbed = PhiRedactor::redact_with(raw_body, system_extensions);
+    let has_residual_phi = PhiRedactor::contains_phi_with(&scrubbed, system_extensions);
+    (scrubbed, has_residual_phi)
+}
+
 /// Resolve the actual clinical system prompt for a generation row, mirroring
 /// FerriScribe's generation precedence:
 ///   user `custom_*_prompt` > selected specialty pack > compiled-in default.
 ///
-/// Returns `(system_prompt, is_user_supplied)`:
-/// - `is_user_supplied == false` for compiled-in defaults and bundled specialty
-///   packs (guaranteed PHI-free by construction).
-/// - `is_user_supplied == true` when a user custom prompt or user-installed
-///   specialty pack on disk was used, so the caller passes it through
-///   [`PhiRedactor`] before writing to `train.jsonl`.
+/// Any user-supplied custom prompt or user-installed specialty pack body is
+/// scrubbed via [`PhiRedactor::redact_with`] with `system_extensions` (static +
+/// non-patient-name extensions) BEFORE `SAFETY_BLOCK` and built-in placeholders
+/// are assembled, so compiled-in prompt text is never corrupted or subjected to
+/// per-recording bare-surname checks.
+///
+/// Returns `(assembled_system_prompt, user_body_has_residual_phi)`.
 fn resolve_system_prompt(
     row: &Generation,
     config: &AppConfig,
     selected_pack: Option<&LoadedPack>,
+    system_extensions: &[Extension],
 ) -> (String, bool) {
-    let pack_artifact = |doc: DocType| -> (Option<String>, bool) {
-        match selected_pack.and_then(|p| p.artifacts.get(&doc).map(|body| (body, p.source))) {
-            Some((body, source)) => (Some(body.clone()), source == PackSource::User),
-            None => (None, false),
-        }
-    };
+    let scrub_inputs =
+        |raw_custom: Option<&str>, doc: DocType| -> (Option<String>, Option<String>, bool) {
+            if let Some(custom) = raw_custom.filter(|s| !s.trim().is_empty()) {
+                let (scrubbed, residual) = scrub_user_prompt_body(custom, system_extensions);
+                return (Some(scrubbed), None, residual);
+            }
+            match selected_pack.and_then(|p| p.artifacts.get(&doc).map(|body| (body, p.source))) {
+                Some((body, PackSource::User)) => {
+                    let (scrubbed, residual) = scrub_user_prompt_body(body, system_extensions);
+                    (None, Some(scrubbed), residual)
+                }
+                Some((body, PackSource::Bundled)) => (None, Some(body.clone()), false),
+                None => (None, None, false),
+            }
+        };
 
     match row.output_type.as_str() {
         "referral" => {
-            let custom = config
-                .custom_referral_prompt
-                .as_deref()
-                .filter(|s| !s.trim().is_empty());
-            let (specialty, is_user_pack) = if custom.is_none() {
-                pack_artifact(DocType::Referral)
-            } else {
-                (None, false)
-            };
+            let (custom, specialty, residual) =
+                scrub_inputs(config.custom_referral_prompt.as_deref(), DocType::Referral);
             let (system, _) = build_referral_prompt(
                 "",
                 "specialist",
                 "routine",
-                custom,
+                custom.as_deref(),
                 specialty.as_deref(),
                 None,
             );
-            (system, custom.is_some() || is_user_pack)
+            (system, residual)
         }
         "letter" => {
-            let custom = config
-                .custom_letter_prompt
-                .as_deref()
-                .filter(|s| !s.trim().is_empty());
-            let (specialty, is_user_pack) = if custom.is_none() {
-                pack_artifact(DocType::Letter)
-            } else {
-                (None, false)
-            };
-            let (system, _) =
-                build_letter_prompt("", "follow-up", None, custom, specialty.as_deref(), None);
-            (system, custom.is_some() || is_user_pack)
+            let (custom, specialty, residual) =
+                scrub_inputs(config.custom_letter_prompt.as_deref(), DocType::Letter);
+            let (system, _) = build_letter_prompt(
+                "",
+                "follow-up",
+                None,
+                custom.as_deref(),
+                specialty.as_deref(),
+                None,
+            );
+            (system, residual)
         }
         "synopsis" => {
-            let custom = config
-                .custom_synopsis_prompt
-                .as_deref()
-                .filter(|s| !s.trim().is_empty());
-            let (specialty, is_user_pack) = if custom.is_none() {
-                pack_artifact(DocType::Synopsis)
-            } else {
-                (None, false)
-            };
-            let (system, _) = build_synopsis_prompt("", custom, specialty.as_deref(), None);
-            (system, custom.is_some() || is_user_pack)
+            let (custom, specialty, residual) =
+                scrub_inputs(config.custom_synopsis_prompt.as_deref(), DocType::Synopsis);
+            let (system, _) =
+                build_synopsis_prompt("", custom.as_deref(), specialty.as_deref(), None);
+            (system, residual)
         }
         "peer_discussion" => {
-            let custom = config
-                .custom_peer_discussion_prompt
-                .as_deref()
-                .filter(|s| !s.trim().is_empty());
-            let (specialty, is_user_pack) = if custom.is_none() {
-                pack_artifact(DocType::PeerDiscussion)
-            } else {
-                (None, false)
-            };
+            let (custom, specialty, residual) = scrub_inputs(
+                config.custom_peer_discussion_prompt.as_deref(),
+                DocType::PeerDiscussion,
+            );
             let prompt = build_peer_discussion_prompt(&PeerDiscussionPromptConfig {
                 physician_name: "Consultant".to_string(),
                 specialty: "relevant".to_string(),
                 reason: "clinical consultation".to_string(),
-                custom_prompt: custom.map(str::to_string),
+                custom_prompt: custom,
                 specialty_prompt: specialty,
             });
-            (prompt, custom.is_some() || is_user_pack)
+            (prompt, residual)
         }
         // "soap" (and any unrecognized legacy output_type)
         _ => {
@@ -639,23 +656,16 @@ fn resolve_system_prompt(
                 row.prompt_template_name.as_deref(),
                 &config.soap_template,
             );
-            let custom = config
-                .custom_soap_prompt
-                .as_deref()
-                .filter(|s| !s.trim().is_empty());
-            let (specialty, is_user_pack) = if custom.is_none() {
-                pack_artifact(DocType::Soap)
-            } else {
-                (None, false)
-            };
+            let (custom, specialty, residual) =
+                scrub_inputs(config.custom_soap_prompt.as_deref(), DocType::Soap);
             let prompt = build_soap_prompt(&SoapPromptConfig {
                 template,
                 icd_version: config.icd_version.clone(),
-                custom_prompt: custom.map(str::to_string),
+                custom_prompt: custom,
                 specialty_prompt: specialty,
                 icd_candidates: Vec::new(),
             });
-            (prompt, custom.is_some() || is_user_pack)
+            (prompt, residual)
         }
     }
 }
@@ -1359,5 +1369,302 @@ mod tests {
         assert!(agg_readme.contains("BC"));
         assert!(agg_readme.contains("PHN"));
         assert!(agg_readme.contains("SIN"));
+    }
+
+    // ─── Section 5 audit regression tests (#140.4, #140.5, #140.6, #140.8, #140.9) ─
+
+    #[test]
+    fn audit_140_4_middle_initials_and_single_letter_surnames_export_cleanly() {
+        let db = Database::open_in_memory().unwrap();
+        let conn = db.conn().unwrap();
+
+        seed_promoted_recording(
+            &conn,
+            Some("Alice A. Smith"),
+            serde_json::json!({}),
+            Some("follow_up"),
+            "Alice A. Smith presents with a dry cough.",
+            None,
+            "Assessment: Post-viral cough; a short course of honey recommended.",
+        );
+        seed_promoted_recording(
+            &conn,
+            Some("John I. Doe"),
+            serde_json::json!({}),
+            Some("follow_up"),
+            "John I. Doe states I feel better today.",
+            None,
+            "Assessment: Improving URI.",
+        );
+        seed_promoted_recording(
+            &conn,
+            Some("Alice A"),
+            serde_json::json!({}),
+            Some("follow_up"),
+            "Alice presents with a mild rash.",
+            None,
+            "Assessment: Contact dermatitis; a topical steroid prescribed.",
+        );
+
+        for strictness in [
+            RedactionStrictness::Standard,
+            RedactionStrictness::Aggressive,
+        ] {
+            let out_dir = safe_temp_dir();
+            let mut opts = default_opts(out_dir.path().to_path_buf());
+            opts.redaction_strictness = strictness;
+            let res = export(&conn, opts).unwrap();
+            assert_eq!(
+                res.pairs_written, 3,
+                "middle initials / single-letter surnames must not exclude rows ({strictness:?})"
+            );
+            assert!(
+                res.warnings.is_empty(),
+                "unexpected warnings ({strictness:?}): {:?}",
+                res.warnings.iter().map(|w| &w.reason).collect::<Vec<_>>()
+            );
+        }
+    }
+
+    #[test]
+    fn audit_140_5_user_specialty_pack_and_custom_prompt_scrubbed_before_safety_block() {
+        let db = Database::open_in_memory().unwrap();
+        let conn = db.conn().unwrap();
+        let data_dir = safe_temp_dir();
+
+        // Install a user specialty pack on disk containing clinic/provider PHI.
+        let pack_dir = data_dir.path().join("specialties").join("user-cardio");
+        std::fs::create_dir_all(&pack_dir).unwrap();
+        std::fs::write(
+            pack_dir.join("manifest.json"),
+            serde_json::json!({
+                "schema_version": 1,
+                "id": "user-cardio",
+                "name": "User Cardiology",
+                "version": "1.0.0",
+                "description": "Custom cardiology pack",
+                "prompts": { "soap": "soap_prompt.md" }
+            })
+            .to_string(),
+        )
+        .unwrap();
+        std::fs::write(
+            pack_dir.join("soap_prompt.md"),
+            "You are a cardiology scribe for Dr. Sarah Chen at Vancouver General Hospital (call 604-555-0199). {template_guidance} Use {icd_label}.",
+        )
+        .unwrap();
+
+        let mut cfg = AppConfig::default();
+        cfg.specialty = Some("user-cardio".to_string());
+        SettingsRepo::save_config(&conn, &cfg).unwrap();
+
+        // Patients whose surnames appear in compiled-in SAFETY_BLOCK ("may", "dose", "short"),
+        // NOT in the transcript or final note.
+        for name in ["Alice May", "David Dose", "Clara Short"] {
+            seed_promoted_recording(
+                &conn,
+                Some(name),
+                serde_json::json!({}),
+                Some("follow_up"),
+                &format!("{name} presents for routine hypertension check."),
+                None,
+                "Assessment: Essential hypertension controlled.",
+            );
+        }
+
+        for strictness in [
+            RedactionStrictness::Standard,
+            RedactionStrictness::Aggressive,
+        ] {
+            let out_dir = safe_temp_dir();
+            let mut opts = default_opts(out_dir.path().to_path_buf());
+            opts.data_dir = Some(data_dir.path().to_path_buf());
+            opts.redaction_strictness = strictness;
+            let res = export(&conn, opts).unwrap();
+
+            assert_eq!(
+                res.pairs_written, 3,
+                "SAFETY_BLOCK words must not exclude patients ({strictness:?})"
+            );
+            assert!(
+                res.warnings.is_empty(),
+                "unexpected warnings ({strictness:?}): {:?}",
+                res.warnings.iter().map(|w| &w.reason).collect::<Vec<_>>()
+            );
+
+            let jsonl = std::fs::read_to_string(res.corpus_dir.join("train.jsonl")).unwrap();
+            for line in jsonl.lines() {
+                let rec: serde_json::Value = serde_json::from_str(line).unwrap();
+                let sys = rec["messages"][0]["content"].as_str().unwrap();
+                // User pack body PHI was scrubbed BEFORE assembly.
+                assert!(!sys.contains("604-555-0199"), "phone leaked in user pack");
+                assert!(sys.contains("[PHONE]"));
+                if strictness == RedactionStrictness::Aggressive {
+                    assert!(!sys.contains("Sarah Chen"), "provider leaked in user pack");
+                    assert!(
+                        !sys.contains("Vancouver General Hospital"),
+                        "facility leaked in user pack"
+                    );
+                }
+                // Placeholders resolved and SAFETY_BLOCK intact (never corrupted by [PT_NAME]).
+                assert!(!sys.contains("{template_guidance}"));
+                assert!(!sys.contains("{icd_label}"));
+                assert!(sys.contains(medical_processing::specialty::SAFETY_BLOCK));
+                assert!(
+                    !sys.contains("[PT_NAME]"),
+                    "SAFETY_BLOCK must never be corrupted by per-recording [PT_NAME]: {sys}"
+                );
+            }
+        }
+
+        // Also verify custom_soap_prompt with {template_guidance}/{icd_label} placeholders
+        // is scrubbed BEFORE placeholder expansion and never triggers bare-surname exclusion.
+        let mut custom_cfg = AppConfig::default();
+        custom_cfg.custom_soap_prompt = Some(
+            "Custom note for Dr. Sarah Chen (email scribe@clinic.test). {template_guidance} Use {icd_label}."
+                .to_string(),
+        );
+        SettingsRepo::save_config(&conn, &custom_cfg).unwrap();
+
+        for strictness in [
+            RedactionStrictness::Standard,
+            RedactionStrictness::Aggressive,
+        ] {
+            let out_dir = safe_temp_dir();
+            let mut opts = default_opts(out_dir.path().to_path_buf());
+            opts.redaction_strictness = strictness;
+            let res = export(&conn, opts).unwrap();
+            assert_eq!(
+                res.pairs_written, 3,
+                "custom prompt strictness={strictness:?}"
+            );
+            assert!(res.warnings.is_empty());
+
+            let jsonl = std::fs::read_to_string(res.corpus_dir.join("train.jsonl")).unwrap();
+            for line in jsonl.lines() {
+                let rec: serde_json::Value = serde_json::from_str(line).unwrap();
+                let sys = rec["messages"][0]["content"].as_str().unwrap();
+                assert!(!sys.contains("scribe@clinic.test"));
+                assert!(sys.contains("[EMAIL]"));
+                assert!(!sys.contains("{template_guidance}"));
+                assert!(!sys.contains("{icd_label}"));
+                assert!(!sys.contains("[PT_NAME]"));
+                if strictness == RedactionStrictness::Aggressive {
+                    assert!(!sys.contains("Sarah Chen"));
+                    assert!(sys.contains("[PROVIDER]"));
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn audit_140_6_multi_name_recording_redacts_shorter_ambiguous_full_name_in_standard_mode() {
+        let db = Database::open_in_memory().unwrap();
+        let conn = db.conn().unwrap();
+        let out_dir = safe_temp_dir();
+
+        seed_promoted_recording(
+            &conn,
+            Some("Jane Brown"),
+            serde_json::json!({
+                "patient_context": {
+                    "patient_name": "Jane Marie Pemberton"
+                }
+            }),
+            Some("follow_up"),
+            "Jane Brown presents with migraine.",
+            None,
+            "Assessment: Migraine stable on sumatriptan.",
+        );
+
+        let res = export(&conn, default_opts(out_dir.path().to_path_buf())).unwrap();
+        assert_eq!(
+            res.pairs_written, 1,
+            "Jane Brown must be redacted whole and exported in Standard mode"
+        );
+        assert!(res.warnings.is_empty());
+
+        let jsonl = std::fs::read_to_string(res.corpus_dir.join("train.jsonl")).unwrap();
+        assert!(!jsonl.contains("Jane"));
+        assert!(!jsonl.contains("Brown"));
+        assert!(jsonl.contains("[PT_NAME] presents with migraine."));
+    }
+
+    #[test]
+    fn audit_140_8_export_preserves_placeholders_for_patient_named_sin_or_date() {
+        let db = Database::open_in_memory().unwrap();
+        let conn = db.conn().unwrap();
+        let out_dir = safe_temp_dir();
+
+        seed_promoted_recording(
+            &conn,
+            Some("David Sin"),
+            serde_json::json!({}),
+            Some("follow_up"),
+            "David Sin (SIN: 130-692-544) presents for blood pressure check.",
+            None,
+            "Assessment: Hypertension controlled.",
+        );
+        seed_promoted_recording(
+            &conn,
+            Some("Kenji Date"),
+            serde_json::json!({}),
+            Some("follow_up"),
+            "Kenji Date seen on 2026-05-11 for asthma review.",
+            None,
+            "Assessment: Asthma stable.",
+        );
+
+        let res = export(&conn, default_opts(out_dir.path().to_path_buf())).unwrap();
+        assert_eq!(res.pairs_written, 2);
+        assert!(res.warnings.is_empty());
+
+        let jsonl = std::fs::read_to_string(res.corpus_dir.join("train.jsonl")).unwrap();
+        assert!(jsonl.contains("[SIN]"));
+        assert!(jsonl.contains("[DATE]"));
+        assert!(!jsonl.contains("[[PT_NAME]]"));
+        assert!(!jsonl.contains("David"));
+        assert!(!jsonl.contains("Kenji"));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn audit_140_9_write_file_atomic_and_write_manifest_reject_symlinks() {
+        let dir = safe_temp_dir();
+        let real_target = dir.path().join("protected.txt");
+        std::fs::write(&real_target, b"original-sentinel").unwrap();
+
+        let live_link = dir.path().join("manifest_link.json");
+        std::os::unix::fs::symlink(&real_target, &live_link).unwrap();
+
+        let dangling_link = dir.path().join("dangling_link.json");
+        std::os::unix::fs::symlink(dir.path().join("nonexistent.txt"), &dangling_link).unwrap();
+
+        let m = manifest::Manifest {
+            schema_version: 1,
+            exported_at: "2026-05-11T22:30:00Z".to_string(),
+            ferri_scribe_version: "0.78.0".to_string(),
+            corpus_size: manifest::CorpusSize {
+                pairs: 0,
+                input_tokens_est: 0,
+                output_tokens_est: 0,
+            },
+            base_model_filter: vec![],
+            prompt_template_filter: vec![],
+            redaction_strictness: "standard".to_string(),
+            redaction_rules_applied: vec![],
+            warnings: vec![],
+        };
+
+        let err_live = manifest::write_manifest(&m, &live_link).unwrap_err();
+        assert_eq!(err_live.kind(), std::io::ErrorKind::InvalidInput);
+        assert_eq!(
+            std::fs::read(&real_target).unwrap(),
+            b"original-sentinel",
+            "symlink target must never be overwritten"
+        );
+
+        let err_dangling = manifest::write_manifest(&m, &dangling_link).unwrap_err();
+        assert_eq!(err_dangling.kind(), std::io::ErrorKind::InvalidInput);
     }
 }
