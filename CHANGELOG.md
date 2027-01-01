@@ -9,6 +9,26 @@ library crates version independently and are not bumped with app releases.
 Releases before 0.86.0 were recorded only as version-bump commits (e.g.
 `chore(release): vX.Y.Z`) — see `git log --oneline --grep='release' --grep='bump version'`.
 
+## [0.99.0] — 2026-12-31 — Backup & disaster-recovery hardening
+
+Hardens the Backup & Disaster-Recovery pipeline across clean-machine restores,
+custom `storage_path` configurations, partial Restore Wizard inspection, and
+escrow-backed wrapping-key initialization (#227):
+
+### Security
+- **Escrow-backed wrapping-key initialization (`crates/security/src/keychain.rs`, `crates/backup/src/{escrow,keys,main}.rs`, `src-tauri/src/commands/backup.rs`):**
+  Serializes fresh backup wrapping-key creation across process-local and cross-process locks, writes recovery artifacts (`recovery-sheet.txt` + `.escrow` file) before committing the key to the OS keychain, validates readback, and performs atomic rollback (preserving pre-existing recovery artifacts and rolling back newly written keys on readback failure) so scheduled and CLI backups cannot create an un-escrowed wrapping key.
+- **Dependency security update (`Cargo.lock`):**
+  Updated `zbus` and `zbus_macros` from `5.19.2` to `5.19.3` to address `RUSTSEC-2026-0752`.
+
+### Fixed
+- **Clean-machine keystore restore safety (`crates/security/src/key_storage.rs`, `crates/backup/src/{snapshot,restore_flow}.rs`, `src-tauri/src/commands/recovery.rs`):**
+  Detects when a restored snapshot's `config/keys.json` cannot be decrypted under the destination machine's credential key, skips writing undecryptable legacy `keys.json` files instead of corrupting fresh keystore state, surfaces `keystoreSkipped` to the Restore Wizard, and ensures post-restore `KeyStorage::open` succeeds cleanly.
+- **Custom `storage_path` alignment for scheduled backups & restores (`crates/backup/src/{main,restore_flow,schedule}.rs`, `src-tauri/src/commands/{backup,settings}.rs`):**
+  Resolves recordings paths dynamically from persisted `app_config` across GUI, CLI, and scheduled backups, resets machine-specific `storage_path` cleanly during cross-machine restore, synchronizes legacy macOS launchd plists atomically with `save_settings` (rolling back on failure while preserving CLI-managed schedules), and rejects symlink escapes during folder scans.
+- **Resilient Restore Wizard inspection & fail-closed drills (`crates/backup/src/{store,restore_flow,main}.rs`, `src-tauri/src/commands/{backup,recovery}.rs`, `src/lib/{api/restore.ts,components/RestoreWizard.svelte}`):**
+  Skips individual unreadable/wrong-key/corrupt snapshots during folder and server restore inspection instead of blocking access to healthy snapshots, surfaces skipped-snapshot warnings and `keystoreSkipped` notices in `RestoreWizard.svelte` (with fixed scroll containment and server back-navigation), and makes backup verification drills fail closed whenever the newest committed snapshot or receipt is unreadable.
+
 ## [0.98.0] — 2026-12-31 — Office Sharing pinned TLS, real-time sync & Mobile API hardening
 
 Encrypts Office Sharing LAN and Tailscale traffic with pinned self-signed HTTPS
