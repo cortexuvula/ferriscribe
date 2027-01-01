@@ -2087,11 +2087,13 @@ mod tests {
     #[test]
     fn non_plaintext_backup_is_rejected_up_front() {
         // Serialize against the other recovery tests (this test also takes
-        // the global in-flight guard before refusing). No keychain mock:
-        // the refusal must happen with ZERO secret access.
+        // the global in-flight guard before refusing, which other tests in
+        // `recovery.rs` and `quit.rs` serialize via `serial_test_lock()`).
+        // No keychain mock: the refusal must happen with ZERO secret access.
         let _serial = RECOVERY_TEST_MUTEX
             .lock()
             .unwrap_or_else(|e| e.into_inner());
+        let _provider_serial = medical_security::keychain::serial_test_lock();
 
         let tmp = tempfile::tempdir().expect("tempdir");
         let backup = tmp.path().join("ciphertext.db");
