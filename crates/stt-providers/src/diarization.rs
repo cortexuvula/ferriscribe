@@ -387,6 +387,31 @@ impl<P> DiarizerSessionCache<P> {
         state.generation = state.generation.wrapping_add(1);
         state.entry.take().is_some()
     }
+
+    /// Attempt to clear the cached session pool in preparation for deleting
+    /// model files on disk.
+    ///
+    /// - If any caller currently holds an `Arc<P>` (`Arc::strong_count > 1`),
+    ///   returns `false` without dropping the cached entry so the caller can
+    ///   refuse model deletion while diarization is still in progress.
+    /// - Otherwise drops any cached entry and **unconditionally** bumps
+    ///   `generation` (even when `entry` was `None`), preventing an in-flight
+    ///   out-of-lock [`get`](Self::get) load from populating the cache with
+    ///   a just-deleted model. Returns `true`.
+    pub fn try_clear_for_delete(&self) -> bool {
+        let mut state = self
+            .inner
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        if let Some(cached) = state.entry.as_ref()
+            && Arc::strong_count(&cached.pool) > 1
+        {
+            return false;
+        }
+        state.entry.take();
+        state.generation = state.generation.wrapping_add(1);
+        true
+    }
 }
 
 /// Shared ONNX Runtime session pool using [`PrepackedWeights`] so all `W`
@@ -521,6 +546,18 @@ pub fn evict_diarizer_cache_if_idle(max_idle: Duration) -> bool {
 /// at least [`DIARIZER_CACHE_IDLE_TIMEOUT`] (30 minutes).
 pub fn evict_diarizer_sessions_if_idle() -> bool {
     evict_diarizer_cache_if_idle(DIARIZER_CACHE_IDLE_TIMEOUT)
+}
+
+/// Attempt to clear the process-global legacy `pyannote-3.0` diarizer session
+/// cache in preparation for deleting its model files.
+///
+/// Returns `false` if a diarization worker still holds an active session pool
+/// (`Arc::strong_count > 1`), leaving the cache untouched so the caller can
+/// reject deletion. Otherwise drops any idle cached pool and unconditionally
+/// bumps the cache generation so an in-flight load cannot repopulate the cache
+/// with a deleted model, returning `true`.
+pub fn try_clear_diarizer_cache_for_delete() -> bool {
+    global_diarizer_cache().try_clear_for_delete()
 }
 
 /// Zero-copy view over caller-supplied 16 kHz mono samples (`i16` or `f32`),
@@ -5062,5 +5099,100 @@ mod tests {
                 .contains("Failed to load segmentation model"),
             "expected fallback to pyannote-3.0 loader error, got: {err}"
         );
+    }
+
+    #[test]
+    fn diarizer_session_cache_try_clear_for_delete_rejects_when_busy_and_clears_when_idle() {
+        struct DummyPool(usize);
+        let loads = Arc::new(AtomicUsize::new(0));
+        let loader: DiarizerPoolLoader<DummyPool> = {
+            let loads = Arc::clone(&loads);
+            Arc::new(move |_, _, workers| {
+                let id = loads.fetch_add(1, AtomicOrdering::SeqCst) + 1;
+                Ok(Arc::new(DummyPool(id * 10 + workers)))
+            })
+        };
+        let cache = DiarizerSessionCache::new(loader);
+        let seg = Path::new("/models/seg.onnx");
+        let emb = Path::new("/models/emb.onnx");
+
+        // Empty cache allows deletion cleanly.
+        assert!(cache.try_clear_for_delete());
+
+        // While a caller holds an `Arc` (`strong_count > 1`), deletion must be
+        // rejected and the cached entry must remain intact.
+        let held = cache.get(seg, emb, 2).expect("initial load");
+        assert_eq!(loads.load(AtomicOrdering::SeqCst), 1);
+        assert!(
+            !cache.try_clear_for_delete(),
+            "active diarizer pool holder must block cache clear for delete"
+        );
+        let reused = cache.get(seg, emb, 2).expect("cache hit while busy");
+        assert!(Arc::ptr_eq(&held, &reused));
+        assert_eq!(loads.load(AtomicOrdering::SeqCst), 1);
+
+        // Once all callers drop their handles, clearing succeeds and drops the pool.
+        drop(reused);
+        drop(held);
+        assert!(
+            cache.try_clear_for_delete(),
+            "idle cached pool must clear for delete"
+        );
+        let reloaded = cache.get(seg, emb, 2).expect("reload after delete clear");
+        assert_eq!(loads.load(AtomicOrdering::SeqCst), 2);
+        assert_eq!(reloaded.0, 22);
+    }
+
+    #[test]
+    fn diarizer_session_cache_try_clear_for_delete_bumps_generation_on_empty_cache() {
+        use std::sync::Barrier;
+
+        struct DummyPool(usize);
+        let loads = Arc::new(AtomicUsize::new(0));
+        let entered = Arc::new(Barrier::new(2));
+        let release = Arc::new(Barrier::new(2));
+        let loader: DiarizerPoolLoader<DummyPool> = {
+            let loads = Arc::clone(&loads);
+            let entered = Arc::clone(&entered);
+            let release = Arc::clone(&release);
+            Arc::new(move |_, _, _| {
+                let id = loads.fetch_add(1, AtomicOrdering::SeqCst) + 1;
+                if id == 1 {
+                    entered.wait();
+                    release.wait();
+                }
+                Ok(Arc::new(DummyPool(id)))
+            })
+        };
+
+        let cache = Arc::new(DiarizerSessionCache::new(loader));
+        let seg = PathBuf::from("/models/seg.onnx");
+        let emb = PathBuf::from("/models/emb.onnx");
+
+        let c_bg = Arc::clone(&cache);
+        let seg_bg = seg.clone();
+        let emb_bg = emb.clone();
+        let handle = std::thread::spawn(move || c_bg.get(&seg_bg, &emb_bg, 1).unwrap());
+
+        // Wait until the cold load is executing outside the cache lock (`entry == None`).
+        entered.wait();
+        assert!(
+            cache.try_clear_for_delete(),
+            "try_clear_for_delete must succeed on empty cache and bump generation"
+        );
+        release.wait();
+
+        let stale = handle.join().unwrap();
+        assert_eq!(stale.0, 1);
+        drop(stale);
+
+        // Because `try_clear_for_delete` bumped `generation` even though `entry`
+        // was `None`, the in-flight load must NOT have populated the cache.
+        let fresh = cache.get(&seg, &emb, 1).unwrap();
+        assert_eq!(
+            fresh.0, 2,
+            "subsequent get must reload instead of returning stale pre-delete pool"
+        );
+        assert_eq!(loads.load(AtomicOrdering::SeqCst), 2);
     }
 }

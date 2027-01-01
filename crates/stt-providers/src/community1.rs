@@ -399,7 +399,7 @@ impl<P> Community1PoolCache<P> {
                     entry.last_used = now;
                     true
                 } else {
-                    now.duration_since(entry.last_used) <= idle_ttl
+                    now.duration_since(entry.last_used) < idle_ttl
                 }
             });
             if let Some(entry) = state.entries.get_mut(&key) {
@@ -471,7 +471,7 @@ impl<P> Community1PoolCache<P> {
                 entry.last_used = now;
                 true
             } else {
-                now.duration_since(entry.last_used) <= idle_ttl
+                now.duration_since(entry.last_used) < idle_ttl
             }
         });
         before.saturating_sub(state.entries.len())
@@ -493,7 +493,7 @@ fn session_cache() -> &'static Community1PoolCache<SessionPool> {
 }
 
 /// Evict any cached `community-1` ONNX session pools that have been idle for
-/// longer than `idle_ttl` and have no in-flight holders (`Arc::strong_count == 1`).
+/// at least `idle_ttl` and have no in-flight holders (`Arc::strong_count == 1`).
 /// Returns the number of pools evicted.
 pub fn evict_idle_sessions(idle_ttl: Duration) -> usize {
     session_cache().evict_idle(idle_ttl)
@@ -2538,6 +2538,69 @@ mod tests {
         drop(held_b);
         *now.lock().unwrap() += Duration::from_secs(600);
         assert_eq!(cache.evict_idle(ttl), 2);
+    }
+
+    #[test]
+    fn community1_pool_cache_evict_idle_zero_ttl_evicts_at_zero_elapsed() {
+        #[derive(Debug)]
+        struct DummyPool;
+
+        let fixed_now = Instant::now();
+        let now = Arc::new(Mutex::new(fixed_now));
+        let clock: PoolCacheClock = {
+            let now = Arc::clone(&now);
+            Arc::new(move || *now.lock().unwrap())
+        };
+        let cache = Community1PoolCache::<DummyPool>::with_clock(clock);
+
+        let key_idle = PoolKey {
+            path: PathBuf::from("/models/seg.onnx"),
+            num_workers: 1,
+            opt_level: 3,
+            file_len: 10,
+            file_mtime_nanos: 1,
+        };
+        let key_busy = PoolKey {
+            path: PathBuf::from("/models/emb.onnx"),
+            num_workers: 1,
+            opt_level: 3,
+            file_len: 20,
+            file_mtime_nanos: 2,
+        };
+
+        let p_idle = cache
+            .get_or_load(key_idle.clone(), Duration::from_secs(60), || {
+                Ok(Arc::new(DummyPool))
+            })
+            .unwrap();
+        let p_busy = cache
+            .get_or_load(key_busy.clone(), Duration::from_secs(60), || {
+                Ok(Arc::new(DummyPool))
+            })
+            .unwrap();
+
+        // Drop `p_idle` without advancing the clock (`elapsed == Duration::ZERO`).
+        drop(p_idle);
+        assert_eq!(
+            cache.evict_idle(Duration::ZERO),
+            1,
+            "Duration::ZERO must evict idle entries even when elapsed == 0 (coarse clock)"
+        );
+
+        // `p_busy` is still held (`strong_count > 1`), so it survived; once
+        // dropped it must also evict immediately at `elapsed == Duration::ZERO`.
+        drop(p_busy);
+        assert_eq!(cache.evict_idle(Duration::ZERO), 1);
+        assert_eq!(cache.evict_idle(Duration::ZERO), 0);
+
+        // Exact-boundary TTL check (`elapsed == ttl` evicts).
+        let ttl = Duration::from_secs(30);
+        let p = cache
+            .get_or_load(key_idle, ttl, || Ok(Arc::new(DummyPool)))
+            .unwrap();
+        drop(p);
+        *now.lock().unwrap() += ttl;
+        assert_eq!(cache.evict_idle(ttl), 1);
     }
 
     #[test]

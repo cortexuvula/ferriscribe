@@ -604,8 +604,8 @@ fn validate_model_id(model_id: &str) -> AppResult<()> {
 }
 
 /// Reject deletion once coordinated shutdown or restart has committed.
-fn ensure_not_shutting_down(model_id: &str) -> AppResult<()> {
-    if crate::commands::restart::exit_committed() {
+fn ensure_not_shutting_down(model_id: &str, is_exit_committed: impl Fn() -> bool) -> AppResult<()> {
+    if is_exit_committed() {
         tracing::warn!(
             model_id,
             "Refusing to delete model: app shutdown or restart is in progress"
@@ -736,6 +736,31 @@ fn is_model_temp_sidecar(entry_name: &str, filename: &str) -> bool {
     rest == ".part" || rest == ".tmp" || rest.starts_with(".tmp.")
 }
 
+/// Win32 `FILE_ATTRIBUTE_REPARSE_POINT` (0x0400): catches NTFS directory
+/// junctions (`IO_REPARSE_TAG_MOUNT_POINT`) and other reparse-point
+/// redirections for which `std::fs::FileType::is_symlink()` returns `false`.
+#[cfg(any(windows, test))]
+const WIN_FILE_ATTRIBUTE_REPARSE_POINT: u32 = 0x0400;
+
+#[cfg(any(windows, test))]
+const fn windows_attrs_is_reparse_point(file_attributes: u32) -> bool {
+    (file_attributes & WIN_FILE_ATTRIBUTE_REPARSE_POINT) != 0
+}
+
+/// True iff `meta` (obtained from `std::fs::symlink_metadata`) represents a
+/// symlink or, on Windows, any NTFS reparse point (including directory
+/// junctions / mount points).
+#[cfg(windows)]
+fn is_symlink_or_reparse_point(meta: &std::fs::Metadata) -> bool {
+    use std::os::windows::fs::MetadataExt;
+    meta.file_type().is_symlink() || windows_attrs_is_reparse_point(meta.file_attributes())
+}
+
+#[cfg(not(windows))]
+fn is_symlink_or_reparse_point(meta: &std::fs::Metadata) -> bool {
+    meta.file_type().is_symlink()
+}
+
 /// Verify every directory component from `data_dir` through `models/{subdir}`
 /// down to `filename` (and any matching `.part`/`.tmp` sidecars) using
 /// `symlink_metadata` + canonical containment strictly inside `models_dir`.
@@ -778,7 +803,7 @@ fn prepare_file_delete_targets(
             AppError::stt_provider("Failed to inspect models directory")
         }
     })?;
-    if models_meta.file_type().is_symlink() {
+    if is_symlink_or_reparse_point(&models_meta) {
         tracing::warn!(
             model_id,
             "Refusing to delete model through symlinked models directory"
@@ -823,7 +848,7 @@ fn prepare_file_delete_targets(
             AppError::stt_provider("Failed to inspect model directory")
         }
     })?;
-    if subdir_meta.file_type().is_symlink() {
+    if is_symlink_or_reparse_point(&subdir_meta) {
         tracing::warn!(
             model_id,
             "Refusing to delete model through symlinked model family directory"
@@ -868,7 +893,7 @@ fn prepare_file_delete_targets(
             AppError::stt_provider("Failed to inspect model file")
         }
     })?;
-    if target_meta.file_type().is_symlink() {
+    if is_symlink_or_reparse_point(&target_meta) {
         tracing::warn!(model_id, "Refusing to delete symlinked model artifact");
         return Err(AppError::InvalidInput(
             "Refusing to delete symlinked model artifact".into(),
@@ -945,7 +970,7 @@ fn prepare_file_delete_targets(
                 ));
             }
         };
-        if sidecar_meta.file_type().is_symlink() {
+        if is_symlink_or_reparse_point(&sidecar_meta) {
             tracing::warn!(model_id, "Refusing to delete symlinked model sidecar file");
             return Err(AppError::InvalidInput(
                 "Refusing to delete symlinked model sidecar artifact".into(),
@@ -1006,7 +1031,7 @@ fn execute_prepared_file_delete(prepared: PreparedFileDelete, model_id: &str) ->
             AppError::stt_provider("Failed to delete model file")
         }
     })?;
-    if target_meta.file_type().is_symlink() || !target_meta.file_type().is_file() {
+    if is_symlink_or_reparse_point(&target_meta) || !target_meta.file_type().is_file() {
         tracing::warn!(
             model_id,
             "Refusing to delete model artifact: type changed before removal"
@@ -1040,7 +1065,7 @@ fn execute_prepared_file_delete(prepared: PreparedFileDelete, model_id: &str) ->
                 ));
             }
         };
-        if meta.file_type().is_symlink() || !meta.file_type().is_file() {
+        if is_symlink_or_reparse_point(&meta) || !meta.file_type().is_file() {
             tracing::warn!(
                 model_id,
                 "Refusing to delete model sidecar: type changed before removal"
@@ -1113,7 +1138,7 @@ fn validate_cohere_delete_target(data_dir: &Path, model_id: &str) -> AppResult<b
                 return Err(AppError::stt_provider("Failed to inspect model directory"));
             }
         };
-        if meta.file_type().is_symlink() {
+        if is_symlink_or_reparse_point(&meta) {
             tracing::warn!(
                 model_id,
                 "Refusing to delete Cohere artifact through symlinked directory"
@@ -1163,7 +1188,7 @@ fn validate_cohere_delete_target(data_dir: &Path, model_id: &str) -> AppResult<b
             return Err(AppError::stt_provider("Failed to inspect model directory"));
         }
     };
-    if target_meta.file_type().is_symlink() {
+    if is_symlink_or_reparse_point(&target_meta) {
         tracing::warn!(
             model_id,
             "Refusing to delete symlinked Cohere model directory"
@@ -1244,7 +1269,7 @@ fn validate_cohere_delete_target(data_dir: &Path, model_id: &str) -> AppResult<b
                 );
                 AppError::stt_provider("Failed to inspect model directory")
             })?;
-            if meta.file_type().is_symlink() {
+            if is_symlink_or_reparse_point(&meta) {
                 tracing::warn!(
                     model_id,
                     "Refusing to recursively delete Cohere directory containing a symlink"
@@ -1282,22 +1307,55 @@ fn validate_cohere_delete_target(data_dir: &Path, model_id: &str) -> AppResult<b
 /// Testable core of [`delete_model`]: takes `&AppState` directly, the same
 /// shape as [`delete_cohere_model`].
 pub(crate) async fn delete_local_model(state: &AppState, model_id: &str) -> AppResult<()> {
-    delete_local_model_with_registry(state, model_download_registry(), model_id).await
+    delete_local_model_with_registry(
+        state,
+        model_download_registry(),
+        model_id,
+        crate::commands::restart::exit_committed,
+    )
+    .await
 }
 
-/// Registry-parameterized core of [`delete_local_model`] for deterministic
-/// concurrency testing against isolated [`ModelDownloadRegistry`] instances.
-pub(crate) async fn delete_local_model_with_registry(
+/// Registry- and shutdown-predicate-parameterized core of [`delete_local_model`]
+/// for deterministic concurrency and shutdown-gate testing against isolated
+/// [`ModelDownloadRegistry`] instances without mutating process-global
+/// `QUITTING`.
+pub(crate) async fn delete_local_model_with_registry<F>(
     state: &AppState,
     registry: &ModelDownloadRegistry,
     model_id: &str,
-) -> AppResult<()> {
+    is_exit_committed: F,
+) -> AppResult<()>
+where
+    F: Fn() -> bool + Sync,
+{
+    delete_local_model_inner(
+        state,
+        registry,
+        model_id,
+        is_exit_committed,
+        medical_stt_providers::diarization::try_clear_diarizer_cache_for_delete,
+    )
+    .await
+}
+
+async fn delete_local_model_inner<F>(
+    state: &AppState,
+    registry: &ModelDownloadRegistry,
+    model_id: &str,
+    is_exit_committed: F,
+    try_clear_pyannote_cache: fn() -> bool,
+) -> AppResult<()>
+where
+    F: Fn() -> bool + Sync,
+{
     validate_model_id(model_id)?;
-    ensure_not_shutting_down(model_id)?;
+    ensure_not_shutting_down(model_id, &is_exit_committed)?;
 
     if stt_models::COHERE_MODEL_IDS.contains(&model_id) || model_id == stt_models::COHERE_RUNTIME_ID
     {
-        return delete_cohere_model_with_registry(state, registry, model_id).await;
+        return delete_cohere_model_with_registry(state, registry, model_id, is_exit_committed)
+            .await;
     }
 
     let data_dir = state.data_dir.clone();
@@ -1316,7 +1374,7 @@ pub(crate) async fn delete_local_model_with_registry(
 
     // Re-check shutdown and active work after waiting on `sharing_lifecycle`
     // to close the TOCTOU window.
-    ensure_not_shutting_down(model_id)?;
+    ensure_not_shutting_down(model_id, &is_exit_committed)?;
     ensure_no_active_stt_work(state, model_id).await?;
 
     let served_whisper = if resolved.kind == FileModelKind::Whisper {
@@ -1384,25 +1442,28 @@ pub(crate) async fn delete_local_model_with_registry(
             }
         }
         FileModelKind::Pyannote => {
-            let _ = tokio::task::spawn_blocking(|| {
-                medical_stt_providers::diarization::evict_diarizer_cache_if_idle(
-                    std::time::Duration::ZERO,
-                )
-            })
-            .await;
+            let cleared = tokio::task::spawn_blocking(try_clear_pyannote_cache)
+                .await
+                .map_err(crate::commands::join_err)?;
+            if !cleared {
+                tracing::warn!(
+                    model_id,
+                    "Refusing to delete Pyannote model: diarizer session pool is still in use"
+                );
+                return Err(AppError::InvalidInput(
+                    "Cannot delete diarization model while a diarization job is still finishing"
+                        .into(),
+                ));
+            }
         }
         FileModelKind::Community1 => {
-            let _ = tokio::task::spawn_blocking(|| {
-                medical_stt_providers::diarization::evict_diarizer_cache_if_idle(
-                    std::time::Duration::ZERO,
-                );
-                medical_stt_providers::community1::clear_session_cache();
-            })
-            .await;
+            tokio::task::spawn_blocking(medical_stt_providers::community1::clear_session_cache)
+                .await
+                .map_err(crate::commands::join_err)?;
         }
     }
 
-    ensure_not_shutting_down(model_id)?;
+    ensure_not_shutting_down(model_id, &is_exit_committed)?;
 
     let exec_model_id = model_id.to_string();
     tokio::task::spawn_blocking(move || execute_prepared_file_delete(prepared, &exec_model_id))
@@ -1414,31 +1475,42 @@ pub(crate) async fn delete_local_model_with_registry(
 
 #[cfg_attr(not(test), allow(dead_code))]
 pub(crate) async fn delete_cohere_model(state: &AppState, model_id: &str) -> AppResult<()> {
-    delete_cohere_model_with_registry(state, model_download_registry(), model_id).await
+    delete_cohere_model_with_registry(
+        state,
+        model_download_registry(),
+        model_id,
+        crate::commands::restart::exit_committed,
+    )
+    .await
 }
 
-pub(crate) async fn delete_cohere_model_with_registry(
+pub(crate) async fn delete_cohere_model_with_registry<F>(
     state: &AppState,
     registry: &ModelDownloadRegistry,
     model_id: &str,
-) -> AppResult<()> {
+    is_exit_committed: F,
+) -> AppResult<()>
+where
+    F: Fn() -> bool + Sync,
+{
     validate_model_id(model_id)?;
     if !stt_models::COHERE_MODEL_IDS.contains(&model_id)
         && model_id != stt_models::COHERE_RUNTIME_ID
     {
         return Err(AppError::InvalidInput("Unknown Cohere model ID".into()));
     }
-    ensure_not_shutting_down(model_id)?;
+    ensure_not_shutting_down(model_id, &is_exit_committed)?;
 
     let _delete_slot = registry.try_acquire_delete(&state.data_dir, model_id)?;
     ensure_no_active_stt_work(state, model_id).await?;
 
     let _lifecycle = state.sharing_lifecycle.lock().await;
-    ensure_not_shutting_down(model_id)?;
+    ensure_not_shutting_down(model_id, &is_exit_committed)?;
     ensure_no_active_stt_work(state, model_id).await?;
 
+    let shutdown_check = &is_exit_committed;
     stt_models::delete_cohere(&state.data_dir, model_id, || async {
-        ensure_not_shutting_down(model_id)
+        ensure_not_shutting_down(model_id, shutdown_check)
             .map_err(|e| medical_stt_providers::SttError::ModelDownload(e.to_string()))?;
         ensure_no_active_stt_work(state, model_id)
             .await
@@ -1548,6 +1620,27 @@ fn ensure_cohere_delete_allowed(
 mod cohere_delete_tests {
     use super::*;
     use medical_core::types::settings::{AppConfig, LocalSttEngine, SttMode};
+
+    /// Test helper for non-shutdown model-deletion tests: injects `|| false`
+    /// as the shutdown predicate so parallel tests in `commands::quit` that
+    /// toggle process-global `QUITTING` never flake unrelated `models.rs` tests.
+    async fn delete_local_model_for_test(state: &AppState, model_id: &str) -> AppResult<()> {
+        delete_local_model_with_registry(state, model_download_registry(), model_id, || false).await
+    }
+
+    async fn delete_cohere_model_for_test(state: &AppState, model_id: &str) -> AppResult<()> {
+        delete_cohere_model_with_registry(state, model_download_registry(), model_id, || false)
+            .await
+    }
+
+    async fn delete_local_model_with_registry_for_test(
+        state: &AppState,
+        registry: &ModelDownloadRegistry,
+        model_id: &str,
+    ) -> AppResult<()> {
+        delete_local_model_with_registry(state, registry, model_id, || false).await
+    }
+
     #[tokio::test]
     async fn office_cohere_resources_are_protected_independently_of_own_stt_mode() {
         for mode in [SttMode::Local, SttMode::Remote] {
@@ -1577,9 +1670,9 @@ mod cohere_delete_tests {
             *state.sharing.write().await = Some(std::sync::Arc::new(
                 medical_sharing::SharingService::new(sharing.clone()).unwrap(),
             ));
-            assert!(delete_cohere_model(&state, model).await.is_err());
+            assert!(delete_cohere_model_for_test(&state, model).await.is_err());
             assert!(
-                delete_cohere_model(&state, stt_models::COHERE_RUNTIME_ID)
+                delete_cohere_model_for_test(&state, stt_models::COHERE_RUNTIME_ID)
                     .await
                     .is_err()
             );
@@ -1590,10 +1683,10 @@ mod cohere_delete_tests {
             *state.sharing.write().await = Some(std::sync::Arc::new(
                 medical_sharing::SharingService::new(switched).unwrap(),
             ));
-            delete_cohere_model(&state, model).await.unwrap();
+            delete_cohere_model_for_test(&state, model).await.unwrap();
             assert!(!path.exists());
             assert!(
-                delete_cohere_model(&state, stt_models::COHERE_RUNTIME_ID)
+                delete_cohere_model_for_test(&state, stt_models::COHERE_RUNTIME_ID)
                     .await
                     .is_err()
             );
@@ -1639,26 +1732,32 @@ mod cohere_delete_tests {
         ));
 
         assert!(
-            delete_cohere_model(&state, stt_models::COHERE_MODEL_IDS[0])
+            delete_cohere_model_for_test(&state, stt_models::COHERE_MODEL_IDS[0])
                 .await
                 .is_err()
         );
         assert!(
-            delete_cohere_model(&state, stt_models::COHERE_RUNTIME_ID)
+            delete_cohere_model_for_test(&state, stt_models::COHERE_RUNTIME_ID)
                 .await
                 .is_err()
         );
         assert!(cohere_model.join("sentinel").exists());
         // A model the server does not serve stays deletable.
-        delete_cohere_model(&state, stt_models::COHERE_MODEL_IDS[1])
+        delete_cohere_model_for_test(&state, stt_models::COHERE_MODEL_IDS[1])
             .await
             .unwrap();
         // The host's own engine keeps its model for the same reason.
-        assert!(delete_local_model(&state, "large-v3-turbo").await.is_err());
+        assert!(
+            delete_local_model_for_test(&state, "large-v3-turbo")
+                .await
+                .is_err()
+        );
         assert!(whisper_model.exists());
         // Sharing stopped: nothing is served, so the model is the host's to delete.
         *state.sharing.write().await = None;
-        delete_local_model(&state, "large-v3-turbo").await.unwrap();
+        delete_local_model_for_test(&state, "large-v3-turbo")
+            .await
+            .unwrap();
         assert!(!whisper_model.exists());
     }
 
@@ -1694,12 +1793,16 @@ mod cohere_delete_tests {
             medical_sharing::SharingService::new(sharing).unwrap(),
         ));
 
-        assert!(delete_local_model(&state, "large-v3-turbo").await.is_err());
+        assert!(
+            delete_local_model_for_test(&state, "large-v3-turbo")
+                .await
+                .is_err()
+        );
         assert!(whisper_model.exists());
         // A Whisper model the server does not serve stays deletable.
         let other_model = whisper_model.with_file_name("ggml-base.bin");
         std::fs::write(&other_model, b"synthetic").unwrap();
-        delete_local_model(&state, "base").await.unwrap();
+        delete_local_model_for_test(&state, "base").await.unwrap();
         assert!(!other_model.exists());
         assert!(whisper_model.exists());
     }
@@ -1748,7 +1851,7 @@ mod cohere_delete_tests {
 
             // A sharing start holds the lifecycle lock with the slot still empty.
             let starting = state.sharing_lifecycle.lock().await;
-            let deletion = delete_local_model(&state, "large-v3-turbo");
+            let deletion = delete_local_model_for_test(&state, "large-v3-turbo");
             tokio::pin!(deletion);
             tokio::select! {
                 outcome = &mut deletion => {
@@ -1955,11 +2058,11 @@ mod cohere_delete_tests {
         std::fs::write(&path, b"synthetic").unwrap();
         assert!(path.exists());
 
-        delete_local_model(&state, entry.id).await.unwrap();
+        delete_local_model_for_test(&state, entry.id).await.unwrap();
         assert!(!path.exists(), "community-1 model file must be deleted");
 
         // Deleting a missing community-1 file returns an error (not silent Ok).
-        assert!(delete_local_model(&state, entry.id).await.is_err());
+        assert!(delete_local_model_for_test(&state, entry.id).await.is_err());
     }
 
     #[tokio::test]
@@ -2100,7 +2203,7 @@ mod cohere_delete_tests {
             "unknown-model-id",
             "ggml-base.bin",
         ] {
-            let err = delete_local_model(&state, bad_id)
+            let err = delete_local_model_for_test(&state, bad_id)
                 .await
                 .expect_err(&format!("expected invalid model_id {bad_id:?} to fail"));
             assert!(
@@ -2111,7 +2214,7 @@ mod cohere_delete_tests {
 
         // Direct `delete_cohere_model` also rejects non-Cohere and traversal IDs.
         for bad_cohere in ["", "../cohere", "cohere/2.0", "base", "unknown"] {
-            let err = delete_cohere_model(&state, bad_cohere)
+            let err = delete_cohere_model_for_test(&state, bad_cohere)
                 .await
                 .expect_err(&format!(
                     "expected invalid cohere id {bad_cohere:?} to fail"
@@ -2129,68 +2232,81 @@ mod cohere_delete_tests {
         );
     }
 
-    #[test]
-    fn delete_local_model_rejects_when_exit_committed() {
-        let _serial = medical_security::keychain::serial_test_lock();
-        struct ClearQuittingGuard;
-        impl Drop for ClearQuittingGuard {
-            fn drop(&mut self) {
-                crate::commands::restart::clear_quitting();
+    #[tokio::test]
+    async fn delete_local_model_rejects_when_exit_committed() {
+        use std::sync::atomic::{AtomicBool, Ordering};
+
+        let dir = tempfile::tempdir().unwrap();
+        let (mut state, _) =
+            crate::commands::generation::test_helpers::build_test_state_with_recording(
+                AppConfig::default(),
+                "synthetic",
+            )
+            .await;
+        state.data_dir = dir.path().to_owned();
+
+        let whisper_path = stt_models::whisper_model_path(dir.path(), "ggml-base.bin");
+        std::fs::create_dir_all(whisper_path.parent().unwrap()).unwrap();
+        std::fs::write(&whisper_path, b"synthetic").unwrap();
+
+        let cohere_id = stt_models::COHERE_MODEL_IDS[0];
+        let cohere_path = stt_models::cohere_model_path(dir.path(), cohere_id).unwrap();
+        std::fs::create_dir_all(&cohere_path).unwrap();
+        std::fs::write(cohere_path.join("sentinel"), b"synthetic").unwrap();
+
+        let registry = ModelDownloadRegistry::default();
+        let shutting_down = Arc::new(AtomicBool::new(true));
+        let predicate = || shutting_down.load(Ordering::SeqCst);
+
+        let err_whisper = delete_local_model_with_registry(&state, &registry, "base", predicate)
+            .await
+            .expect_err("whisper delete must be refused during shutdown");
+        assert!(
+            matches!(err_whisper, AppError::InvalidInput(_)),
+            "expected InvalidInput, got {err_whisper:?}"
+        );
+        assert!(whisper_path.exists());
+
+        let err_cohere = delete_local_model_with_registry(&state, &registry, cohere_id, predicate)
+            .await
+            .expect_err("cohere delete must be refused during shutdown");
+        assert!(
+            matches!(err_cohere, AppError::InvalidInput(_)),
+            "expected InvalidInput, got {err_cohere:?}"
+        );
+        assert!(cohere_path.join("sentinel").exists());
+
+        // TOCTOU re-check: shutdown flips to true while waiting on `sharing_lifecycle`.
+        shutting_down.store(false, Ordering::SeqCst);
+        {
+            let lifecycle_guard = state.sharing_lifecycle.lock().await;
+            let deletion = delete_local_model_with_registry(&state, &registry, "base", predicate);
+            tokio::pin!(deletion);
+            tokio::select! {
+                outcome = &mut deletion => {
+                    panic!("deletion ran while sharing_lifecycle was held: {outcome:?}");
+                }
+                _ = tokio::time::sleep(std::time::Duration::from_millis(50)) => {}
             }
-        }
-        let _quitting_guard = ClearQuittingGuard;
-
-        let rt = tokio::runtime::Builder::new_current_thread()
-            .enable_all()
-            .build()
-            .expect("tokio runtime");
-        rt.block_on(async {
-            let dir = tempfile::tempdir().unwrap();
-            let (mut state, _) =
-                crate::commands::generation::test_helpers::build_test_state_with_recording(
-                    AppConfig::default(),
-                    "synthetic",
-                )
-                .await;
-            state.data_dir = dir.path().to_owned();
-
-            let whisper_path = stt_models::whisper_model_path(dir.path(), "ggml-base.bin");
-            std::fs::create_dir_all(whisper_path.parent().unwrap()).unwrap();
-            std::fs::write(&whisper_path, b"synthetic").unwrap();
-
-            let cohere_id = stt_models::COHERE_MODEL_IDS[0];
-            let cohere_path = stt_models::cohere_model_path(dir.path(), cohere_id).unwrap();
-            std::fs::create_dir_all(&cohere_path).unwrap();
-            std::fs::write(cohere_path.join("sentinel"), b"synthetic").unwrap();
-
-            crate::commands::restart::mark_quitting();
-            assert!(crate::commands::restart::exit_committed());
-
-            let err_whisper = delete_local_model(&state, "base")
+            shutting_down.store(true, Ordering::SeqCst);
+            drop(lifecycle_guard);
+            let err_toctou = deletion
                 .await
-                .expect_err("whisper delete must be refused during shutdown");
-            assert!(
-                matches!(err_whisper, AppError::InvalidInput(_)),
-                "expected InvalidInput, got {err_whisper:?}"
-            );
+                .expect_err("shutdown flip during lifecycle wait must abort deletion");
+            assert!(matches!(err_toctou, AppError::InvalidInput(_)));
             assert!(whisper_path.exists());
+        }
 
-            let err_cohere = delete_local_model(&state, cohere_id)
-                .await
-                .expect_err("cohere delete must be refused during shutdown");
-            assert!(
-                matches!(err_cohere, AppError::InvalidInput(_)),
-                "expected InvalidInput, got {err_cohere:?}"
-            );
-            assert!(cohere_path.join("sentinel").exists());
-
-            // Once a refused quit clears QUITTING, deletion works again.
-            crate::commands::restart::clear_quitting();
-            delete_local_model(&state, "base").await.unwrap();
-            assert!(!whisper_path.exists());
-            delete_local_model(&state, cohere_id).await.unwrap();
-            assert!(!cohere_path.exists());
-        });
+        // Once shutdown clears (e.g. a refused quit), deletion works again.
+        shutting_down.store(false, Ordering::SeqCst);
+        delete_local_model_with_registry(&state, &registry, "base", predicate)
+            .await
+            .unwrap();
+        assert!(!whisper_path.exists());
+        delete_local_model_with_registry(&state, &registry, cohere_id, predicate)
+            .await
+            .unwrap();
+        assert!(!cohere_path.exists());
     }
 
     #[tokio::test]
@@ -2221,7 +2337,7 @@ mod cohere_delete_tests {
         // 1. Active medical recording / live capture (`recording_active == true`).
         *state.recording_active.lock().await = true;
         for id in ["base", c1_entry.id, cohere_id] {
-            let err = delete_local_model(&state, id)
+            let err = delete_local_model_for_test(&state, id)
                 .await
                 .expect_err("must reject delete while recording_active");
             assert!(matches!(err, AppError::InvalidInput(_)), "got {err:?}");
@@ -2235,7 +2351,7 @@ mod cohere_delete_tests {
             .unwrap()
             .insert("rec-1".into(), CancellationToken::new());
         for id in ["base", c1_entry.id, cohere_id] {
-            let err = delete_local_model(&state, id)
+            let err = delete_local_model_for_test(&state, id)
                 .await
                 .expect_err("must reject delete while pipeline/transcription is active");
             assert!(matches!(err, AppError::InvalidInput(_)), "got {err:?}");
@@ -2248,7 +2364,7 @@ mod cohere_delete_tests {
             tr.in_flight.store(1, std::sync::atomic::Ordering::SeqCst);
         }
         for id in ["base", cohere_id] {
-            let err = delete_local_model(&state, id)
+            let err = delete_local_model_for_test(&state, id)
                 .await
                 .expect_err("must reject delete while translation utterance is in flight");
             assert!(matches!(err, AppError::InvalidInput(_)), "got {err:?}");
@@ -2268,7 +2384,7 @@ mod cohere_delete_tests {
                 mic_stopping: false,
             };
         }
-        let err = delete_local_model(&state, "base")
+        let err = delete_local_model_for_test(&state, "base")
             .await
             .expect_err("must reject delete while translation capture is Processing");
         assert!(matches!(err, AppError::InvalidInput(_)), "got {err:?}");
@@ -2292,9 +2408,13 @@ mod cohere_delete_tests {
         assert!(c1_path.exists());
         assert!(cohere_path.join("sentinel").exists());
 
-        delete_local_model(&state, "base").await.unwrap();
-        delete_local_model(&state, c1_entry.id).await.unwrap();
-        delete_local_model(&state, cohere_id).await.unwrap();
+        delete_local_model_for_test(&state, "base").await.unwrap();
+        delete_local_model_for_test(&state, c1_entry.id)
+            .await
+            .unwrap();
+        delete_local_model_for_test(&state, cohere_id)
+            .await
+            .unwrap();
         assert!(!whisper_path.exists());
         assert!(!c1_path.exists());
         assert!(!cohere_path.exists());
@@ -2324,7 +2444,7 @@ mod cohere_delete_tests {
 
         // Active download blocks delete (both untagged and dir-scoped).
         let dl_whisper = registry.try_acquire("base").expect("acquire whisper dl");
-        let err = delete_local_model_with_registry(&state, &registry, "base")
+        let err = delete_local_model_with_registry_for_test(&state, &registry, "base")
             .await
             .expect_err("delete must fail while model is downloading");
         assert!(matches!(err, AppError::InvalidInput(_)), "got {err:?}");
@@ -2334,7 +2454,7 @@ mod cohere_delete_tests {
         let dl_cohere = registry
             .try_acquire_in_dir(&state.data_dir, cohere_id)
             .expect("acquire cohere dl");
-        let err = delete_local_model_with_registry(&state, &registry, cohere_id)
+        let err = delete_local_model_with_registry_for_test(&state, &registry, cohere_id)
             .await
             .expect_err("cohere delete must fail while cohere model is downloading");
         assert!(matches!(err, AppError::InvalidInput(_)), "got {err:?}");
@@ -2347,7 +2467,7 @@ mod cohere_delete_tests {
             .expect("acquire delete slot");
         assert!(
             matches!(
-                delete_local_model_with_registry(&state, &registry, "base").await,
+                delete_local_model_with_registry_for_test(&state, &registry, "base").await,
                 Err(AppError::InvalidInput(_))
             ),
             "concurrent delete for same model_id must fail"
@@ -2369,7 +2489,7 @@ mod cohere_delete_tests {
         drop(del_guard);
 
         // Once the slot is released, deletion succeeds.
-        delete_local_model_with_registry(&state, &registry, "base")
+        delete_local_model_with_registry_for_test(&state, &registry, "base")
             .await
             .unwrap();
         assert!(!whisper_path.exists());
@@ -2407,7 +2527,7 @@ mod cohere_delete_tests {
             std::fs::write(p, b"synthetic").unwrap();
         }
 
-        delete_local_model(&state, "base").await.unwrap();
+        delete_local_model_for_test(&state, "base").await.unwrap();
 
         assert!(!base.exists());
         assert!(!base_part.exists());
@@ -2440,13 +2560,13 @@ mod cohere_delete_tests {
         std::fs::create_dir_all(seg_path.parent().unwrap()).unwrap();
         std::fs::write(&seg_path, b"synthetic").unwrap();
 
-        delete_local_model(&state, "pyannote-segmentation")
+        delete_local_model_for_test(&state, "pyannote-segmentation")
             .await
             .unwrap();
         assert!(!seg_path.exists());
 
         // Second delete on missing file returns Err without leaking raw filesystem paths.
-        let err = delete_local_model(&state, "pyannote-segmentation")
+        let err = delete_local_model_for_test(&state, "pyannote-segmentation")
             .await
             .expect_err("missing pyannote file must return Err");
         let dir_str = dir.path().to_string_lossy();
@@ -2457,7 +2577,7 @@ mod cohere_delete_tests {
 
         // Non-file artifact (directory placed at model file path) is rejected cleanly.
         std::fs::create_dir_all(&seg_path).unwrap();
-        let err_dir = delete_local_model(&state, "pyannote-segmentation")
+        let err_dir = delete_local_model_for_test(&state, "pyannote-segmentation")
             .await
             .expect_err("directory at file artifact path must be rejected");
         assert!(
@@ -2469,6 +2589,70 @@ mod cohere_delete_tests {
             !err_dir.to_string().contains(dir_str.as_ref()),
             "error message must never leak raw data_dir path: {err_dir}"
         );
+    }
+
+    #[tokio::test]
+    async fn delete_local_model_rejects_pyannote_when_diarizer_pool_busy() {
+        let dir = tempfile::tempdir().unwrap();
+        let (mut state, _) =
+            crate::commands::generation::test_helpers::build_test_state_with_recording(
+                AppConfig::default(),
+                "synthetic",
+            )
+            .await;
+        state.data_dir = dir.path().to_owned();
+
+        let seg_path = stt_models::pyannote_model_path(dir.path(), "segmentation-3.0.onnx");
+        let seg_part = seg_path.with_file_name("segmentation-3.0.onnx.part");
+        std::fs::create_dir_all(seg_path.parent().unwrap()).unwrap();
+        std::fs::write(&seg_path, b"synthetic").unwrap();
+        std::fs::write(&seg_part, b"partial").unwrap();
+
+        let registry = ModelDownloadRegistry::default();
+        let err = delete_local_model_inner(
+            &state,
+            &registry,
+            "pyannote-segmentation",
+            || false,
+            || false,
+        )
+        .await
+        .expect_err("busy diarizer session pool must block pyannote deletion");
+        assert!(
+            matches!(err, AppError::InvalidInput(_)),
+            "expected InvalidInput when diarizer pool is busy, got {err:?}"
+        );
+        assert!(seg_path.exists(), "pyannote model must survive when busy");
+        assert!(seg_part.exists(), "pyannote sidecar must survive when busy");
+
+        // Once the diarizer pool is idle and clears, deletion succeeds.
+        delete_local_model_inner(
+            &state,
+            &registry,
+            "pyannote-segmentation",
+            || false,
+            || true,
+        )
+        .await
+        .unwrap();
+        assert!(!seg_path.exists());
+        assert!(!seg_part.exists());
+    }
+
+    #[test]
+    fn windows_reparse_point_attribute_detection() {
+        const FILE_ATTRIBUTE_DIRECTORY: u32 = 0x0010;
+        const FILE_ATTRIBUTE_ARCHIVE: u32 = 0x0020;
+
+        assert!(windows_attrs_is_reparse_point(
+            WIN_FILE_ATTRIBUTE_REPARSE_POINT
+        ));
+        assert!(windows_attrs_is_reparse_point(
+            FILE_ATTRIBUTE_DIRECTORY | WIN_FILE_ATTRIBUTE_REPARSE_POINT
+        ));
+        assert!(!windows_attrs_is_reparse_point(0));
+        assert!(!windows_attrs_is_reparse_point(FILE_ATTRIBUTE_DIRECTORY));
+        assert!(!windows_attrs_is_reparse_point(FILE_ATTRIBUTE_ARCHIVE));
     }
 
     #[cfg(unix)]
@@ -2498,7 +2682,7 @@ mod cohere_delete_tests {
             std::fs::create_dir_all(target.parent().unwrap()).unwrap();
             symlink(&outside_file, &target).unwrap();
 
-            let err = delete_local_model(&state, "base")
+            let err = delete_local_model_for_test(&state, "base")
                 .await
                 .expect_err("symlinked model file must be rejected");
             assert!(matches!(err, AppError::InvalidInput(_)), "got {err:?}");
@@ -2526,7 +2710,7 @@ mod cohere_delete_tests {
             std::fs::create_dir_all(target.parent().unwrap()).unwrap();
             symlink(outside.path().join("missing-target"), &target).unwrap();
 
-            let err = delete_local_model(&state, "base")
+            let err = delete_local_model_for_test(&state, "base")
                 .await
                 .expect_err("dangling symlink must be rejected");
             assert!(matches!(err, AppError::InvalidInput(_)), "got {err:?}");
@@ -2546,7 +2730,7 @@ mod cohere_delete_tests {
             std::fs::create_dir_all(stt_models::models_dir(dir.path())).unwrap();
             symlink(&outside_dir, stt_models::whisper_dir(dir.path())).unwrap();
 
-            let err = delete_local_model(&state, "base")
+            let err = delete_local_model_for_test(&state, "base")
                 .await
                 .expect_err("symlinked whisper subdir must be rejected");
             assert!(matches!(err, AppError::InvalidInput(_)), "got {err:?}");
@@ -2569,7 +2753,7 @@ mod cohere_delete_tests {
             std::fs::write(&outside_model_file, b"do not delete").unwrap();
             symlink(&outside_models, stt_models::models_dir(dir.path())).unwrap();
 
-            let err = delete_local_model(&state, "base")
+            let err = delete_local_model_for_test(&state, "base")
                 .await
                 .expect_err("symlinked models_dir must be rejected");
             assert!(matches!(err, AppError::InvalidInput(_)), "got {err:?}");
@@ -2593,7 +2777,7 @@ mod cohere_delete_tests {
             let part = target.with_file_name("ggml-base.bin.part");
             symlink(&outside_file, &part).unwrap();
 
-            let err = delete_local_model(&state, "base")
+            let err = delete_local_model_for_test(&state, "base")
                 .await
                 .expect_err("symlinked .part sidecar must be rejected");
             assert!(matches!(err, AppError::InvalidInput(_)), "got {err:?}");
@@ -2617,7 +2801,9 @@ mod cohere_delete_tests {
             symlink(&outside_dir, &cohere_path).unwrap();
 
             assert!(
-                delete_local_model(&state, cohere_id).await.is_err(),
+                delete_local_model_for_test(&state, cohere_id)
+                    .await
+                    .is_err(),
                 "symlinked cohere model dir must be rejected"
             );
             assert!(outside_dir_sentinel.exists());
@@ -2639,7 +2825,9 @@ mod cohere_delete_tests {
             symlink(&outside_file, cohere_path.join("escaped.link")).unwrap();
 
             assert!(
-                delete_local_model(&state, cohere_id).await.is_err(),
+                delete_local_model_for_test(&state, cohere_id)
+                    .await
+                    .is_err(),
                 "cohere dir containing nested symlink must be rejected"
             );
             assert!(outside_file.exists());
@@ -2661,7 +2849,7 @@ mod cohere_delete_tests {
             symlink(&outside_dir, &runtime_dir).unwrap();
 
             assert!(
-                delete_local_model(&state, stt_models::COHERE_RUNTIME_ID)
+                delete_local_model_for_test(&state, stt_models::COHERE_RUNTIME_ID)
                     .await
                     .is_err(),
                 "symlinked cohere runtime dir must be rejected"
@@ -2709,7 +2897,9 @@ mod cohere_delete_tests {
         ));
 
         assert!(
-            delete_local_model(&state, "large-v3-turbo").await.is_err(),
+            delete_local_model_for_test(&state, "large-v3-turbo")
+                .await
+                .is_err(),
             "canonical path match must still protect Office Sharing's whisper model"
         );
         assert!(whisper_model.exists());
