@@ -276,6 +276,25 @@ fn sanitize_xml_text(input: &str) -> String {
     out
 }
 
+/// Sanitize and normalize a FHIR R4 `code` primitive (`[^\s]+(\s[^\s]+)*`,
+/// single ASCII spaces only, no XML 1.0 illegal control characters).
+///
+/// Strips XML 1.0 control characters via [`sanitize_xml_text`], collapses any
+/// internal whitespace runs (`\t`, `\n`, consecutive spaces, Unicode
+/// whitespace) to a single ASCII space, trims leading/trailing whitespace, and
+/// returns `None` if nothing remains.
+fn normalize_fhir_code(raw: &str) -> Option<String> {
+    let clean = sanitize_xml_text(raw);
+    let mut normalized = String::with_capacity(clean.len());
+    for token in clean.split_whitespace() {
+        if !normalized.is_empty() {
+            normalized.push(' ');
+        }
+        normalized.push_str(token);
+    }
+    (!normalized.is_empty()).then_some(normalized)
+}
+
 /// Escape XML special characters (`&`, `<`, `>`, `"`, `'`) for XHTML content.
 fn escape_xhtml(input: &str) -> String {
     let clean = sanitize_xml_text(input);
@@ -394,10 +413,18 @@ fn match_soap_heading(line: &str) -> Option<(&'static str, &'static str, &'stati
     if trimmed.is_empty() {
         return None;
     }
-    // Strip leading markdown heading / bold / bullet markers.
-    let stripped = trimmed
-        .trim_start_matches(['#', '*', '_', '-', ' '])
-        .trim_end_matches(['*', '_']);
+    // Markdown list items (`- `, `* `, `+ `, or tab-separated) are content
+    // bullets (e.g. `- P: 72 bpm` for pulse), never top-level SOAP headings.
+    if trimmed
+        .strip_prefix(['-', '*', '+'])
+        .is_some_and(|rest| rest.starts_with([' ', '\t']))
+    {
+        return None;
+    }
+    // Strip leading markdown heading / emphasis markers (`#`, `*`, `_`).
+    // Do not strip trailing `*`/`_` here so inline same-line content keeps
+    // closing emphasis markers (e.g. `S: Patient reports **severe chest pain**`).
+    let stripped = trimmed.trim_start_matches(['#', '*', '_', ' ']);
 
     // Check colon-delimited prefix (`S: ...`, `Subjective: ...`, `**Subjective:** ...`).
     if let Some(colon_idx) = stripped.find(':') {
@@ -405,8 +432,10 @@ fn match_soap_heading(line: &str) -> Option<(&'static str, &'static str, &'stati
             .trim()
             .trim_matches(['*', '_'])
             .to_ascii_lowercase();
+        // Strip closing emphasis immediately after `:` (e.g. `**S:** ...`) before
+        // trimming whitespace so leading emphasis on same-line content
+        // (e.g. `S: **Severe chest pain**`) is preserved intact.
         let rest = stripped[colon_idx + 1..]
-            .trim()
             .trim_start_matches(['*', '_'])
             .trim();
         let matched = match label.as_str() {
@@ -424,8 +453,11 @@ fn match_soap_heading(line: &str) -> Option<(&'static str, &'static str, &'stati
         }
     }
 
-    // Also match standalone section heading lines (e.g. `## Subjective`).
-    let standalone = stripped.trim().to_ascii_lowercase();
+    // Also match standalone section heading lines (e.g. `## Subjective`, `**Subjective**`).
+    let standalone = stripped
+        .trim_end_matches(['#', '*', '_', ' '])
+        .trim()
+        .to_ascii_lowercase();
     match standalone.as_str() {
         "subjective" => Some(("Subjective", "61150-9", "Subjective Narrative", "")),
         "objective" => Some(("Objective", "61149-1", "Objective Narrative", "")),
@@ -659,6 +691,9 @@ impl FhirExporter {
         let mut encounter_diagnoses: Vec<Value> = Vec::with_capacity(codes.len());
 
         for code in &codes {
+            let Some(clean_code) = normalize_fhir_code(&code.code) else {
+                continue;
+            };
             let condition_id = Uuid::new_v4().to_string();
             let condition_urn = urn_uuid(&condition_id);
             let system = match code.kind.as_str() {
@@ -668,7 +703,7 @@ impl FhirExporter {
             };
             let mut coding = json!({
                 "system": system,
-                "code": code.code,
+                "code": clean_code,
             });
             let clean_desc = code
                 .description
@@ -682,9 +717,9 @@ impl FhirExporter {
             let mut cond_code = json!({ "coding": [coding] });
             if let Some(desc) = &clean_desc {
                 cond_code["text"] = json!(desc);
-                diagnosis_labels.push(format!("{} — {}", code.code, desc));
+                diagnosis_labels.push(format!("{clean_code} — {desc}"));
             } else {
-                diagnosis_labels.push(code.code.clone());
+                diagnosis_labels.push(clean_code);
             }
 
             diagnosis_entries.push(BundleEntry {
@@ -1340,6 +1375,33 @@ mod tests {
         );
     }
 
+    /// Assert a FHIR R4 `code` primitive conforms to `[^\s]+(\s[^\s]+)*`
+    /// (single ASCII spaces only, no XML 1.0 illegal control characters).
+    fn assert_valid_fhir_code(code: &str, ctx: &str) {
+        assert!(!code.is_empty(), "empty FHIR code in {ctx}");
+        assert_eq!(
+            code.trim(),
+            code,
+            "FHIR code has leading/trailing whitespace in {ctx}: {code:?}"
+        );
+        assert!(
+            !code.contains("  "),
+            "FHIR code has consecutive spaces in {ctx}: {code:?}"
+        );
+        for ch in code.chars() {
+            assert!(
+                !matches!(ch, '\u{0000}'..='\u{001F}' | '\u{FFFE}' | '\u{FFFF}'),
+                "FHIR code contains XML control char {ch:?} in {ctx}: {code:?}"
+            );
+            if ch.is_whitespace() {
+                assert_eq!(
+                    ch, ' ',
+                    "FHIR code contains non-space whitespace {ch:?} in {ctx}: {code:?}"
+                );
+            }
+        }
+    }
+
     /// Assert a FHIR R4 `instant` parses as RFC 3339 with explicit timezone.
     fn assert_valid_fhir_instant(ts: &str, ctx: &str) {
         let parsed = chrono::DateTime::parse_from_rfc3339(ts);
@@ -1593,6 +1655,16 @@ mod tests {
                         res["category"][0]["coding"][0]["system"],
                         SYSTEM_CONDITION_CATEGORY
                     );
+                    if let Some(codings) = res["code"]["coding"].as_array() {
+                        for (ci, coding) in codings.iter().enumerate() {
+                            if let Some(code_str) = coding["code"].as_str() {
+                                assert_valid_fhir_code(
+                                    code_str,
+                                    &format!("Condition.code.coding[{ci}].code"),
+                                );
+                            }
+                        }
+                    }
                     assert!(res["subject"]["reference"].is_string());
                 }
                 "AllergyIntolerance" => {
@@ -2294,5 +2366,299 @@ mod tests {
                 .iter()
                 .all(|e| e.full_url.starts_with("urn:uuid:"))
         );
+    }
+
+    /// Regression (#137.1): Markdown list bullets (`- `, `* `, `+ `, or
+    /// tab-separated) starting with `P:`, `S:`, `O:`, `A:` (e.g. vitals such as
+    /// `- P: 72 bpm` for pulse) must stay inside their parent section and never
+    /// be misparsed as top-level SOAP headings.
+    #[test]
+    fn soap_parser_does_not_misparse_bulleted_vitals_as_headings() {
+        // Direct match_soap_heading checks: list bullets return None, emphasis headings match.
+        for bullet in [
+            "- P: 72 bpm",
+            "* P: 72 bpm",
+            "+ P: 72 bpm",
+            "-\tP: 72 bpm",
+            "*\tP: 72 bpm",
+            "+\tP: 72 bpm",
+            "  - P: 72 bpm",
+            "- S: none",
+            "* O: clear",
+            "+ A: stable",
+            "- Plan",
+            "* Objective",
+            "-P: 72 bpm",
+        ] {
+            assert_eq!(
+                match_soap_heading(bullet),
+                None,
+                "list bullet must not match as SOAP heading: {bullet:?}"
+            );
+        }
+
+        // Genuine emphasis headings must still match.
+        assert_eq!(
+            match_soap_heading("*S:* Mild cough"),
+            Some((
+                "Subjective",
+                "61150-9",
+                "Subjective Narrative",
+                "Mild cough"
+            ))
+        );
+        assert_eq!(
+            match_soap_heading("**S:** Mild cough"),
+            Some((
+                "Subjective",
+                "61150-9",
+                "Subjective Narrative",
+                "Mild cough"
+            ))
+        );
+        assert_eq!(
+            match_soap_heading("__Plan:__ Rest"),
+            Some(("Plan", "18776-5", "Plan of care note", "Rest"))
+        );
+        assert_eq!(
+            match_soap_heading("**Objective**"),
+            Some(("Objective", "61149-1", "Objective Narrative", ""))
+        );
+
+        // 1. Mid-Objective `- P: 72 bpm` keeps vitals inside Objective and emits one Plan.
+        let note_mid_dash =
+            "Objective:\n- BP: 120/80\n- P: 72 bpm\n- RR: 16\nAssessment:\nHealthy.\nPlan:\nRest.";
+        let sections = parse_soap_sections(note_mid_dash);
+        let titles: Vec<&str> = sections.iter().map(|s| s.title).collect();
+        assert_eq!(titles, vec!["Objective", "Assessment", "Plan"]);
+        assert_eq!(sections[0].body, "- BP: 120/80\n- P: 72 bpm\n- RR: 16");
+        assert_eq!(sections[1].body, "Healthy.");
+        assert_eq!(sections[2].body, "Rest.");
+
+        // 2. First-line-under-Objective `- P: 72 bpm` must not drop Objective.
+        let note_first_dash = "Objective:\n- P: 72 bpm\n- BP: 120/80\nAssessment:\nHealthy.";
+        let sections_first = parse_soap_sections(note_first_dash);
+        let titles_first: Vec<&str> = sections_first.iter().map(|s| s.title).collect();
+        assert_eq!(titles_first, vec!["Objective", "Assessment"]);
+        assert_eq!(sections_first[0].body, "- P: 72 bpm\n- BP: 120/80");
+
+        // 3. First-line-under-Objective `* P: 72 bpm` must stay in Objective.
+        let note_first_star = "Objective:\n* P: 72 bpm\nAssessment:\nHealthy.";
+        let sections_star = parse_soap_sections(note_first_star);
+        let titles_star: Vec<&str> = sections_star.iter().map(|s| s.title).collect();
+        assert_eq!(titles_star, vec!["Objective", "Assessment"]);
+        assert_eq!(sections_star[0].body, "* P: 72 bpm");
+
+        // 4. Mid-Objective `* P: 72 bpm` stays in Objective.
+        let note_mid_star =
+            "Objective:\n* BP: 120/80\n* P: 72 bpm\n* RR: 16\nAssessment:\nHealthy.\nPlan:\nRest.";
+        let sections_mid_star = parse_soap_sections(note_mid_star);
+        let titles_mid_star: Vec<&str> = sections_mid_star.iter().map(|s| s.title).collect();
+        assert_eq!(titles_mid_star, vec!["Objective", "Assessment", "Plan"]);
+        assert_eq!(
+            sections_mid_star[0].body,
+            "* BP: 120/80\n* P: 72 bpm\n* RR: 16"
+        );
+
+        // End-to-end Bundle verification.
+        let mut rec = Recording::new("vitals.wav", PathBuf::from("/tmp/vitals.wav"));
+        rec.soap_note = Some(note_mid_dash.to_string());
+        let bytes =
+            FhirExporter::export_bundle(&rec, PatientInfo::default(), PractitionerInfo::default())
+                .expect("export ok");
+        let root = assert_valid_fhir_r4_document_bundle(&bytes);
+        let comp_sections = root["entry"][0]["resource"]["section"]
+            .as_array()
+            .expect("sections");
+        let comp_titles: Vec<&str> = comp_sections
+            .iter()
+            .filter_map(|s| s["title"].as_str())
+            .collect();
+        assert_eq!(comp_titles, vec!["Objective", "Assessment", "Plan"]);
+        let obj_div = comp_sections[0]["text"]["div"].as_str().unwrap();
+        assert!(obj_div.contains("<p>- P: 72 bpm</p>"));
+        assert!(obj_div.contains("<p>- RR: 16</p>"));
+    }
+
+    /// Regression (#137.2): Inline same-line SOAP content ending with markdown
+    /// emphasis markers (`**...**`, `*...*`, `_..._`) must preserve its closing
+    /// markers intact.
+    #[test]
+    fn soap_heading_preserves_inline_same_line_emphasis_markers() {
+        assert_eq!(
+            match_soap_heading("S: Patient reports **severe chest pain**"),
+            Some((
+                "Subjective",
+                "61150-9",
+                "Subjective Narrative",
+                "Patient reports **severe chest pain**"
+            ))
+        );
+        assert_eq!(
+            match_soap_heading("P: Follow up *PRN*"),
+            Some(("Plan", "18776-5", "Plan of care note", "Follow up *PRN*"))
+        );
+        assert_eq!(
+            match_soap_heading("**S:** **Severe chest pain**"),
+            Some((
+                "Subjective",
+                "61150-9",
+                "Subjective Narrative",
+                "**Severe chest pain**"
+            ))
+        );
+        assert_eq!(
+            match_soap_heading("S: **Severe chest pain**"),
+            Some((
+                "Subjective",
+                "61150-9",
+                "Subjective Narrative",
+                "**Severe chest pain**"
+            ))
+        );
+        assert_eq!(
+            match_soap_heading("*O:* _Clear_ lungs _bilaterally_"),
+            Some((
+                "Objective",
+                "61149-1",
+                "Objective Narrative",
+                "_Clear_ lungs _bilaterally_"
+            ))
+        );
+
+        let mut rec = Recording::new("emph.wav", PathBuf::from("/tmp/emph.wav"));
+        rec.soap_note = Some(
+            "S: Patient reports **severe chest pain**\n\
+             **O:** _Clear_ lungs *bilaterally*\n\
+             P: Follow up *PRN*"
+                .to_string(),
+        );
+        let bytes =
+            FhirExporter::export_bundle(&rec, PatientInfo::default(), PractitionerInfo::default())
+                .expect("export ok");
+        let root = assert_valid_fhir_r4_document_bundle(&bytes);
+        let sections = root["entry"][0]["resource"]["section"]
+            .as_array()
+            .expect("sections");
+        assert!(
+            sections[0]["text"]["div"]
+                .as_str()
+                .unwrap()
+                .contains("Patient reports **severe chest pain**")
+        );
+        assert!(
+            sections[1]["text"]["div"]
+                .as_str()
+                .unwrap()
+                .contains("_Clear_ lungs *bilaterally*")
+        );
+        assert!(
+            sections[2]["text"]["div"]
+                .as_str()
+                .unwrap()
+                .contains("Follow up *PRN*")
+        );
+    }
+
+    /// Regression (#137.3): `Condition.code.coding[0].code` must strip XML 1.0
+    /// control characters, normalize internal whitespace per FHIR R4 `code`
+    /// (`[^\s]+(\s[^\s]+)*`), and skip entries that become empty.
+    #[test]
+    fn condition_icd_codes_sanitize_control_chars_and_normalize_whitespace() {
+        assert_eq!(normalize_fhir_code("784.0").as_deref(), Some("784.0"));
+        assert_eq!(
+            normalize_fhir_code("784.0\tfoo").as_deref(),
+            Some("784.0 foo")
+        );
+        assert_eq!(
+            normalize_fhir_code("  I10\r\n   bar\t\tbaz  ").as_deref(),
+            Some("I10 bar baz")
+        );
+        assert_eq!(
+            normalize_fhir_code("784\u{0000}.0\u{0007}").as_deref(),
+            Some("784.0")
+        );
+        assert_eq!(normalize_fhir_code("\u{0007}"), None);
+        assert_eq!(normalize_fhir_code(" \u{0000}\t\n\u{FFFE} "), None);
+
+        let mut rec = make_recording();
+        rec.metadata = json!({
+            "icd_codes": [
+                { "code": "784.0\tfoo", "kind": "icd9" },
+                { "code": "\u{0007}", "description": "Control-only", "kind": "icd9" },
+                { "code": "  I10\n  bar  ", "description": "HTN\u{0000}", "kind": "icd10" },
+                { "code": "\u{0000}\t ", "kind": "icd11" }
+            ]
+        });
+
+        let bytes =
+            FhirExporter::export_bundle(&rec, PatientInfo::default(), PractitionerInfo::default())
+                .expect("export ok");
+        let root = assert_valid_fhir_r4_document_bundle(&bytes);
+
+        let conditions: Vec<&Value> = root["entry"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|e| &e["resource"])
+            .filter(|r| r["resourceType"] == "Condition")
+            .collect();
+        assert_eq!(
+            conditions.len(),
+            2,
+            "control-char-only icd_codes entries must be skipped"
+        );
+        assert_eq!(conditions[0]["code"]["coding"][0]["code"], "784.0 foo");
+        assert_eq!(conditions[1]["code"]["coding"][0]["code"], "I10 bar");
+        assert_eq!(conditions[1]["code"]["coding"][0]["display"], "HTN");
+
+        let encounter = root["entry"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|e| e["resource"]["resourceType"] == "Encounter")
+            .unwrap();
+        assert_eq!(
+            encounter["resource"]["diagnosis"].as_array().unwrap().len(),
+            2
+        );
+
+        // When all icd_codes entries become empty after sanitization, omit
+        // Condition, Encounter.diagnosis, and the Encounter Diagnoses section.
+        let mut rec_only_ctrl = make_recording();
+        rec_only_ctrl.metadata = json!({
+            "icd_codes": [
+                { "code": "\u{0007}", "kind": "icd9" },
+                { "code": "\u{0000}\u{001F}", "kind": "icd10" }
+            ]
+        });
+        let bytes_ctrl = FhirExporter::export_bundle(
+            &rec_only_ctrl,
+            PatientInfo::default(),
+            PractitionerInfo::default(),
+        )
+        .expect("export ok");
+        let root_ctrl = assert_valid_fhir_r4_document_bundle(&bytes_ctrl);
+        let cond_count = root_ctrl["entry"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter(|e| e["resource"]["resourceType"] == "Condition")
+            .count();
+        assert_eq!(cond_count, 0);
+        let enc_ctrl = root_ctrl["entry"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|e| e["resource"]["resourceType"] == "Encounter")
+            .unwrap();
+        assert!(enc_ctrl["resource"].get("diagnosis").is_none());
+        let comp_titles: Vec<&str> = root_ctrl["entry"][0]["resource"]["section"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter_map(|s| s["title"].as_str())
+            .collect();
+        assert!(!comp_titles.contains(&"Encounter Diagnoses"));
     }
 }
