@@ -2,7 +2,17 @@ import { onDestroy } from 'svelte';
 import { ocrDocuments, cancelOcrDocuments } from '../api/ocr';
 import { OfflineCancelled } from '../api/invokeWithOfflineHandling';
 import type { OcrFileStatus } from '../components/OcrDropZone.svelte';
+import { isTauriError } from '../types/errors';
 import { sanitizedErr } from '../utils/sanitizedErr';
+
+function isCancelledError(err: unknown): boolean {
+  if (isTauriError(err) && err.kind === 'Cancelled') return true;
+  return (
+    typeof err === 'object' &&
+    err !== null &&
+    (err as { name?: unknown }).name === 'AbortError'
+  );
+}
 
 /**
  * Shared OCR state and handlers for the Record and Generate tabs.
@@ -27,9 +37,16 @@ export function useOcr(options?: { shouldCancelOnDestroy?: () => boolean }) {
   /// patient PHI leak when the user starts a new recording / switches
   /// recordings during OCR.
   let ocrBatchToken = 0;
-  /// Per-epoch abort controller so `clearOcr()` cancels any pending
-  /// `EndpointOfflineDialog` retry wait belonging to the cleared patient/chat.
-  let epochAbortController = new AbortController();
+  /// In-flight backend OCR batches owned by THIS composable instance, keyed by
+  /// per-run `batchId`. Each run carries its own `AbortController` and tracked
+  /// loading chip IDs so clearing/unmounting this tab (or removing all loading
+  /// chips of one batch) cancels ONLY its own backend token(s) — never another
+  /// tab's OCR and never a newer run.
+  // eslint-disable-next-line svelte/prefer-svelte-reactivity -- internal bookkeeping, not reactive UI state
+  const activeBatches = new Map<
+    string,
+    { chipIds: Set<string>; abortController: AbortController }
+  >();
 
   /// Concatenation of all done-file text blocks. The user edits this in the
   /// preview textarea, but we rebuild from chips on removal. Using a derived
@@ -150,7 +167,9 @@ export function useOcr(options?: { shouldCancelOnDestroy?: () => boolean }) {
     // batch's chips in `loading` forever when its results were discarded
     // as stale, pinning `ocrLoading` true.
     const myToken = ocrBatchToken;
-    const signal = epochAbortController.signal;
+    const batchId = crypto.randomUUID();
+    const batchAbortController = new AbortController();
+    const signal = batchAbortController.signal;
     // Add loading chips immediately so the user sees feedback. Track the chip
     // IDs created by THIS invocation so concurrent drops don't interfere.
     const chipIds: string[] = [];
@@ -170,10 +189,12 @@ export function useOcr(options?: { shouldCancelOnDestroy?: () => boolean }) {
     ocrFiles = [...ocrFiles, ...pendingChips];
     // eslint-disable-next-line svelte/prefer-svelte-reactivity -- transient lookup Set, not reactive state
     const idSet = new Set(chipIds);
+    // eslint-disable-next-line svelte/prefer-svelte-reactivity -- internal bookkeeping, not reactive UI state
+    activeBatches.set(batchId, { chipIds: new Set(chipIds), abortController: batchAbortController });
 
     try {
-      const results = await ocrDocuments(uniquePaths, { signal });
-      if (myToken !== ocrBatchToken) return; // Stale — context was cleared.
+      const results = await ocrDocuments(uniquePaths, { signal, batchId });
+      if (myToken !== ocrBatchToken || signal.aborted) return; // Stale — context was cleared or batch cancelled.
       // Match results to THIS invocation's chips: prefer exact `result.path`
       // match, falling back to a per-filename FIFO queue so same-basename
       // files from different directories in one batch never collide.
@@ -250,20 +271,27 @@ export function useOcr(options?: { shouldCancelOnDestroy?: () => boolean }) {
         return { ...f, status: 'error' as const, error: 'Extraction failed' };
       });
     } catch (e) {
-      if (myToken !== ocrBatchToken) return; // Stale — context was cleared.
+      if (myToken !== ocrBatchToken || signal.aborted) return; // Stale — context was cleared or batch cancelled.
+      const isOfflineCancelled = e instanceof OfflineCancelled;
+      const isCancelled = isCancelledError(e);
       ocrFiles = ocrFiles.map((f) =>
         idSet.has(f.id)
           ? {
               ...f,
               status: 'error' as const,
-              error: e instanceof OfflineCancelled ? 'Cancelled (server offline)' : 'OCR failed',
+              error: isOfflineCancelled
+                ? 'Cancelled (server offline)'
+                : isCancelled
+                  ? 'Cancelled'
+                  : 'OCR failed',
             }
           : f,
       );
-      if (!(e instanceof OfflineCancelled)) {
+      if (!isOfflineCancelled && !isCancelled) {
         console.error('OCR failed:', sanitizedErr(e));
       }
     } finally {
+      activeBatches.delete(batchId);
       // Only touch loading state if this batch was not invalidated by clearOcr().
       if (myToken === ocrBatchToken) {
         ocrLoading = ocrFiles.some((f) => f.status === 'loading');
@@ -282,6 +310,15 @@ export function useOcr(options?: { shouldCancelOnDestroy?: () => boolean }) {
       // Removing an error/loading chip never affected `ocrText` — keep any
       // clinician redactions/edits in `ocrTextOverride` untouched.
       ocrFiles = ocrFiles.filter((f) => f.id !== id);
+      if (removed.status === 'loading') {
+        for (const [batchId, entry] of activeBatches) {
+          if (entry.chipIds.delete(id) && entry.chipIds.size === 0) {
+            activeBatches.delete(batchId);
+            entry.abortController.abort();
+            void cancelOcrDocuments(batchId);
+          }
+        }
+      }
       ocrLoading = ocrFiles.some((f) => f.status === 'loading');
       return;
     }
@@ -299,15 +336,15 @@ export function useOcr(options?: { shouldCancelOnDestroy?: () => boolean }) {
    * change) so OCR text from one patient never leaks into another's context.
    */
   function clearOcr() {
-    const hadInFlight = ocrLoading || ocrFiles.some((f) => f.status === 'loading');
+    const batchesToCancel = [...activeBatches.entries()];
+    activeBatches.clear();
     ocrFiles = [];
     ocrLoading = false;
     ocrTextOverride = null;
     ocrBatchToken++; // Invalidate any in-flight OCR callbacks.
-    epochAbortController.abort();
-    epochAbortController = new AbortController();
-    if (hadInFlight) {
-      void cancelOcrDocuments();
+    for (const [batchId, entry] of batchesToCancel) {
+      entry.abortController.abort();
+      void cancelOcrDocuments(batchId);
     }
   }
 

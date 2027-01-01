@@ -1,8 +1,7 @@
 //! Tauri command for OCR document processing.
 
 use std::collections::HashMap;
-use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::{LazyLock, Mutex};
+use std::sync::{Arc, LazyLock, Mutex};
 
 use medical_core::error::{AppError, AppResult};
 use medical_processing::ocr::{self, OcrError, OcrPageResult};
@@ -14,69 +13,193 @@ use crate::state::AppState;
 /// unbounded processing time from accidental large drops.
 const MAX_BATCH_FILES: usize = 25;
 
-/// Active OCR batch cancellation registry so shutdown or future UI cancel
-/// triggers can abort in-flight multi-file / multi-page OCR batches cleanly.
-static NEXT_OCR_BATCH_ID: AtomicU64 = AtomicU64::new(1);
-static ACTIVE_OCR_BATCHES: LazyLock<Mutex<HashMap<u64, CancellationToken>>> =
-    LazyLock::new(|| Mutex::new(HashMap::new()));
+/// Upper bound on caller-supplied `batch_id` length (UUIDs are 36 chars).
+const MAX_BATCH_ID_LEN: usize = 128;
 
-pub(crate) struct ActiveOcrBatchGuard {
-    id: u64,
+struct ActiveOcrBatch {
+    batch_id: Option<String>,
+    token: CancellationToken,
 }
 
-impl ActiveOcrBatchGuard {
-    fn register(token: CancellationToken) -> Self {
-        let id = NEXT_OCR_BATCH_ID.fetch_add(1, Ordering::Relaxed);
-        let mut map = ACTIVE_OCR_BATCHES
+struct OcrBatchRegistryInner {
+    next_id: u64,
+    batches: HashMap<u64, ActiveOcrBatch>,
+}
+
+struct OcrBatchRegistry {
+    inner: Mutex<OcrBatchRegistryInner>,
+}
+
+impl OcrBatchRegistry {
+    fn new() -> Self {
+        Self {
+            inner: Mutex::new(OcrBatchRegistryInner {
+                next_id: 1,
+                batches: HashMap::new(),
+            }),
+        }
+    }
+
+    fn register(
+        self: &Arc<Self>,
+        batch_id: Option<String>,
+        token: CancellationToken,
+    ) -> ActiveOcrBatchGuard {
+        let mut inner = self
+            .inner
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner());
-        map.insert(id, token);
-        Self { id }
+        let id = inner.next_id;
+        inner.next_id = inner.next_id.wrapping_add(1);
+        inner.batches.insert(id, ActiveOcrBatch { batch_id, token });
+        ActiveOcrBatchGuard {
+            registry: Arc::clone(self),
+            id,
+        }
     }
+
+    fn remove(&self, id: u64) {
+        let mut inner = self
+            .inner
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        inner.batches.remove(&id);
+    }
+
+    fn cancel_all(&self) -> usize {
+        let tokens: Vec<CancellationToken> = {
+            let inner = self
+                .inner
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            inner
+                .batches
+                .values()
+                .filter(|entry| !entry.token.is_cancelled())
+                .map(|entry| entry.token.clone())
+                .collect()
+        };
+        let count = tokens.len();
+        for token in tokens {
+            token.cancel();
+        }
+        count
+    }
+
+    fn cancel_by_id(&self, batch_id: &str) -> usize {
+        let trimmed = batch_id.trim();
+        if trimmed.is_empty() || trimmed.len() > MAX_BATCH_ID_LEN {
+            return 0;
+        }
+        let tokens: Vec<CancellationToken> = {
+            let inner = self
+                .inner
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            inner
+                .batches
+                .values()
+                .filter(|entry| {
+                    !entry.token.is_cancelled() && entry.batch_id.as_deref() == Some(trimmed)
+                })
+                .map(|entry| entry.token.clone())
+                .collect()
+        };
+        let count = tokens.len();
+        for token in tokens {
+            token.cancel();
+        }
+        count
+    }
+
+    #[cfg(test)]
+    fn active_count(&self) -> usize {
+        let inner = self
+            .inner
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        inner.batches.len()
+    }
+}
+
+fn normalize_batch_id(raw: Option<String>) -> Option<String> {
+    raw.and_then(|s| {
+        let trimmed = s.trim();
+        if trimmed.is_empty() || trimmed.len() > MAX_BATCH_ID_LEN {
+            None
+        } else {
+            Some(trimmed.to_string())
+        }
+    })
+}
+
+/// Active OCR batch cancellation registry so shutdown or scoped UI cancel
+/// triggers can abort in-flight multi-file / multi-page OCR batches cleanly.
+static ACTIVE_OCR_BATCHES: LazyLock<Arc<OcrBatchRegistry>> =
+    LazyLock::new(|| Arc::new(OcrBatchRegistry::new()));
+
+pub(crate) struct ActiveOcrBatchGuard {
+    registry: Arc<OcrBatchRegistry>,
+    id: u64,
 }
 
 impl Drop for ActiveOcrBatchGuard {
     fn drop(&mut self) {
-        let mut map = ACTIVE_OCR_BATCHES
-            .lock()
-            .unwrap_or_else(|poisoned| poisoned.into_inner());
-        map.remove(&self.id);
+        self.registry.remove(self.id);
     }
 }
 
 /// Cancel all currently running OCR document batches, returning how many
-/// active batches were signalled.
+/// active batches were signalled. Used during application shutdown.
 pub fn cancel_active_ocr_batches() -> usize {
-    let tokens: Vec<CancellationToken> = {
-        let map = ACTIVE_OCR_BATCHES
-            .lock()
-            .unwrap_or_else(|poisoned| poisoned.into_inner());
-        map.values().cloned().collect()
-    };
-    let count = tokens.len();
-    for token in tokens {
-        token.cancel();
-    }
-    count
+    ACTIVE_OCR_BATCHES.cancel_all()
 }
 
 #[cfg(test)]
 pub(crate) fn register_test_ocr_batch(token: CancellationToken) -> ActiveOcrBatchGuard {
-    ActiveOcrBatchGuard::register(token)
+    ACTIVE_OCR_BATCHES.register(None, token)
 }
 
-/// Cancel any currently running OCR document batches (e.g. when the user
-/// clears attachments or switches patients while OCR is still running).
-#[tauri::command]
-pub fn ocr_cancel() -> usize {
-    let cancelled = cancel_active_ocr_batches();
-    if cancelled > 0 {
-        tracing::info!(
-            cancelled_batches = cancelled,
-            "ocr_cancel: cancelled active OCR batches"
-        );
+fn ocr_cancel_in_registry(registry: &OcrBatchRegistry, batch_id: Option<String>) -> usize {
+    match batch_id {
+        Some(raw) => {
+            let trimmed = raw.trim();
+            if trimmed.is_empty() || trimmed.len() > MAX_BATCH_ID_LEN {
+                return 0;
+            }
+            let cancelled = registry.cancel_by_id(trimmed);
+            if cancelled > 0 {
+                tracing::info!(
+                    batch_id = trimmed,
+                    cancelled_batches = cancelled,
+                    "ocr_cancel: cancelled scoped OCR batch"
+                );
+            }
+            cancelled
+        }
+        None => {
+            let cancelled = registry.cancel_all();
+            if cancelled > 0 {
+                tracing::info!(
+                    cancelled_batches = cancelled,
+                    "ocr_cancel: cancelled all active OCR batches"
+                );
+            }
+            cancelled
+        }
     }
-    cancelled
+}
+
+/// Cancel currently running OCR document batches (e.g. when the user clears
+/// attachments, removes loading chips, or switches patients/tabs mid-OCR).
+///
+/// When `batch_id` is provided, only batches registered with that exact ID
+/// are cancelled so one tab cannot cancel OCR running in another tab. When
+/// `batch_id` is omitted (`None`), all active batches are cancelled for
+/// backwards compatibility.
+#[tauri::command]
+pub fn ocr_cancel(batch_id: Option<String>) -> usize {
+    ocr_cancel_in_registry(&ACTIVE_OCR_BATCHES, batch_id)
 }
 
 /// Validated `(original_trimmed_path, canonical_path)` pairs.
@@ -152,13 +275,24 @@ pub async fn ocr_documents(
     app: tauri::AppHandle,
     state: tauri::State<'_, AppState>,
     file_paths: Vec<String>,
+    batch_id: Option<String>,
 ) -> AppResult<Vec<OcrPageResult>> {
+    // Register the cancellation token up front (before any `.await`) so a fast
+    // scoped `ocr_cancel(batch_id)` during path validation, config load, or
+    // provider preflight still aborts this batch cleanly.
+    let normalized_batch_id = normalize_batch_id(batch_id);
+    let cancel = CancellationToken::new();
+    let _batch_guard = ACTIVE_OCR_BATCHES.register(normalized_batch_id.clone(), cancel.clone());
+
     // Filter empty/whitespace paths, enforce batch limit, and confine every
     // IPC-supplied path through `validate_user_path` off the async executor.
     let validated =
         tokio::task::spawn_blocking(move || validate_ocr_file_paths_with_originals(file_paths))
             .await
             .map_err(crate::commands::join_err)??;
+    if cancel.is_cancelled() {
+        return Err(AppError::Cancelled);
+    }
     if validated.is_empty() {
         return Ok(vec![]);
     }
@@ -175,11 +309,17 @@ pub async fn ocr_documents(
 
     // Load config to get the OCR model name.
     let config = crate::commands::load_app_config(&state.db, "OCR").await?;
+    if cancel.is_cancelled() {
+        return Err(AppError::Cancelled);
+    }
     let ocr_model =
         crate::commands::feature_model_or_global(config.ocr_model.as_deref(), &config.ai_model);
     let provider_name = config.ai_provider.clone();
 
     let dispatch = crate::commands::providers::capture_ai_dispatch(&state, &provider_name).await?;
+    if cancel.is_cancelled() {
+        return Err(AppError::Cancelled);
+    }
     // Preflight the frozen target when any file unconditionally requires the
     // vision model (images). Plain text, Office docs (.docx/.xlsx), and
     // text-selectable PDFs extract locally without contacting the AI server
@@ -204,15 +344,15 @@ pub async fn ocr_documents(
             &dispatch,
         )
         .await?;
+        if cancel.is_cancelled() {
+            return Err(AppError::Cancelled);
+        }
     }
     let provider = dispatch.provider;
 
     // PDFium is initialized lazily inside `process_pdf_file` ONLY when a PDF
     // actually has sparse/scanned pages needing rasterization — digital-only
     // PDFs extract native text without touching the network or dlopen'ing pdfium.
-    let cancel = CancellationToken::new();
-    let _batch_guard = ActiveOcrBatchGuard::register(cancel.clone());
-
     let provider_name = provider.name().to_string();
     let app_for_wait = app.clone();
     let observer = std::sync::Arc::new(move |_ev: medical_ai_providers::http_client::WaitEvent| {
@@ -246,6 +386,7 @@ pub async fn ocr_documents(
     let success_count = results.iter().filter(|r| r.error.is_none()).count();
     let error_count = results.len().saturating_sub(success_count);
     tracing::info!(
+        batch_id = normalized_batch_id.as_deref().unwrap_or("unscoped"),
         file_count = canonical_paths.len(),
         success_count,
         error_count,
@@ -337,9 +478,176 @@ mod tests {
     fn active_ocr_batch_registry_tracks_and_cancels_tokens() {
         let token = CancellationToken::new();
         assert!(!token.is_cancelled());
-        let guard = ActiveOcrBatchGuard::register(token.clone());
-        assert!(ocr_cancel() >= 1);
+        let guard = ACTIVE_OCR_BATCHES.register(None, token.clone());
+        assert!(ocr_cancel(None) >= 1);
         assert!(token.is_cancelled());
         drop(guard);
+
+        let scoped_token = CancellationToken::new();
+        let scoped_guard = ACTIVE_OCR_BATCHES.register(
+            Some("global-entrypoint-scoped-test".into()),
+            scoped_token.clone(),
+        );
+        assert!(ocr_cancel(Some("global-entrypoint-scoped-test".into())) <= 1);
+        assert!(scoped_token.is_cancelled());
+        drop(scoped_guard);
+    }
+
+    #[test]
+    fn scoped_ocr_cancel_cancels_only_matching_batch() {
+        let registry = Arc::new(OcrBatchRegistry::new());
+        let tab_a = CancellationToken::new();
+        let tab_b = CancellationToken::new();
+        let unscoped = CancellationToken::new();
+
+        let guard_a = registry.register(Some("batch-tab-a".into()), tab_a.clone());
+        let guard_b = registry.register(Some("batch-tab-b".into()), tab_b.clone());
+        let guard_u = registry.register(None, unscoped.clone());
+        assert_eq!(registry.active_count(), 3);
+
+        // Cancelling tab A must ONLY cancel tab A's token.
+        assert_eq!(
+            ocr_cancel_in_registry(&registry, Some("batch-tab-a".into())),
+            1
+        );
+        assert!(tab_a.is_cancelled());
+        assert!(
+            !tab_b.is_cancelled(),
+            "cancelling tab A must not cancel tab B"
+        );
+        assert!(
+            !unscoped.is_cancelled(),
+            "scoped cancel must not cancel unscoped batches"
+        );
+
+        // Re-cancelling an already-cancelled batch while its guard is still alive returns 0.
+        assert_eq!(
+            ocr_cancel_in_registry(&registry, Some("batch-tab-a".into())),
+            0
+        );
+
+        // Dropping guard A cleans up its slot; tab B can still be cancelled independently.
+        drop(guard_a);
+        assert_eq!(registry.active_count(), 2);
+        assert_eq!(
+            ocr_cancel_in_registry(&registry, Some("  batch-tab-b  ".into())),
+            1
+        );
+        assert!(tab_b.is_cancelled());
+        assert!(!unscoped.is_cancelled());
+
+        drop(guard_b);
+        drop(guard_u);
+        assert_eq!(registry.active_count(), 0);
+    }
+
+    #[test]
+    fn stale_empty_and_unknown_batch_ids_never_cancel_other_batches() {
+        let registry = Arc::new(OcrBatchRegistry::new());
+
+        // Sequential run 1 completes and drops its guard.
+        let run_1 = CancellationToken::new();
+        let guard_1 = registry.register(Some("run-1".into()), run_1.clone());
+        drop(guard_1);
+        assert_eq!(registry.active_count(), 0);
+
+        // Run 2 starts in the same tab with a distinct batch ID.
+        let run_2 = CancellationToken::new();
+        let guard_2 = registry.register(Some("run-2".into()), run_2.clone());
+
+        // A stale cancel for run-1 must return 0 and leave run-2 running.
+        assert_eq!(ocr_cancel_in_registry(&registry, Some("run-1".into())), 0);
+        assert!(!run_2.is_cancelled());
+
+        // Empty / whitespace / overlong explicit batch_id must NEVER fall back to global cancel.
+        assert_eq!(ocr_cancel_in_registry(&registry, Some("".into())), 0);
+        assert_eq!(ocr_cancel_in_registry(&registry, Some("   ".into())), 0);
+        assert_eq!(
+            ocr_cancel_in_registry(&registry, Some("x".repeat(MAX_BATCH_ID_LEN + 1))),
+            0
+        );
+        assert_eq!(
+            ocr_cancel_in_registry(&registry, Some("unknown-id".into())),
+            0
+        );
+        assert!(!run_2.is_cancelled());
+
+        // Cancelling a nonexistent ID must not poison a future batch that uses that ID.
+        let reused = CancellationToken::new();
+        let guard_reused = registry.register(Some("unknown-id".into()), reused.clone());
+        assert!(!reused.is_cancelled());
+
+        drop(guard_2);
+        drop(guard_reused);
+        assert_eq!(registry.active_count(), 0);
+    }
+
+    #[test]
+    fn global_cancel_cancels_all_scoped_and_unscoped_batches() {
+        let registry = Arc::new(OcrBatchRegistry::new());
+        let a = CancellationToken::new();
+        let b = CancellationToken::new();
+        let u = CancellationToken::new();
+
+        let g_a = registry.register(Some("tab-a".into()), a.clone());
+        let g_b = registry.register(Some("tab-b".into()), b.clone());
+        let g_u = registry.register(None, u.clone());
+
+        // Shutdown / legacy `ocr_cancel(None)` cancels every active batch.
+        assert_eq!(ocr_cancel_in_registry(&registry, None), 3);
+        assert!(a.is_cancelled());
+        assert!(b.is_cancelled());
+        assert!(u.is_cancelled());
+
+        // Second global cancel while guards still exist counts 0 newly cancelled tokens.
+        assert_eq!(registry.cancel_all(), 0);
+
+        drop(g_a);
+        drop(g_b);
+        drop(g_u);
+        assert_eq!(registry.active_count(), 0);
+    }
+
+    #[test]
+    fn duplicate_batch_id_entries_are_tracked_and_dropped_independently() {
+        let registry = Arc::new(OcrBatchRegistry::new());
+        let t1 = CancellationToken::new();
+        let t2 = CancellationToken::new();
+
+        let g1 = registry.register(Some("shared-scope".into()), t1.clone());
+        let g2 = registry.register(Some("shared-scope".into()), t2.clone());
+        assert_eq!(registry.active_count(), 2);
+
+        // Dropping g1 must NOT remove g2 from the registry.
+        drop(g1);
+        assert_eq!(registry.active_count(), 1);
+        assert_eq!(
+            ocr_cancel_in_registry(&registry, Some("shared-scope".into())),
+            1
+        );
+        assert!(!t1.is_cancelled());
+        assert!(t2.is_cancelled());
+
+        drop(g2);
+        assert_eq!(registry.active_count(), 0);
+    }
+
+    #[test]
+    fn normalize_batch_id_trims_and_bounds() {
+        assert_eq!(normalize_batch_id(None), None);
+        assert_eq!(normalize_batch_id(Some("".into())), None);
+        assert_eq!(normalize_batch_id(Some("   \t\n ".into())), None);
+        assert_eq!(
+            normalize_batch_id(Some("  batch-123  ".into())),
+            Some("batch-123".into())
+        );
+        assert_eq!(
+            normalize_batch_id(Some("a".repeat(MAX_BATCH_ID_LEN))),
+            Some("a".repeat(MAX_BATCH_ID_LEN))
+        );
+        assert_eq!(
+            normalize_batch_id(Some("a".repeat(MAX_BATCH_ID_LEN + 1))),
+            None
+        );
     }
 }
