@@ -38,13 +38,20 @@ async fn report(
 ) -> super::freshness::FreshnessReport {
     let uuid = uuid::Uuid::parse_str(recording_id).expect("uuid");
     let db = Arc::clone(&state.db);
+    let data_dir = state.data_dir.clone();
     let inputs = inputs.clone();
     tokio::task::spawn_blocking(move || -> medical_core::error::AppResult<_> {
         let conn = db.conn()?;
         let recording = medical_db::recordings::RecordingsRepo::get_by_id_active(&conn, &uuid)?;
         let mut config = medical_db::settings::SettingsRepo::load_config(&conn)?;
         config.migrate();
-        Ok(compute_report_for_test(&conn, &recording, &config, &inputs))
+        Ok(compute_report_for_test(
+            &conn,
+            &recording,
+            &config,
+            &inputs,
+            Some(data_dir.as_path()),
+        ))
     })
     .await
     .expect("blocking task")
@@ -144,7 +151,13 @@ async fn a9_migration_legacy_rows_read_unknown_after_upgrade() {
                 .expect("legacy row survives migration");
         let mut config = medical_db::settings::SettingsRepo::load_config(&conn).expect("config");
         config.migrate();
-        compute_report_for_test(&conn, &recording, &config, &CurrentDocInputs::default())
+        compute_report_for_test(
+            &conn,
+            &recording,
+            &config,
+            &CurrentDocInputs::default(),
+            None,
+        )
     };
 
     // Every legacy output: unknown + missing_provenance — never fresh.

@@ -3,7 +3,7 @@
 //! Each line is one JSON object:
 //! ```text
 //! {"messages":[
-//!   {"role":"system","content":"<prompt template name>"},
+//!   {"role":"system","content":"<clinical system prompt>"},
 //!   {"role":"user","content":"<redacted transcript>"},
 //!   {"role":"assistant","content":"<redacted final SOAP>"}
 //! ]}
@@ -67,14 +67,17 @@ mod tests {
     #[test]
     fn writes_one_record_per_line() {
         let mut buf: Vec<u8> = Vec::new();
+        let system_prompt = medical_processing::soap_generator::build_soap_prompt(
+            &medical_processing::soap_generator::SoapPromptConfig::default(),
+        );
         let records = vec![
             TrainingRecord {
-                system: "soap".to_string(),
+                system: system_prompt.clone(),
                 user: "transcript A".to_string(),
                 assistant: "note A".to_string(),
             },
             TrainingRecord {
-                system: "soap".to_string(),
+                system: system_prompt,
                 user: "transcript B".to_string(),
                 assistant: "note B".to_string(),
             },
@@ -84,8 +87,12 @@ mod tests {
         let s = String::from_utf8(buf).unwrap();
         assert_eq!(s.lines().count(), 2);
         for line in s.lines() {
-            let _: serde_json::Value =
+            let parsed: serde_json::Value =
                 serde_json::from_str(line).expect("each line must be valid JSON");
+            let sys = parsed["messages"][0]["content"].as_str().unwrap();
+            assert_ne!(sys, "soap");
+            assert!(sys.contains("SOAP note"));
+            assert!(sys.lines().count() > 20);
         }
     }
 }

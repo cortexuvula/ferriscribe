@@ -203,6 +203,13 @@ pub(crate) fn mark_restarting() {
     RESTARTING.store(true, Ordering::SeqCst);
 }
 
+/// True once a terminal `restart_app` (or `enter_restore_mode`) relaunch has
+/// committed `RESTARTING`. False while only a recoverable `QUITTING` or
+/// `PREPARED_EXTERNAL_INSTALL` lease is active.
+pub(crate) fn is_restarting() -> bool {
+    RESTARTING.load(Ordering::SeqCst)
+}
+
 /// Every deliberate exit this process can reach through atexit. The
 /// 2026-09-23 normal-quit SIGABRT proved this set cannot be narrowed to
 /// "just restarts": AppKit's Cmd+Q → `terminate:` → `exit()` runs the
@@ -458,6 +465,198 @@ pub(crate) async fn clear_pending_edit_inner(
     Ok(())
 }
 
+/// Action mode for [`restart_app`]. Omitting `action` (the default for
+/// macOS/Linux callers) performs the full coordinated restart.
+///
+/// On Windows, `tauri-plugin-updater`'s `update.install()` launches the
+/// NSIS/MSI installer via `ShellExecuteW` and terminates the running process
+/// immediately via library exit. Passing `prepare_external_install` runs the
+/// full coordinated-shutdown barrier (`edit_barrier::prepare_restart`) and
+/// holds its [`ClosingLease`](super::edit_barrier::ClosingLease) while
+/// `update.install()` executes; if `update.install()` fails (e.g. UAC
+/// cancelled or `ShellExecuteW` error), passing `abort_external_install`
+/// awaits `ClosingLease::resume().await` so the editor frontier, producer
+/// admission, and `QUITTING` gate recover cleanly without wedging the app.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, serde::Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum RestartAction {
+    /// Prepare safe shutdown, commit `RESTARTING`, flush logs, re-arm the exit
+    /// guard, and relaunch via `app.restart()`.
+    #[default]
+    Restart,
+    /// Run safe shutdown (`prepare_restart`), hold the resulting `ClosingLease`,
+    /// and re-arm the exit guard before an external installer (Windows NSIS/MSI)
+    /// terminates the process. Leaves `RESTARTING` unset and `LOG_GUARD` intact
+    /// so a failed installer launch can roll back cleanly.
+    PrepareExternalInstall,
+    /// Roll back a prepared external-install shutdown after a failed installer
+    /// launch by explicitly awaiting `ClosingLease::resume().await`. Idempotent
+    /// when no external install is prepared.
+    AbortExternalInstall,
+}
+
+/// Slot holding an active shutdown lease between `PrepareExternalInstall`
+/// and either external installer process exit, `AbortExternalInstall`,
+/// main-webview reload recovery, or Quit/Close takeover.
+/// Uses a `std::sync::Mutex` (never held across `.await`) so synchronous
+/// callers (`on_page_load`, `on_quit_requested`) can inspect or atomically
+/// take ownership without racing async tasks.
+struct PreparedInstallSlot<T> {
+    lease: std::sync::Mutex<Option<T>>,
+}
+
+impl<T> PreparedInstallSlot<T> {
+    fn new() -> Self {
+        Self {
+            lease: std::sync::Mutex::new(None),
+        }
+    }
+
+    fn is_prepared(&self) -> bool {
+        self.lease
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .is_some()
+    }
+
+    fn take(&self) -> Option<T> {
+        self.lease.lock().unwrap_or_else(|e| e.into_inner()).take()
+    }
+
+    #[cfg(test)]
+    fn store_for_test(&self, value: T) {
+        *self.lease.lock().unwrap_or_else(|e| e.into_inner()) = Some(value);
+    }
+
+    async fn prepare_with<F, Fut, R, RFut>(&self, prepare: F, resume: R) -> AppResult<()>
+    where
+        F: FnOnce() -> Fut,
+        Fut: std::future::Future<Output = AppResult<T>>,
+        R: FnOnce(T) -> RFut,
+        RFut: std::future::Future<Output = ()>,
+    {
+        if self.is_prepared() {
+            return Err(AppError::InvalidInput(
+                "EDIT_FRONTIER_BUSY: external update install already prepared".into(),
+            ));
+        }
+        let frontier = prepare().await?;
+        let duplicate = {
+            let mut slot = self.lease.lock().unwrap_or_else(|e| e.into_inner());
+            if slot.is_some() {
+                true
+            } else {
+                *slot = Some(frontier);
+                return Ok(());
+            }
+        };
+        if duplicate {
+            resume(frontier).await;
+        }
+        Err(AppError::InvalidInput(
+            "EDIT_FRONTIER_BUSY: external update install already prepared".into(),
+        ))
+    }
+
+    async fn abort_with<R, RFut>(&self, resume: R) -> bool
+    where
+        R: FnOnce(T) -> RFut,
+        RFut: std::future::Future<Output = ()>,
+    {
+        let lease = self.take();
+        if let Some(lease) = lease {
+            resume(lease).await;
+            true
+        } else {
+            false
+        }
+    }
+}
+
+/// Holds the active `ClosingLease` while an external Windows update installer
+/// is being launched via `update.install()`. While `Some`, `QUITTING` remains
+/// `true` (`exit_committed() == true`) so new recordings and concurrent
+/// restart attempts are blocked, and the editor frontier remains sealed.
+static PREPARED_EXTERNAL_INSTALL: std::sync::LazyLock<
+    PreparedInstallSlot<super::edit_barrier::ClosingLease>,
+> = std::sync::LazyLock::new(PreparedInstallSlot::new);
+
+/// Fast synchronous check for whether an external-install `ClosingLease` is
+/// currently held.
+pub(crate) fn has_prepared_external_install() -> bool {
+    PREPARED_EXTERNAL_INSTALL.is_prepared()
+}
+
+/// Atomically take ownership of a held external-install `ClosingLease` (used
+/// by Quit/Close handlers so user-initiated exit takes over an un-exited
+/// external-install lease rather than silently wedging).
+pub(crate) fn take_prepared_external_install() -> Option<super::edit_barrier::ClosingLease> {
+    PREPARED_EXTERNAL_INSTALL.take()
+}
+
+/// Abort and resume any stale `PREPARED_EXTERNAL_INSTALL` lease when the main
+/// webview reloads (`PageLoadEvent::Started`) and `!is_restarting()`, so a
+/// reload or WebView2 crash recovery never leaves `QUITTING=true`, sealed
+/// producer admission, or a committed closing frontier wedging the app.
+pub(crate) async fn abort_stale_external_install() -> bool {
+    if is_restarting() {
+        return false;
+    }
+    let aborted = PREPARED_EXTERNAL_INSTALL
+        .abort_with(|lease| lease.resume())
+        .await;
+    if aborted {
+        tracing::warn!(
+            "aborted stale prepared external-install lease on main webview reload — \
+             resumed editor frontier, live diarization, and exit gate"
+        );
+    }
+    aborted
+}
+
+#[cfg(test)]
+pub(crate) fn store_prepared_external_install_for_test(lease: super::edit_barrier::ClosingLease) {
+    PREPARED_EXTERNAL_INSTALL.store_for_test(lease);
+}
+
+#[cfg(test)]
+pub(crate) fn take_prepared_external_install_for_test() -> Option<super::edit_barrier::ClosingLease>
+{
+    PREPARED_EXTERNAL_INSTALL.take()
+}
+
+async fn prepare_external_install(app: &tauri::AppHandle, state: &AppState) -> AppResult<()> {
+    PREPARED_EXTERNAL_INSTALL
+        .prepare_with(
+            || async { super::edit_barrier::prepare_restart(app, state).await },
+            |lease| lease.resume(),
+        )
+        .await?;
+    tracing::info!(
+        exit_kind = ?ExitKind::Restart,
+        "coordinated shutdown prepared for external update installer"
+    );
+    // Re-arm the exit guard (layer 3) so when the Windows updater calls
+    // library exit after launching the installer, our newest atexit entry
+    // bypasses the ORT/knf C++ static destructor chain. Intentionally do NOT
+    // set `RESTARTING` (one-way latch) or call `flush_log_buffer()` (drops
+    // `LOG_GUARD` permanently) here: if launching the installer fails (e.g.
+    // UAC cancel), `abort_external_install` resumes the lease and the app
+    // continues running normally with logging intact.
+    rearm_exit_guard();
+    Ok(())
+}
+
+async fn abort_external_install() -> AppResult<()> {
+    if PREPARED_EXTERNAL_INSTALL
+        .abort_with(|lease| lease.resume())
+        .await
+    {
+        tracing::info!("external update installer aborted — resumed editor frontier and exit gate");
+    }
+    Ok(())
+}
+
 /// Relaunch the app after an update install, crash-safely — but only
 /// after coordinated shutdown (see module docs). On success never
 /// returns: tauri's `restart()` spawns the replacement and exits the
@@ -466,6 +665,11 @@ pub(crate) async fn clear_pending_edit_inner(
 /// (layer 3 — the boot-time guard ALONE lost exactly that walk in the
 /// 2026-10-06 v0.77.12 field crash). On refusal, returns an error and
 /// the app keeps running with the user's work intact.
+///
+/// When `action` is `Some(RestartAction::PrepareExternalInstall)` or
+/// `Some(RestartAction::AbortExternalInstall)`, prepares or rolls back the
+/// coordinated-shutdown lease for Windows `update.install()` without calling
+/// `app.restart()`.
 #[cfg(feature = "synthetic-native")]
 async fn synthetic_prepare_restart(
     app: &tauri::AppHandle,
@@ -493,7 +697,20 @@ async fn synthetic_prepare_restart(
     result
 }
 #[tauri::command]
-pub async fn restart_app(app: tauri::AppHandle, state: State<'_, AppState>) -> AppResult<()> {
+pub async fn restart_app(
+    app: tauri::AppHandle,
+    state: State<'_, AppState>,
+    action: Option<RestartAction>,
+) -> AppResult<()> {
+    match action.unwrap_or_default() {
+        RestartAction::PrepareExternalInstall => {
+            return prepare_external_install(&app, &state).await;
+        }
+        RestartAction::AbortExternalInstall => {
+            return abort_external_install().await;
+        }
+        RestartAction::Restart => {}
+    }
     #[cfg(feature = "synthetic-native")]
     rust_medical_assistant_lib::synthetic_native::shutdown::event(
         Some(rust_medical_assistant_lib::synthetic_native::shutdown::Surface::Restart),
@@ -641,7 +858,7 @@ mod tests {
         let body = code
             .split("pub async fn restart_app(")
             .nth(1)
-            .and_then(|rest| rest.split('}').next())
+            .and_then(|rest| rest.split("#[cfg(test)]").next())
             .expect("restart_app must exist");
         let flush = body
             .find("flush_log_buffer();")
@@ -655,6 +872,297 @@ mod tests {
         assert!(
             flush < rearm && rearm < restart,
             "restart_app must flush → re-arm → restart, in that order"
+        );
+    }
+
+    #[test]
+    fn restart_action_deserializes_all_modes_and_defaults_to_restart() {
+        assert_eq!(RestartAction::default(), RestartAction::Restart);
+        assert_eq!(
+            serde_json::from_str::<RestartAction>("\"restart\"").expect("restart"),
+            RestartAction::Restart
+        );
+        assert_eq!(
+            serde_json::from_str::<RestartAction>("\"prepare_external_install\"").expect("prepare"),
+            RestartAction::PrepareExternalInstall
+        );
+        assert_eq!(
+            serde_json::from_str::<RestartAction>("\"abort_external_install\"").expect("abort"),
+            RestartAction::AbortExternalInstall
+        );
+    }
+
+    #[tokio::test]
+    async fn prepared_external_install_slot_prepare_rejects_duplicate_and_abort_recovers() {
+        use std::sync::{Arc, Mutex};
+
+        let slot = PreparedInstallSlot::<u32>::new();
+        let resumed = Arc::new(Mutex::new(Vec::<u32>::new()));
+
+        assert!(!slot.is_prepared());
+
+        // First prepare stores the lease.
+        slot.prepare_with(
+            || async { Ok(42) },
+            |id| {
+                let resumed = Arc::clone(&resumed);
+                async move { resumed.lock().expect("lock").push(id) }
+            },
+        )
+        .await
+        .expect("first prepare succeeds");
+        assert!(slot.is_prepared());
+
+        // Concurrent/duplicate prepare is refused with EDIT_FRONTIER_BUSY and
+        // does not disturb the held lease.
+        let dup = slot
+            .prepare_with(
+                || async { Ok(99) },
+                |id| {
+                    let resumed = Arc::clone(&resumed);
+                    async move { resumed.lock().expect("lock").push(id) }
+                },
+            )
+            .await
+            .expect_err("duplicate prepare must fail");
+        assert!(
+            dup.to_string().contains("EDIT_FRONTIER_BUSY"),
+            "duplicate prepare must surface EDIT_FRONTIER_BUSY, got: {dup}"
+        );
+        assert!(slot.is_prepared());
+
+        // Abort takes the lease and awaits resume BEFORE returning.
+        let did_abort = slot
+            .abort_with(|id| {
+                let resumed = Arc::clone(&resumed);
+                async move { resumed.lock().expect("lock").push(id) }
+            })
+            .await;
+        assert!(did_abort, "abort must report that a lease was resumed");
+        assert!(!slot.is_prepared(), "slot must be empty after abort");
+        assert_eq!(*resumed.lock().expect("lock"), vec![42]);
+
+        // A second abort when empty is an idempotent no-op.
+        let second_abort = slot.abort_with(|_| async {}).await;
+        assert!(!second_abort);
+
+        // After abort, a retry prepare succeeds immediately.
+        slot.prepare_with(|| async { Ok(77) }, |_| async {})
+            .await
+            .expect("retry prepare after abort must succeed");
+        assert!(slot.is_prepared());
+
+        // Atomic `take()` hands off ownership (e.g. Quit/Close takeover), leaving
+        // any trailing abort as an idempotent no-op.
+        assert_eq!(slot.take(), Some(77));
+        assert!(!slot.is_prepared());
+        assert_eq!(slot.take(), None);
+        assert!(!slot.abort_with(|_| async {}).await);
+    }
+
+    #[tokio::test]
+    async fn prepared_external_install_slot_refusal_leaves_slot_empty_and_retryable() {
+        let slot = PreparedInstallSlot::<u32>::new();
+
+        let err = slot
+            .prepare_with(
+                || async { Err(AppError::InvalidInput(refusal::RECORDING_ACTIVE.into())) },
+                |_| async {},
+            )
+            .await
+            .expect_err("refusal must propagate");
+        assert!(err.to_string().contains("RESTART_REFUSED_RECORDING_ACTIVE"));
+        assert!(
+            !slot.is_prepared(),
+            "refusal must not leave a lease in the slot"
+        );
+
+        // Once resolved, preparing succeeds.
+        slot.prepare_with(|| async { Ok(1) }, |_| async {})
+            .await
+            .expect("retry after refusal succeeds");
+        assert!(slot.is_prepared());
+    }
+
+    /// #138.1 + #138.4 regression: reloading the main webview while a Windows
+    /// external-install `ClosingLease` is held must abort and resume the stale
+    /// lease — clearing `QUITTING`, unblocking `begin_session`, unsealing
+    /// producer admission, and resuming `LiveDiarizationManager`.
+    #[test]
+    fn abort_stale_external_install_recovers_editor_diarization_and_exit_gate() {
+        let _serial = medical_security::keychain::serial_test_lock();
+        struct CleanupGuard;
+        impl Drop for CleanupGuard {
+            fn drop(&mut self) {
+                if let Some(lease) = take_prepared_external_install_for_test() {
+                    lease.commit_and_forget();
+                }
+                clear_quitting();
+            }
+        }
+        let _cleanup = CleanupGuard;
+        clear_quitting();
+
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .expect("tokio runtime");
+        rt.block_on(async {
+            let db = std::sync::Arc::new(medical_db::Database::open_in_memory().expect("db"));
+            let coordinator =
+                std::sync::Arc::new(crate::edit_coordinator::EditCoordinator::new(db));
+            let live_diar =
+                std::sync::Arc::new(crate::live_diarization::LiveDiarizationManager::new());
+            let ctx = crate::edit_coordinator::TrustedContext {
+                webview_label: "main".into(),
+            };
+            let session = coordinator.begin_session(&ctx).await.expect("session");
+            coordinator
+                .ready_frontier(&ctx, session.session_id)
+                .await
+                .expect("ready");
+
+            assert!(try_mark_quitting());
+            let gate = super::super::edit_barrier::ExitGate;
+            let (attempt, owner) = coordinator.begin_frontier().await.expect("begin frontier");
+            assert!(owner);
+            coordinator.seal_producer_admission();
+            coordinator
+                .acknowledge_frontier(&ctx, attempt)
+                .await
+                .expect("ack");
+            let mut flush = coordinator
+                .start_frontier_flush(attempt)
+                .await
+                .expect("flush");
+            let settled = loop {
+                if let Some(v) = *flush.borrow_and_update() {
+                    break v;
+                }
+                flush.changed().await.expect("flush channel");
+            };
+            assert!(settled, "empty frontier flush must settle");
+            coordinator.commit_frontier(attempt).await.expect("commit");
+            live_diar.shutdown();
+
+            // While held, `begin_session` refuses and `exit_committed` is true.
+            store_prepared_external_install_for_test(
+                super::super::edit_barrier::ClosingLease::new_for_test(
+                    Some(gate),
+                    attempt,
+                    std::sync::Arc::clone(&coordinator),
+                    Some(std::sync::Arc::clone(&live_diar)),
+                    true,
+                ),
+            );
+            assert!(has_prepared_external_install());
+            assert!(exit_committed());
+            assert!(
+                coordinator.begin_session(&ctx).await.is_err(),
+                "committed closing frontier must refuse begin_session while lease is held"
+            );
+
+            // Stale lease abort (triggered by main-webview PageLoadEvent::Started)
+            // recovers every subsystem cleanly.
+            assert!(abort_stale_external_install().await);
+            assert!(!has_prepared_external_install());
+            assert!(!exit_committed());
+            assert!(
+                coordinator.begin_session(&ctx).await.is_ok(),
+                "reloaded webview must be able to open a new edit session"
+            );
+            assert!(
+                coordinator.reserve_retry_capacity().is_ok(),
+                "producer admission must be unsealed after stale lease abort"
+            );
+            assert!(
+                live_diar.insert_cached(
+                    uuid::Uuid::new_v4(),
+                    medical_core::types::PrecomputedDiarization {
+                        turns: vec![],
+                        exclusive_turns: None,
+                        engine: "community-1".into(),
+                    },
+                ),
+                "LiveDiarizationManager must be resumed after stale lease abort"
+            );
+
+            // Second call is an idempotent no-op.
+            assert!(!abort_stale_external_install().await);
+        });
+    }
+
+    /// Structural pin (#138.1): `lib.rs` must wire `on_page_load` on the main
+    /// webview (`PageLoadEvent::Started` when `!is_restarting()`) to abort any
+    /// stale `PREPARED_EXTERNAL_INSTALL` lease.
+    #[test]
+    fn lib_page_load_aborts_stale_prepared_external_install() {
+        let lib: String = include_str!("../lib.rs")
+            .lines()
+            .filter(|l| {
+                let t = l.trim_start();
+                !(t.starts_with("///") || t.starts_with("//!") || t.starts_with("//"))
+            })
+            .collect::<Vec<_>>()
+            .join("\n");
+        assert!(
+            lib.contains("PageLoadEvent::Started")
+                && lib.contains("commands::restart::is_restarting()")
+                && lib.contains("commands::restart::abort_stale_external_install()"),
+            "lib.rs on_page_load must abort stale PREPARED_EXTERNAL_INSTALL on main webview reload when !is_restarting()"
+        );
+    }
+
+    /// Structural contract pin for the Windows external-installer prepare/abort
+    /// path: `prepare_external_install` MUST run `edit_barrier::prepare_restart`
+    /// and re-arm the exit guard, MUST NOT set the one-way `RESTARTING` latch,
+    /// MUST NOT drop `LOG_GUARD` via `flush_log_buffer`, and MUST NOT invoke
+    /// `app.restart()`; `abort_external_install` MUST resume the held lease.
+    #[test]
+    fn prepare_and_abort_external_install_contracts_are_pinned() {
+        let code: String = include_str!("restart.rs")
+            .lines()
+            .filter(|l| {
+                let t = l.trim_start();
+                !(t.starts_with("///") || t.starts_with("//!") || t.starts_with("//"))
+            })
+            .collect::<Vec<_>>()
+            .join("\n");
+
+        let prep_body = code
+            .split("async fn prepare_external_install(")
+            .nth(1)
+            .and_then(|rest| rest.split("async fn abort_external_install(").next())
+            .expect("prepare_external_install must exist");
+        assert!(
+            prep_body.contains("super::edit_barrier::prepare_restart(app, state).await"),
+            "prepare_external_install must run the full edit_barrier::prepare_restart barrier"
+        );
+        assert!(
+            prep_body.contains("rearm_exit_guard();"),
+            "prepare_external_install must re-arm the exit guard before Windows installer exit"
+        );
+        assert!(
+            !prep_body.contains("RESTARTING"),
+            "prepare_external_install must NOT set the one-way RESTARTING latch"
+        );
+        assert!(
+            !prep_body.contains("flush_log_buffer"),
+            "prepare_external_install must NOT drop LOG_GUARD before fallible installer launch"
+        );
+        assert!(
+            !prep_body.contains("app.restart()"),
+            "prepare_external_install must NOT call app.restart()"
+        );
+
+        let abort_body = code
+            .split("async fn abort_external_install(")
+            .nth(1)
+            .and_then(|rest| rest.split("pub async fn restart_app(").next())
+            .expect("abort_external_install must exist");
+        assert!(
+            abort_body.contains("lease.resume()"),
+            "abort_external_install must explicitly resume the held ClosingLease"
         );
     }
 
@@ -687,6 +1195,16 @@ mod tests {
     /// refuses under the combined gate (audio.rs).
     #[test]
     fn exit_committed_covers_restart_and_quit_flags() {
+        let _serial = medical_security::keychain::serial_test_lock();
+        struct ClearQuittingGuard;
+        impl Drop for ClearQuittingGuard {
+            fn drop(&mut self) {
+                clear_quitting();
+            }
+        }
+        let _clear = ClearQuittingGuard;
+        clear_quitting();
+
         assert!(!exit_committed());
         mark_quitting();
         assert!(exit_committed(), "quit commit must refuse new work");

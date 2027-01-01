@@ -576,12 +576,23 @@ pub fn run() {
     // included — their quits skip the settle and exit through the
     // guard). Dock-icon Quit / logout still bypass the handler and get
     // only the phase-1 crash fix; see the quit module docs.
-    #[cfg(feature = "synthetic-native")]
-    {
-        builder = builder.on_page_load(|webview, payload| {
-            if webview.label() == "main"
-                && payload.event() == tauri::webview::PageLoadEvent::Finished
+    builder = builder.on_page_load(|webview, payload| {
+        if webview.label() == "main" {
+            // #138.1: If the main webview reloads or recovers from a WebView2
+            // crash while a Windows external-install ClosingLease is still
+            // held (and no terminal restart has committed), asynchronously
+            // abort and resume the stale lease so QUITTING, producer admission,
+            // live diarization, and the editor frontier never stay wedged.
+            if payload.event() == tauri::webview::PageLoadEvent::Started
+                && !crate::commands::restart::is_restarting()
+                && crate::commands::restart::has_prepared_external_install()
             {
+                tauri::async_runtime::spawn(async move {
+                    let _ = crate::commands::restart::abort_stale_external_install().await;
+                });
+            }
+            #[cfg(feature = "synthetic-native")]
+            if payload.event() == tauri::webview::PageLoadEvent::Finished {
                 match synthetic_native::launch::driver_script() {
                     Ok(script) => {
                         if webview.eval(script).is_err() {
@@ -591,8 +602,8 @@ pub fn run() {
                     Err(_) => tracing::error!("STAGE19_DRIVER_BINDING_REFUSED"),
                 }
             }
-        });
-    }
+        }
+    });
     builder = builder
         .menu(crate::commands::quit::build_app_menu)
         .on_menu_event(|app, event| {
@@ -978,8 +989,13 @@ pub fn run() {
             commands::content_sync::fetch_audio_from_server,
             commands::content_sync::upload_audio_to_server,
         ])
-        .run(app_context())
-        .expect("error while running tauri application");
+        .build(app_context())
+        .expect("error while running tauri application")
+        .run(|app_handle, event| {
+            if let tauri::RunEvent::Exit = event {
+                crate::commands::quit::stop_tts_sync_on_exit(app_handle);
+            }
+        });
 }
 
 // Keep the updater registration shared with the inert builder regression.

@@ -111,6 +111,7 @@
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::time::Duration;
 
+use medical_core::traits::TtsProvider;
 use tauri::{Emitter, Manager};
 
 use crate::state::AppState;
@@ -123,6 +124,17 @@ use super::restart;
 /// 8s: generous for a child kill (~2–3s) plus an edit flush, short
 /// enough that a wedged quit still looks like a quit.
 pub(crate) const QUIT_SETTLE_TIMEOUT: Duration = Duration::from_secs(8);
+
+/// Bounded timeout for stopping initialized local TTS during coordinated
+/// shutdown (`settle_recoverable`). Long enough for AVFoundation / WinRT /
+/// Linux `spd-say -C` / `espeak-ng` cancellation, short enough that a wedged
+/// OS speech engine cannot starve shutdown.
+pub(crate) const TTS_SHUTDOWN_STOP_TIMEOUT: Duration = Duration::from_secs(2);
+
+/// Bounded timeout for the synchronous best-effort TTS stop fired from
+/// Tauri's `RunEvent::Exit` callback (catches any exit path that bypassed
+/// `settle_recoverable` or any utterance started during the settle window).
+pub(crate) const TTS_EXIT_SYNC_STOP_TIMEOUT: Duration = Duration::from_secs(1);
 
 /// Menu id of the custom Quit item. The default (predefined) Quit item
 /// never surfaces an event to Rust — it drives NSApp `terminate:`
@@ -350,11 +362,50 @@ impl QuitRefusal {
     }
 }
 
+/// Side-effect summary returned by [`settle_recoverable_with_report`] so a
+/// subsequent rollback (`ClosingLease::resume`) knows whether Office Sharing
+/// was stopped and should log/emit a rollback notice.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub(crate) struct SettleReport {
+    pub sharing_was_stopped: bool,
+}
+
+/// If `restart::exit_committed()` is true ONLY because an un-exited Windows
+/// external-install `ClosingLease` is still held (and `!restart::is_restarting()`),
+/// atomically take over that lease so Quit/Close can complete exit instead of
+/// silently wedging the app (#138.1). Returns `None` when a normal quit or
+/// committed restart owns exit.
+pub(crate) fn try_take_over_prepared_external_install() -> Option<super::edit_barrier::ClosingLease>
+{
+    if restart::is_restarting() {
+        return None;
+    }
+    restart::take_prepared_external_install()
+}
+
 /// Entry point from the menu event. Idempotent: a second Cmd+Q during
 /// the settle window is ignored (the first request owns the sequence),
 /// and a quit request during a committed update relaunch is swallowed.
+/// If an un-exited Windows external-install lease is held, takes over
+/// that lease and exits cleanly instead of leaving Quit unresponsive.
 pub fn on_quit_requested(app: &tauri::AppHandle) {
     if restart::exit_committed() {
+        if let Some(lease) = try_take_over_prepared_external_install() {
+            tracing::info!(
+                "quit requested while un-exited external-install lease was held — taking over exit"
+            );
+            let handle = app.clone();
+            let _shutdown_task = tauri::async_runtime::spawn(async move {
+                lease.commit_and_forget();
+                exit_through_guard(&handle).await;
+            });
+            #[cfg(feature = "synthetic-native")]
+            rust_medical_assistant_lib::synthetic_native::shutdown::track(
+                rust_medical_assistant_lib::synthetic_native::shutdown::Surface::Menu,
+                _shutdown_task.inner().abort_handle(),
+            );
+            return;
+        }
         tracing::info!("quit requested while an exit is already committed — ignoring");
         return;
     }
@@ -398,6 +449,17 @@ pub fn on_quit_requested(app: &tauri::AppHandle) {
 /// with a code, and a blanket block there would break both.
 pub(crate) async fn on_close_requested(app: &tauri::AppHandle, window: &tauri::WebviewWindow) {
     if restart::exit_committed() {
+        if let Some(lease) = try_take_over_prepared_external_install() {
+            tracing::info!(
+                "window close took over un-exited external-install lease — proceeding to close"
+            );
+            if close_through_guard(window).await {
+                lease.commit_and_forget();
+            } else {
+                lease.resume().await;
+            }
+            return;
+        }
         tracing::info!("window close while an exit is already committed — ignoring");
         return;
     }
@@ -449,19 +511,37 @@ pub(crate) async fn on_close_requested(app: &tauri::AppHandle, window: &tauri::W
             // retry-draft / active-publish barrier so only actual unpersisted
             // drafts or post-inference publishes block close (never
             // cancellable pre-inference pipelines).
-            let settle_refusal =
-                match tokio::time::timeout(QUIT_SETTLE_TIMEOUT, settle_recoverable(&state)).await {
-                    Ok(Ok(())) => None,
-                    Ok(Err(reason)) => Some(reason),
-                    Err(_) => {
-                        // Kinds/counts only (PHI); recovery mirrors quit.
-                        tracing::warn!(
-                            timeout_secs = QUIT_SETTLE_TIMEOUT.as_secs(),
-                            "window-close settle timed out — proceeding to close"
-                        );
-                        None
+            let sharing_was_running = state.sharing.read().await.is_some();
+            let settle_refusal = match tokio::time::timeout(
+                QUIT_SETTLE_TIMEOUT,
+                settle_recoverable_with_report(&state),
+            )
+            .await
+            {
+                Ok(Ok(report)) => {
+                    if report.sharing_was_stopped
+                        && let Some(lease) = frontier.as_mut()
+                    {
+                        lease.mark_sharing_stopped();
                     }
-                };
+                    None
+                }
+                Ok(Err(reason)) => Some(reason),
+                Err(_) => {
+                    if sharing_was_running
+                        && state.sharing.read().await.is_none()
+                        && let Some(lease) = frontier.as_mut()
+                    {
+                        lease.mark_sharing_stopped();
+                    }
+                    // Kinds/counts only (PHI); recovery mirrors quit.
+                    tracing::warn!(
+                        timeout_secs = QUIT_SETTLE_TIMEOUT.as_secs(),
+                        "window-close settle timed out — proceeding to close"
+                    );
+                    None
+                }
+            };
             // C2 (Stage17 R3): FINAL live retry-draft check AFTER the
             // pipeline/sharing settle — any stored retry draft or active
             // post-inference publish blocks close so completed work is never
@@ -469,7 +549,11 @@ pub(crate) async fn on_close_requested(app: &tauri::AppHandle, window: &tauri::W
             match settle_refusal {
                 Some(reason) => Some(reason),
                 None => {
-                    let remaining = state.edit_coordinator.persist_all_retry_drafts().await;
+                    let remaining = super::edit_barrier::persist_retry_drafts_bounded(
+                        &state,
+                        QUIT_SETTLE_TIMEOUT,
+                    )
+                    .await;
                     if remaining > 0 {
                         tracing::info!(
                             retry_draft_count = remaining,
@@ -581,7 +665,7 @@ async fn quit_sequence(app: tauri::AppHandle, gate: super::edit_barrier::ExitGat
 
     // Edits have their OWN refusal-on-timeout barrier; only recoverable
     // pipeline/sharing work runs under the historical proceed-on-timeout.
-    let frontier = match prepare_quit_frontier(&app, &state).await {
+    let mut frontier = match prepare_quit_frontier(&app, &state).await {
         Ok(lease) => lease,
         Err(reason) => {
             show_refusal_dialog(&app, reason);
@@ -594,28 +678,41 @@ async fn quit_sequence(app: tauri::AppHandle, gate: super::edit_barrier::ExitGat
     // retry-draft / active-publish barrier so only actual stored retry drafts
     // or active post-inference publishes block exit — never cancellable
     // pre-inference pipelines.
-    let refusal = match tokio::time::timeout(QUIT_SETTLE_TIMEOUT, settle_recoverable(&state)).await
-    {
-        Ok(Ok(())) => None,
-        Ok(Err(reason)) => Some(reason),
-        Err(_) => {
-            // Kinds/counts only (PHI): what was still settling is
-            // recoverable by the boot sweeps named in the module docs.
-            tracing::warn!(
-                timeout_secs = QUIT_SETTLE_TIMEOUT.as_secs(),
-                pipelines_cancelled = cancelled_pipeline_count(&state),
-                "quit settle timed out — proceeding to exit"
-            );
-            None
-        }
-    };
+    let sharing_was_running = state.sharing.read().await.is_some();
+    let refusal =
+        match tokio::time::timeout(QUIT_SETTLE_TIMEOUT, settle_recoverable_with_report(&state))
+            .await
+        {
+            Ok(Ok(report)) => {
+                if report.sharing_was_stopped {
+                    frontier.mark_sharing_stopped();
+                }
+                None
+            }
+            Ok(Err(reason)) => Some(reason),
+            Err(_) => {
+                if sharing_was_running && state.sharing.read().await.is_none() {
+                    frontier.mark_sharing_stopped();
+                }
+                // Kinds/counts only (PHI): what was still settling is
+                // recoverable by the boot sweeps named in the module docs.
+                tracing::warn!(
+                    timeout_secs = QUIT_SETTLE_TIMEOUT.as_secs(),
+                    pipelines_cancelled = cancelled_pipeline_count(&state),
+                    "quit settle timed out — proceeding to exit"
+                );
+                None
+            }
+        };
     // C2 (Stage17 R3): FINAL live retry-draft check AFTER the settle — any
     // stored retry draft or active post-inference publish must block the exit,
     // never losing completed output.
     let refusal = match refusal {
         Some(reason) => Some(reason),
         None => {
-            let remaining = state.edit_coordinator.persist_all_retry_drafts().await;
+            let remaining =
+                super::edit_barrier::persist_retry_drafts_bounded(&state, QUIT_SETTLE_TIMEOUT)
+                    .await;
             if remaining > 0 {
                 tracing::info!(
                     retry_draft_count = remaining,
@@ -704,7 +801,14 @@ pub(crate) async fn preflight_for_quit(state: &AppState) -> Result<(), QuitRefus
     Ok(())
 }
 
+#[cfg(test)]
 pub(crate) async fn settle_recoverable(state: &AppState) -> Result<(), QuitRefusal> {
+    settle_recoverable_with_report(state).await.map(|_| ())
+}
+
+pub(crate) async fn settle_recoverable_with_report(
+    state: &AppState,
+) -> Result<SettleReport, QuitRefusal> {
     // Step 3a — REFUSE over live capture. Medical recordings and
     // translation captures share `recording_active`; finalization lives
     // in the stop path's task, not under our control.
@@ -720,10 +824,11 @@ pub(crate) async fn settle_recoverable(state: &AppState) -> Result<(), QuitRefus
     }
 
     // Step 3b — CANCEL pipelines, standalone generations, chat streams,
-    // active OCR batches, model downloads, and the standalone letter writer
-    // BEFORE `stop_sharing_inner` (accept-and-recover: boot sweeps pick up
-    // any partial artifacts on next launch, and cancelling model downloads
-    // prevents long transfers from starving shutdown).
+    // active OCR batches, screenshot OCR (and drain its subprocess / temp
+    // PNG / overlay / pill cleanup), model downloads, and the standalone
+    // letter writer BEFORE `stop_sharing_inner` (accept-and-recover: boot
+    // sweeps pick up any partial artifacts on next launch, and cancelling
+    // model downloads prevents long transfers from starving shutdown).
     let pipelines = cancel_inflight_pipelines(state);
     let generations = cancel_inflight_generations(state);
     let chat = cancel_active_chat_stream(state);
@@ -737,21 +842,51 @@ pub(crate) async fn settle_recoverable(state: &AppState) -> Result<(), QuitRefus
             );
             false
         });
+    let screenshot_ocr = super::screenshot_ocr::cancel_and_drain_for_shutdown(
+        super::screenshot_ocr::SCREENSHOT_OCR_SHUTDOWN_DRAIN_TIMEOUT,
+    )
+    .await;
+    // Stop any initialized local TTS read-aloud BEFORE `stop_sharing_inner` so
+    // confidential patient audio is silenced immediately (even if sharing stop
+    // blocks until `QUIT_SETTLE_TIMEOUT`). Keeps the singleton provider in
+    // `state.tts` so a subsequent post-settle refusal (e.g. unpersisted retry
+    // drafts) leaves TTS usable without re-registering macOS's single-use
+    // ObjC delegate class.
+    let tts_stopped = stop_tts_for_shutdown(state).await;
+    // Shred any retained Translate-tab `StoppedPendingRetry` plaintext WAV and
+    // arm cancellation on an in-flight `Processing` utterance so no unencrypted
+    // utterance audio survives quit/close/restart.
+    let translation_retry_cleaned =
+        super::translation::shred_pending_retry_for_shutdown(state).await;
     if pipelines > 0
         || generations > 0
         || chat
         || ocr_batches > 0
+        || screenshot_ocr.cancelled
         || model_downloads > 0
         || letter_writer
+        || tts_stopped
+        || translation_retry_cleaned
     {
         tracing::info!(
             pipelines_cancelled = pipelines,
             generations_cancelled = generations,
             chat_cancelled = chat,
             ocr_batches_cancelled = ocr_batches,
+            screenshot_ocr_cancelled = screenshot_ocr.cancelled,
+            screenshot_ocr_drained = screenshot_ocr.drained,
             model_downloads_cancelled = model_downloads,
             letter_writer_cancelled = letter_writer,
+            tts_stopped = tts_stopped,
+            translation_retry_cleaned = translation_retry_cleaned,
             "cancelled in-flight work before quit"
+        );
+    }
+    if screenshot_ocr.cancelled && !screenshot_ocr.drained {
+        tracing::warn!(
+            timeout_ms =
+                super::screenshot_ocr::SCREENSHOT_OCR_SHUTDOWN_DRAIN_TIMEOUT.as_millis() as u64,
+            "screenshot OCR cleanup drain timed out during quit — continuing"
         );
     }
 
@@ -772,14 +907,92 @@ pub(crate) async fn settle_recoverable(state: &AppState) -> Result<(), QuitRefus
     // (`sharing-server.json`) is deliberately NOT cleared — quit stops
     // keep the marker so office-server mode auto-resumes on next launch;
     // only the explicit Stop sharing command clears it.
+    let sharing_was_running = state.sharing.read().await.is_some();
     if let Err(e) = super::sharing::stop_sharing_inner(state).await {
         tracing::warn!(
             error_kind = e.kind_str(),
             "sharing stop failed during quit — continuing"
         );
     }
+    let sharing_was_stopped = sharing_was_running && state.sharing.read().await.is_none();
 
-    Ok(())
+    Ok(SettleReport {
+        sharing_was_stopped,
+    })
+}
+
+/// Best-effort bounded stop of any initialized local TTS playback during
+/// coordinated quit / close / restart. Never spawns the OS speech engine if
+/// `state.tts` is `None`, and bounds both mutex acquisition (in case
+/// `get_or_init_tts` is mid-init) and `tts.stop()` so a wedged OS speech
+/// engine cannot hang shutdown.
+async fn stop_tts_for_shutdown(state: &AppState) -> bool {
+    stop_tts_for_shutdown_with_timeout(state, TTS_SHUTDOWN_STOP_TIMEOUT).await
+}
+
+async fn stop_tts_for_shutdown_with_timeout(state: &AppState, timeout: Duration) -> bool {
+    let result = tokio::time::timeout(timeout, async {
+        let tts = state.tts.lock().await.clone();
+        let Some(tts) = tts else {
+            return Ok(false);
+        };
+        tts.stop().await.map(|()| true)
+    })
+    .await;
+
+    match result {
+        Ok(Ok(stopped)) => stopped,
+        Ok(Err(e)) => {
+            tracing::warn!(
+                error_kind = e.kind_str(),
+                "local TTS stop failed during quit — continuing"
+            );
+            false
+        }
+        Err(_) => {
+            tracing::warn!(
+                timeout_ms = timeout.as_millis() as u64,
+                "local TTS stop timed out during quit — continuing"
+            );
+            false
+        }
+    }
+}
+
+/// Best-effort synchronous local TTS stop and seal for Tauri's `RunEvent::Exit`
+/// callback (cannot `.await`, and catches any exit path that bypassed
+/// `settle_recoverable` or any speech started during teardown). Sealing
+/// ensures no racing Tokio task can enqueue new TTS speech between
+/// `RunEvent::Exit` and process termination. Uses `try_state` (safe on
+/// recovery/fatal/restore boots) and `try_lock` (never blocks if
+/// `get_or_init_tts` holds the mutex).
+pub(crate) fn stop_tts_sync_on_exit(app: &tauri::AppHandle) {
+    let Some(state) = app.try_state::<AppState>() else {
+        return;
+    };
+    stop_tts_sync_if_initialized(&state, TTS_EXIT_SYNC_STOP_TIMEOUT);
+}
+
+pub(crate) fn stop_tts_sync_if_initialized(state: &AppState, timeout: Duration) -> bool {
+    let Ok(guard) = state.tts.try_lock() else {
+        tracing::warn!(
+            contended = true,
+            "local TTS mutex contended at exit — skipping sync stop"
+        );
+        return false;
+    };
+    let Some(tts) = guard.clone() else {
+        return false;
+    };
+    drop(guard);
+    if let Err(e) = tts.stop_and_seal_blocking(timeout) {
+        tracing::warn!(
+            error_kind = e.kind_str(),
+            "local TTS sync stop failed during exit — continuing"
+        );
+        return false;
+    }
+    true
 }
 
 /// Fire every registered pipeline cancel token; returns how many. Uses
@@ -1012,6 +1225,7 @@ mod tests {
     /// zero exactly when the export's write window ends.
     #[test]
     fn file_export_counter_tracks_raii_guard() {
+        let _serial = medical_security::keychain::serial_test_lock();
         let before = file_export_in_flight();
         {
             let _t = track_file_export();
@@ -1020,6 +1234,33 @@ mod tests {
             assert_eq!(file_export_in_flight(), before + 2);
         }
         assert_eq!(file_export_in_flight(), before);
+    }
+
+    /// Run an async settle test under `serial_test_lock()` on a dedicated
+    /// current-thread Tokio runtime so the `std::sync::MutexGuard` is never
+    /// held across an async worker yield and process-global shutdown statics
+    /// (`QUITTING`, `FILE_EXPORT_IN_FLIGHT`, `SCREENSHOT_OCR_TRACKER`,
+    /// `ACTIVE_OCR_BATCHES`) cannot race across parallel tests.
+    fn run_serialized_quit_test<F, Fut>(f: F)
+    where
+        F: FnOnce() -> Fut,
+        Fut: std::future::Future<Output = ()>,
+    {
+        let _serial = medical_security::keychain::serial_test_lock();
+        struct ClearQuittingGuard;
+        impl Drop for ClearQuittingGuard {
+            fn drop(&mut self) {
+                restart::clear_quitting();
+            }
+        }
+        let _clear = ClearQuittingGuard;
+        restart::clear_quitting();
+
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .expect("tokio runtime");
+        rt.block_on(f());
     }
 
     // ── settle_for_quit (steps 3–5) against a real AppState ────────────
@@ -1089,99 +1330,158 @@ mod tests {
         }
     }
 
-    #[tokio::test]
-    async fn settle_refuses_over_live_recording() {
-        let state = quit_test_state().await;
-        *state.recording_active.lock().await = true;
-        assert_eq!(
-            settle_for_quit(&state).await,
-            Err(QuitRefusal::RecordingActive)
-        );
+    #[test]
+    fn settle_refuses_over_live_recording() {
+        run_serialized_quit_test(|| async {
+            let state = quit_test_state().await;
+            *state.recording_active.lock().await = true;
+            assert_eq!(
+                settle_for_quit(&state).await,
+                Err(QuitRefusal::RecordingActive)
+            );
+        });
     }
 
-    #[tokio::test]
-    async fn settle_refuses_over_in_flight_export() {
-        let state = quit_test_state().await;
-        let _export = track_file_export();
-        assert_eq!(
-            settle_for_quit(&state).await,
-            Err(QuitRefusal::ExportInFlight)
-        );
+    #[test]
+    fn settle_refuses_over_in_flight_export() {
+        run_serialized_quit_test(|| async {
+            let state = quit_test_state().await;
+            let _export = track_file_export();
+            assert_eq!(
+                settle_for_quit(&state).await,
+                Err(QuitRefusal::ExportInFlight)
+            );
+        });
     }
 
-    #[tokio::test]
-    async fn settle_cancels_pipelines_and_chat_then_settles() {
-        let state = quit_test_state().await;
-        let pipeline_token = CancellationToken::new();
-        let chat_token = CancellationToken::new();
-        let agent_token = CancellationToken::new();
-        let ocr_token = CancellationToken::new();
-        let _ocr_guard = super::super::ocr::register_test_ocr_batch(ocr_token.clone());
-        let model_slot = super::super::models::model_download_registry()
-            .try_acquire("test-quit-model-download")
-            .expect("acquire test model download slot");
-        let model_token = model_slot.token();
-        let letter_writer_token = CancellationToken::new();
-        *state.letter_writer_cancel.lock().unwrap() = Some(letter_writer_token.clone());
-        state
-            .pipeline_cancels
-            .lock()
-            .unwrap()
-            .insert("r1".to_string(), pipeline_token.clone());
-        *state.chat_stream_cancel.lock().unwrap() = Some((1, "s1".to_string(), chat_token.clone()));
-        state
-            .chat_agent_cancels
-            .lock()
-            .unwrap()
-            .insert(1, agent_token.clone());
+    #[test]
+    fn settle_cancels_pipelines_and_chat_then_settles() {
+        run_serialized_quit_test(|| async {
+            let state = quit_test_state().await;
+            let pipeline_token = CancellationToken::new();
+            let chat_token = CancellationToken::new();
+            let agent_token = CancellationToken::new();
+            let ocr_token = CancellationToken::new();
+            let _ocr_guard = super::super::ocr::register_test_ocr_batch(ocr_token.clone());
+            let model_slot = super::super::models::model_download_registry()
+                .try_acquire("test-quit-model-download")
+                .expect("acquire test model download slot");
+            let model_token = model_slot.token();
+            let letter_writer_token = CancellationToken::new();
+            *state.letter_writer_cancel.lock().unwrap() = Some(letter_writer_token.clone());
+            state
+                .pipeline_cancels
+                .lock()
+                .unwrap()
+                .insert("r1".to_string(), pipeline_token.clone());
+            *state.chat_stream_cancel.lock().unwrap() =
+                Some((1, "s1".to_string(), chat_token.clone()));
+            state
+                .chat_agent_cancels
+                .lock()
+                .unwrap()
+                .insert(1, agent_token.clone());
 
-        // Empty sharing slot + no pending edit: the settle runs to Ok and
-        // `stop_sharing_inner` completes (writes to the cfg(test) app-data
-        // tempdir, never the developer's real one).
-        settle_for_quit(&state)
-            .await
-            .expect("idle state must settle cleanly");
-        assert!(pipeline_token.is_cancelled());
-        assert!(chat_token.is_cancelled());
-        assert!(agent_token.is_cancelled());
-        assert!(ocr_token.is_cancelled());
-        assert!(
-            model_token.is_cancelled(),
-            "settle_recoverable must cancel active model downloads before stopping sharing"
-        );
-        assert!(
-            letter_writer_token.is_cancelled(),
-            "settle_recoverable must cancel active letter writer runs before stopping sharing"
-        );
-        drop(model_slot);
+            // Empty sharing slot + no pending edit: the settle runs to Ok and
+            // `stop_sharing_inner` completes (writes to the cfg(test) app-data
+            // tempdir, never the developer's real one).
+            settle_for_quit(&state)
+                .await
+                .expect("idle state must settle cleanly");
+            assert!(pipeline_token.is_cancelled());
+            assert!(chat_token.is_cancelled());
+            assert!(agent_token.is_cancelled());
+            assert!(ocr_token.is_cancelled());
+            assert!(
+                model_token.is_cancelled(),
+                "settle_recoverable must cancel active model downloads before stopping sharing"
+            );
+            assert!(
+                letter_writer_token.is_cancelled(),
+                "settle_recoverable must cancel active letter writer runs before stopping sharing"
+            );
+            drop(model_slot);
+        });
     }
 
-    #[tokio::test]
-    async fn settle_cancels_active_generation_locks() {
-        let state = quit_test_state().await;
-        let gen_token_1 = CancellationToken::new();
-        let gen_token_2 = CancellationToken::new();
-        let disarmed_token = CancellationToken::new();
-        disarmed_token.cancel();
-        {
-            let mut locks = state.generation_locks.lock().unwrap();
-            locks.insert("rec-a".to_string(), gen_token_1.clone());
-            locks.insert("rec-b".to_string(), gen_token_2.clone());
-            locks.insert("rec-publishing".to_string(), disarmed_token.clone());
-        }
+    #[test]
+    fn settle_cancels_and_drains_active_screenshot_ocr_and_shreds_temp_file() {
+        use std::sync::Arc;
+        use std::sync::atomic::{AtomicBool, Ordering};
 
-        settle_for_quit(&state)
-            .await
-            .expect("active generations must cancel cleanly on quit");
-        assert!(
-            gen_token_1.is_cancelled(),
-            "first standalone generation token must be cancelled by settle_recoverable"
-        );
-        assert!(
-            gen_token_2.is_cancelled(),
-            "second standalone generation token must be cancelled by settle_recoverable"
-        );
-        assert!(disarmed_token.is_cancelled());
+        run_serialized_quit_test(|| async {
+            let state = quit_test_state().await;
+            let slot = match super::super::screenshot_ocr::try_acquire_global_test_slot() {
+                super::super::screenshot_ocr::AcquireOutcome::Acquired(s) => s,
+                _ => panic!("screenshot OCR global slot must be idle"),
+            };
+            let token = slot.cancel_token();
+            let tmp = tempfile::tempdir().unwrap();
+            let temp_png = tmp.path().join("capture-quit.png");
+            std::fs::write(&temp_png, b"synthetic-screenshot-phi").unwrap();
+            let temp_png_task = temp_png.clone();
+            let cleaned_up = Arc::new(AtomicBool::new(false));
+            let cleaned_up_task = Arc::clone(&cleaned_up);
+
+            let worker = tokio::spawn(async move {
+                token.cancelled().await;
+                tokio::time::sleep(Duration::from_millis(20)).await;
+                let _ = medical_security::file_crypto::shred_and_unlink(&temp_png_task);
+                cleaned_up_task.store(true, Ordering::SeqCst);
+                drop(slot);
+            });
+
+            settle_for_quit(&state)
+                .await
+                .expect("settle_for_quit must cancel and drain active screenshot OCR");
+
+            // Assert BEFORE awaiting `worker` so a broken drain that returns
+            // early cannot pass vacuously by waiting on `worker.await`.
+            assert!(
+                cleaned_up.load(Ordering::SeqCst),
+                "quit settle must wait for screenshot OCR cleanup before returning"
+            );
+            assert!(
+                !temp_png.exists(),
+                "screenshot temp PNG must be shredded and unlinked before quit proceeds"
+            );
+            assert!(
+                !super::super::screenshot_ocr::is_global_in_flight(),
+                "screenshot OCR in-flight slot must be released after quit settle"
+            );
+
+            worker.await.expect("screenshot OCR worker must finish");
+        });
+    }
+
+    #[test]
+    fn settle_cancels_active_generation_locks() {
+        run_serialized_quit_test(|| async {
+            let state = quit_test_state().await;
+            let gen_token_1 = CancellationToken::new();
+            let gen_token_2 = CancellationToken::new();
+            let disarmed_token = CancellationToken::new();
+            disarmed_token.cancel();
+            {
+                let mut locks = state.generation_locks.lock().unwrap();
+                locks.insert("rec-a".to_string(), gen_token_1.clone());
+                locks.insert("rec-b".to_string(), gen_token_2.clone());
+                locks.insert("rec-publishing".to_string(), disarmed_token.clone());
+            }
+
+            settle_for_quit(&state)
+                .await
+                .expect("active generations must cancel cleanly on quit");
+            assert!(
+                gen_token_1.is_cancelled(),
+                "first standalone generation token must be cancelled by settle_recoverable"
+            );
+            assert!(
+                gen_token_2.is_cancelled(),
+                "second standalone generation token must be cancelled by settle_recoverable"
+            );
+            assert!(disarmed_token.is_cancelled());
+        });
     }
 
     /// High #10-2 / Decision #3 regression: a pre-inference reservation held
@@ -1189,45 +1489,47 @@ mod tests {
     /// `RetryDraftsUnpersisted` refusal — quit must cancel the pipeline and
     /// settle cleanly. Once the reservation promotes to active publication
     /// (`enter_publication`), quit MUST refuse with `RetryDraftsUnpersisted`.
-    #[tokio::test]
-    async fn settle_cancels_pre_inference_pipeline_and_blocks_active_publish() {
-        let state = quit_test_state().await;
-        let pipeline_token = CancellationToken::new();
-        state
-            .pipeline_cancels
-            .lock()
-            .unwrap()
-            .insert("r-pre".to_string(), pipeline_token.clone());
+    #[test]
+    fn settle_cancels_pre_inference_pipeline_and_blocks_active_publish() {
+        run_serialized_quit_test(|| async {
+            let state = quit_test_state().await;
+            let pipeline_token = CancellationToken::new();
+            state
+                .pipeline_cancels
+                .lock()
+                .unwrap()
+                .insert("r-pre".to_string(), pipeline_token.clone());
 
-        let mut reservation = state
-            .edit_coordinator
-            .reserve_retry_capacity()
-            .expect("reserve");
-        reservation.mark_pre_inference();
+            let mut reservation = state
+                .edit_coordinator
+                .reserve_retry_capacity()
+                .expect("reserve");
+            reservation.mark_pre_inference();
 
-        // Pre-inference: quit cancels the pipeline and settles cleanly.
-        settle_for_quit(&state)
-            .await
-            .expect("pre-inference pipeline must cancel cleanly on quit");
-        assert!(
-            pipeline_token.is_cancelled(),
-            "quit must fire the pipeline cancel token"
-        );
-        assert_eq!(
-            state.edit_coordinator.persist_all_retry_drafts().await,
-            0,
-            "pre-inference reservation must not trigger RetryDraftsUnpersisted"
-        );
+            // Pre-inference: quit cancels the pipeline and settles cleanly.
+            settle_for_quit(&state)
+                .await
+                .expect("pre-inference pipeline must cancel cleanly on quit");
+            assert!(
+                pipeline_token.is_cancelled(),
+                "quit must fire the pipeline cancel token"
+            );
+            assert_eq!(
+                state.edit_coordinator.persist_all_retry_drafts().await,
+                0,
+                "pre-inference reservation must not trigger RetryDraftsUnpersisted"
+            );
 
-        // Post-inference active publish: quit must refuse.
-        reservation.enter_publication();
-        assert_eq!(
-            settle_for_quit(&state).await,
-            Err(QuitRefusal::RetryDraftsUnpersisted { count: 1 }),
-            "active post-inference publication must block quit"
-        );
-        drop(reservation);
-        assert_eq!(state.edit_coordinator.persist_all_retry_drafts().await, 0);
+            // Post-inference active publish: quit must refuse.
+            reservation.enter_publication();
+            assert_eq!(
+                settle_for_quit(&state).await,
+                Err(QuitRefusal::RetryDraftsUnpersisted { count: 1 }),
+                "active post-inference publication must block quit"
+            );
+            drop(reservation);
+            assert_eq!(state.edit_coordinator.persist_all_retry_drafts().await, 0);
+        });
     }
 
     /// The hard bound (step 7): `stop_sharing_inner` waits out the
@@ -1235,25 +1537,27 @@ mod tests {
     /// unbounded — the production timeout in `quit_sequence` exists for
     /// exactly this shape. Drives the SAME settle function under the
     /// SAME `tokio::time::timeout` wrapper, with the lock wedged.
-    #[tokio::test]
-    async fn settle_is_bounded_when_sharing_stop_blocks() {
-        let state = quit_test_state().await;
-        // Wedge the lifecycle lock the way a slow `start_sharing_inner`
-        // would: a task holds it (almost) forever.
-        let lock = std::sync::Arc::clone(&state.sharing_lifecycle);
-        let wedger = tokio::spawn(async move {
-            let _guard = lock.lock().await;
-            tokio::time::sleep(Duration::from_secs(3600)).await;
-        });
-        tokio::time::sleep(Duration::from_millis(50)).await; // let it acquire
+    #[test]
+    fn settle_is_bounded_when_sharing_stop_blocks() {
+        run_serialized_quit_test(|| async {
+            let state = quit_test_state().await;
+            // Wedge the lifecycle lock the way a slow `start_sharing_inner`
+            // would: a task holds it (almost) forever.
+            let lock = std::sync::Arc::clone(&state.sharing_lifecycle);
+            let wedger = tokio::spawn(async move {
+                let _guard = lock.lock().await;
+                tokio::time::sleep(Duration::from_secs(3600)).await;
+            });
+            tokio::time::sleep(Duration::from_millis(50)).await; // let it acquire
 
-        let result =
-            tokio::time::timeout(Duration::from_millis(400), settle_for_quit(&state)).await;
-        assert!(
-            result.is_err(),
-            "settle must be time-bounded when the sharing stop blocks"
-        );
-        wedger.abort();
+            let result =
+                tokio::time::timeout(Duration::from_millis(400), settle_for_quit(&state)).await;
+            assert!(
+                result.is_err(),
+                "settle must be time-bounded when the sharing stop blocks"
+            );
+            wedger.abort();
+        });
     }
 
     // ── window-close path (2026-10-14 close-while-recording fix) ───────
@@ -1264,19 +1568,21 @@ mod tests {
     /// refusal KEEPS the window open — AND the edit must be put back,
     /// never carried into a dying webview. A pending edit against a
     /// recording id with no DB row is the deterministic flush failure.
-    #[tokio::test]
-    async fn close_settle_refuses_and_keeps_pending_edit_when_flush_fails() {
-        let state = quit_test_state().await;
-        *state.pending_edit.lock().await = Some(crate::state::PendingEdit {
-            recording_id: "no-such-row".to_string(),
-            field: "soap".to_string(),
-            value: "x".to_string(),
+    #[test]
+    fn close_settle_refuses_and_keeps_pending_edit_when_flush_fails() {
+        run_serialized_quit_test(|| async {
+            let state = quit_test_state().await;
+            *state.pending_edit.lock().await = Some(crate::state::PendingEdit {
+                recording_id: "no-such-row".to_string(),
+                field: "soap".to_string(),
+                value: "x".to_string(),
+            });
+            assert_eq!(settle_for_quit(&state).await, Err(QuitRefusal::SaveFailed));
+            assert!(
+                state.pending_edit.lock().await.is_some(),
+                "a refused close must put the pending edit back — never lose it"
+            );
         });
-        assert_eq!(settle_for_quit(&state).await, Err(QuitRefusal::SaveFailed));
-        assert!(
-            state.pending_edit.lock().await.is_some(),
-            "a refused close must put the pending edit back — never lose it"
-        );
     }
 
     /// Structural pin on the close entry point (needs a live
@@ -1439,5 +1745,475 @@ mod tests {
             "EDIT_FRONTIER_REFUSED: edits retained; save/reconcile then retry".into(),
         );
         assert_eq!(map_exit_refusal(&save_err), QuitRefusal::SaveFailed);
+    }
+
+    #[test]
+    fn settle_stops_initialized_tts_and_preserves_singleton() {
+        use std::sync::Arc;
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
+        run_serialized_quit_test(|| async {
+            let state = quit_test_state().await;
+            let stop_calls = Arc::new(AtomicUsize::new(0));
+            let stop_calls_hook = Arc::clone(&stop_calls);
+            let tts = medical_tts_providers::local_tts::LocalTtsProvider::new_stop_hook_for_test(
+                move || {
+                    stop_calls_hook.fetch_add(1, Ordering::SeqCst);
+                    Ok(())
+                },
+            )
+            .expect("test hook TTS provider");
+            *state.tts.lock().await = Some(Arc::new(tts));
+
+            settle_for_quit(&state)
+                .await
+                .expect("settle_for_quit must stop initialized TTS cleanly");
+            assert_eq!(
+                stop_calls.load(Ordering::SeqCst),
+                1,
+                "settle_recoverable must stop initialized local TTS"
+            );
+            assert!(
+                state.tts.lock().await.is_some(),
+                "settle_recoverable must keep the TTS singleton intact in case a post-settle check refuses quit"
+            );
+        });
+    }
+
+    #[test]
+    fn settle_is_noop_when_tts_is_uninitialized() {
+        run_serialized_quit_test(|| async {
+            let state = quit_test_state().await;
+            assert!(state.tts.lock().await.is_none());
+
+            settle_for_quit(&state)
+                .await
+                .expect("settle_for_quit must succeed when TTS is uninitialized");
+            assert!(
+                state.tts.lock().await.is_none(),
+                "settle_recoverable must never initialize TTS during quit"
+            );
+        });
+    }
+
+    #[test]
+    fn stop_tts_for_shutdown_is_bounded_when_mutex_contended_or_engine_wedged() {
+        use std::sync::Arc;
+        use std::sync::mpsc;
+        use std::time::Instant;
+
+        run_serialized_quit_test(|| async {
+            // 1. Contended `state.tts` mutex (simulates slow `get_or_init_tts`).
+            let state = quit_test_state().await;
+            let tts_lock = Arc::clone(&state.tts);
+            let holder = tokio::spawn(async move {
+                let _guard = tts_lock.lock().await;
+                tokio::time::sleep(Duration::from_secs(60)).await;
+            });
+            tokio::time::sleep(Duration::from_millis(20)).await;
+
+            let start = Instant::now();
+            let stopped =
+                stop_tts_for_shutdown_with_timeout(&state, Duration::from_millis(80)).await;
+            assert!(!stopped, "contended TTS lock must time out cleanly");
+            assert!(
+                start.elapsed() < Duration::from_secs(1),
+                "shutdown TTS stop must be bounded when state.tts mutex is held"
+            );
+            holder.abort();
+            let _ = holder.await;
+
+            // 2. Wedged OS TTS engine (`stop()` blocks longer than timeout).
+            let (release_tx, release_rx) = mpsc::channel::<()>();
+            let wedged_tts =
+                medical_tts_providers::local_tts::LocalTtsProvider::new_stop_hook_for_test(
+                    move || {
+                        let _ = release_rx.recv_timeout(Duration::from_secs(5));
+                        Ok(())
+                    },
+                )
+                .expect("wedged test hook TTS provider");
+            *state.tts.lock().await = Some(Arc::new(wedged_tts));
+
+            let start2 = Instant::now();
+            let stopped2 =
+                stop_tts_for_shutdown_with_timeout(&state, Duration::from_millis(80)).await;
+            assert!(!stopped2, "wedged TTS stop must time out cleanly");
+            assert!(
+                start2.elapsed() < Duration::from_secs(1),
+                "shutdown TTS stop must be bounded when OS speech engine hangs"
+            );
+            let _ = release_tx.send(());
+        });
+    }
+
+    #[test]
+    fn stop_tts_sync_if_initialized_handles_none_contended_and_active() {
+        use std::sync::Arc;
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
+        run_serialized_quit_test(|| async {
+            let state = quit_test_state().await;
+
+            // Uninitialized -> false, no panic, stays None.
+            assert!(!stop_tts_sync_if_initialized(
+                &state,
+                Duration::from_millis(200)
+            ));
+
+            // Initialized -> stops synchronously and returns true.
+            let stop_calls = Arc::new(AtomicUsize::new(0));
+            let stop_calls_hook = Arc::clone(&stop_calls);
+            let tts = medical_tts_providers::local_tts::LocalTtsProvider::new_stop_hook_for_test(
+                move || {
+                    stop_calls_hook.fetch_add(1, Ordering::SeqCst);
+                    Ok(())
+                },
+            )
+            .expect("test hook TTS provider");
+            *state.tts.lock().await = Some(Arc::new(tts));
+
+            assert!(stop_tts_sync_if_initialized(&state, Duration::from_secs(1)));
+            assert_eq!(stop_calls.load(Ordering::SeqCst), 1);
+
+            // Contended mutex -> try_lock skips immediately without blocking.
+            let _held = state.tts.lock().await;
+            assert!(!stop_tts_sync_if_initialized(
+                &state,
+                Duration::from_secs(1)
+            ));
+            assert_eq!(stop_calls.load(Ordering::SeqCst), 1);
+        });
+    }
+
+    #[test]
+    fn stop_tts_sync_seals_on_exit_while_settle_keeps_tts_usable() {
+        use medical_core::types::tts::TtsConfig;
+        use std::sync::Arc;
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
+        run_serialized_quit_test(|| async {
+            let state = quit_test_state().await;
+            let stop_calls = Arc::new(AtomicUsize::new(0));
+            let stop_calls_hook = Arc::clone(&stop_calls);
+            let tts = Arc::new(
+                medical_tts_providers::local_tts::LocalTtsProvider::new_stop_hook_for_test(
+                    move || {
+                        stop_calls_hook.fetch_add(1, Ordering::SeqCst);
+                        Ok(())
+                    },
+                )
+                .expect("test hook TTS provider"),
+            );
+            *state.tts.lock().await = Some(Arc::clone(&tts));
+
+            // 1. `settle_recoverable` (`stop_tts_for_shutdown`) stops WITHOUT
+            //    sealing so a post-settle refusal (e.g. unpersisted retry
+            //    drafts) leaves TTS usable.
+            settle_recoverable(&state)
+                .await
+                .expect("settle_recoverable must succeed");
+            assert_eq!(
+                stop_calls.load(Ordering::SeqCst),
+                1,
+                "settle_recoverable must stop initialized local TTS"
+            );
+            tts.synthesize("Still usable after refused quit", TtsConfig::default())
+                .await
+                .expect("settle_recoverable must not seal TTS");
+
+            // 2. `stop_tts_sync_if_initialized` (called by `RunEvent::Exit`)
+            //    both stops AND seals the provider so no racing task can
+            //    enqueue speech before process exit.
+            assert!(stop_tts_sync_if_initialized(&state, Duration::from_secs(1)));
+            assert_eq!(
+                stop_calls.load(Ordering::SeqCst),
+                2,
+                "stop_tts_sync_if_initialized must stop initialized local TTS"
+            );
+            let err = tts
+                .synthesize("Blocked after RunEvent::Exit seal", TtsConfig::default())
+                .await
+                .expect_err("synthesize after stop_tts_sync_if_initialized must fail");
+            assert!(
+                err.to_string().contains("shutting down"),
+                "expected shutting-down error after exit seal, got: {err}"
+            );
+        });
+    }
+
+    #[test]
+    fn lib_exit_event_wires_sync_tts_stop() {
+        let lib: String = include_str!("../lib.rs")
+            .lines()
+            .filter(|l| {
+                let t = l.trim_start();
+                !(t.starts_with("///") || t.starts_with("//!") || t.starts_with("//"))
+            })
+            .collect::<Vec<_>>()
+            .join("\n");
+        assert!(
+            lib.contains("tauri::RunEvent::Exit")
+                && lib.contains("crate::commands::quit::stop_tts_sync_on_exit("),
+            "lib.rs RunEvent::Exit must invoke stop_tts_sync_on_exit as a best-effort exit backstop"
+        );
+    }
+
+    #[test]
+    fn settle_does_not_refuse_stopped_pending_retry_and_shreds_wav_on_shutdown() {
+        run_serialized_quit_test(|| async {
+            let tmp = tempfile::tempdir().expect("tempdir");
+            let wav_path = tmp.path().join("utterance-quit-retry.wav");
+            std::fs::write(&wav_path, b"RIFF0000WAVEfake-phi-audio").expect("write wav");
+
+            let state = quit_test_state().await;
+            *state.active_translation_wav.lock().unwrap() = Some(wav_path.clone());
+            state.translation.lock().await.capture =
+                crate::state::TranslationCaptureSlot::StoppedPendingRetry(
+                    crate::state::StoppedTranslationCapture {
+                        wav_path: wav_path.clone(),
+                        speaker: medical_translation::session::Speaker::Patient,
+                        capture_secs: 3.0,
+                        started_at_ms: 1_700_000_000_000,
+                        no_speech_signal: false,
+                        stream_error: None,
+                    },
+                );
+
+            // `recording_active` is false for StoppedPendingRetry, so quit MUST
+            // NOT refuse with RecordingActive and MUST shred the plaintext WAV.
+            settle_for_quit(&state)
+                .await
+                .expect("StoppedPendingRetry must not block quit");
+            assert!(
+                !wav_path.exists(),
+                "settle_recoverable must shred StoppedPendingRetry WAV on shutdown"
+            );
+            assert!(state.translation.lock().await.capture.is_idle());
+            assert!(state.active_translation_wav.lock().unwrap().is_none());
+
+            // Also verify in-flight Processing gets `cancel_requested = true`
+            // during settle_for_quit (and does not block quit).
+            let proc_wav = tmp.path().join("utterance-quit-processing.wav");
+            state.translation.lock().await.capture =
+                crate::state::TranslationCaptureSlot::Processing {
+                    speaker: medical_translation::session::Speaker::Provider,
+                    wav_path: proc_wav,
+                    cancel_requested: false,
+                    mic_stopping: false,
+                };
+            settle_for_quit(&state)
+                .await
+                .expect("post-mic Processing must not block quit");
+            assert!(matches!(
+                state.translation.lock().await.capture,
+                crate::state::TranslationCaptureSlot::Processing {
+                    cancel_requested: true,
+                    ..
+                }
+            ));
+        });
+    }
+
+    #[test]
+    fn settle_unblocks_cleanly_after_discarding_unpersistable_retry_draft() {
+        run_serialized_quit_test(|| async {
+            let state = quit_test_state().await;
+            let rec = medical_core::types::recording::Recording::new(
+                "draft-discard-quit.wav",
+                std::path::PathBuf::from("/tmp/draft-discard-quit.wav"),
+            );
+            let inc = {
+                let conn = state.db.conn().expect("conn");
+                medical_db::recordings::RecordingsRepo::insert(&conn, &rec).expect("insert");
+                conn.execute_batch(
+                    "CREATE TRIGGER quit_block_draft_insert \
+                     BEFORE INSERT ON recording_generated_drafts \
+                     BEGIN SELECT RAISE(FAIL, 'synthetic db fault'); END;",
+                )
+                .expect("trigger");
+                medical_db::content_identity::ContentIdentityRepo::snapshot(&conn, &rec.id)
+                    .expect("snapshot")
+                    .incarnation
+            };
+
+            let job_id = uuid::Uuid::new_v4();
+            state
+                .edit_coordinator
+                .store_retry_draft(
+                    job_id,
+                    rec.id,
+                    inc,
+                    medical_db::content_identity::ContentField::SoapNote,
+                    "soap",
+                    "Held generated note body",
+                    "{}",
+                    0,
+                    "{}",
+                    "ollama",
+                    "llama3",
+                    "frontier_dirty_or_uncertain",
+                    "synthetic db fault",
+                )
+                .expect("store retry draft");
+
+            // While the unpersisted draft is kept, quit MUST refuse (data-loss
+            // protection remains intact).
+            assert_eq!(
+                settle_for_quit(&state).await,
+                Err(QuitRefusal::RetryDraftsUnpersisted { count: 1 }),
+                "unpersisted retry draft must refuse quit until saved or discarded"
+            );
+
+            // Discarding the draft removes it from retry memory; quit settle
+            // and the bounded post-settle drain must then complete immediately.
+            let removed = super::super::generated_drafts::discard_retry_generated_draft_inner(
+                &state,
+                super::super::generated_drafts::RetryDraftRequest {
+                    job_id: job_id.to_string(),
+                },
+            )
+            .expect("discard succeeds");
+            assert!(removed);
+
+            tokio::time::timeout(Duration::from_secs(2), settle_for_quit(&state))
+                .await
+                .expect("settle_for_quit must not hang after discarding retry draft")
+                .expect("settle_for_quit must succeed after discarding retry draft");
+            assert_eq!(
+                super::super::edit_barrier::persist_retry_drafts_bounded(
+                    &state,
+                    QUIT_SETTLE_TIMEOUT
+                )
+                .await,
+                0
+            );
+        });
+    }
+
+    /// #138.1 regression: when `exit_committed()` is true ONLY because an
+    /// un-exited `PREPARED_EXTERNAL_INSTALL` lease is held, Quit/Close must
+    /// atomically take over that lease instead of silently ignoring the user.
+    /// When `QUITTING` is held by a normal quit (no external-install lease),
+    /// takeover returns `None` so duplicate Quit/Close remains idempotent.
+    #[test]
+    fn quit_and_close_take_over_unexited_prepared_external_install_lease() {
+        run_serialized_quit_test(|| async {
+            struct SlotCleanup;
+            impl Drop for SlotCleanup {
+                fn drop(&mut self) {
+                    if let Some(lease) = restart::take_prepared_external_install_for_test() {
+                        lease.commit_and_forget();
+                    }
+                    restart::clear_quitting();
+                }
+            }
+            let _cleanup = SlotCleanup;
+
+            // Case 1: Normal quit owns QUITTING (no external-install lease) ->
+            // takeover returns None (duplicate quit/close stays ignored).
+            assert!(restart::try_mark_quitting());
+            assert!(restart::exit_committed());
+            assert!(
+                try_take_over_prepared_external_install().is_none(),
+                "normal quit must not be taken over as an external-install lease"
+            );
+            restart::clear_quitting();
+
+            // Case 2: PREPARED_EXTERNAL_INSTALL holds ClosingLease ->
+            // first Quit/Close takes over ownership; second sees None.
+            let db = std::sync::Arc::new(medical_db::Database::open_in_memory().expect("db"));
+            let coordinator =
+                std::sync::Arc::new(crate::edit_coordinator::EditCoordinator::new(db));
+            let live_diar =
+                std::sync::Arc::new(crate::live_diarization::LiveDiarizationManager::new());
+            let ctx = crate::edit_coordinator::TrustedContext {
+                webview_label: "main".into(),
+            };
+            let session = coordinator.begin_session(&ctx).await.expect("session");
+            coordinator
+                .ready_frontier(&ctx, session.session_id)
+                .await
+                .expect("ready");
+            assert!(restart::try_mark_quitting());
+            let gate = super::super::edit_barrier::ExitGate;
+            let (attempt, owner) = coordinator.begin_frontier().await.expect("frontier");
+            assert!(owner);
+            coordinator.seal_producer_admission();
+            live_diar.shutdown();
+
+            restart::store_prepared_external_install_for_test(
+                super::super::edit_barrier::ClosingLease::new_for_test(
+                    Some(gate),
+                    attempt,
+                    std::sync::Arc::clone(&coordinator),
+                    Some(std::sync::Arc::clone(&live_diar)),
+                    false,
+                ),
+            );
+            assert!(restart::exit_committed());
+            assert!(restart::has_prepared_external_install());
+
+            let taken = try_take_over_prepared_external_install()
+                .expect("Quit/Close must take over un-exited external-install lease");
+            assert!(
+                !restart::has_prepared_external_install(),
+                "slot must be empty after takeover"
+            );
+            assert!(
+                restart::exit_committed(),
+                "QUITTING must stay held by the taken lease with no TOCTOU gap"
+            );
+            assert!(
+                try_take_over_prepared_external_install().is_none(),
+                "second Quit/Close after takeover must be ignored"
+            );
+
+            // If close fails (`window.destroy()` error), resuming the taken
+            // lease cleanly unwinds QUITTING, frontier, and live diarization.
+            taken.resume().await;
+            assert!(!restart::exit_committed());
+            assert!(live_diar.insert_cached(
+                uuid::Uuid::new_v4(),
+                medical_core::types::PrecomputedDiarization {
+                    turns: vec![],
+                    exclusive_turns: None,
+                    engine: "community-1".into(),
+                },
+            ));
+        });
+    }
+
+    /// Structural pin (#138.1): both `on_quit_requested` and
+    /// `on_close_requested` must attempt `try_take_over_prepared_external_install`
+    /// when `restart::exit_committed()` is true rather than silently ignoring.
+    #[test]
+    fn quit_and_close_wire_prepared_external_install_takeover() {
+        let code: String = include_str!("quit.rs")
+            .lines()
+            .filter(|l| {
+                let t = l.trim_start();
+                !(t.starts_with("///") || t.starts_with("//!") || t.starts_with("//"))
+            })
+            .collect::<Vec<_>>()
+            .join("\n");
+        let quit_body = code
+            .split("pub fn on_quit_requested(")
+            .nth(1)
+            .and_then(|rest| rest.split("pub(crate) async fn on_close_requested(").next())
+            .expect("on_quit_requested must exist");
+        assert!(
+            quit_body.contains("try_take_over_prepared_external_install()"),
+            "on_quit_requested must take over an un-exited external-install lease"
+        );
+        let close_body = code
+            .split("pub(crate) async fn on_close_requested(")
+            .nth(1)
+            .and_then(|rest| rest.split("async fn close_through_guard(").next())
+            .expect("on_close_requested must exist");
+        assert!(
+            close_body.contains("try_take_over_prepared_external_install()"),
+            "on_close_requested must take over an un-exited external-install lease"
+        );
     }
 }

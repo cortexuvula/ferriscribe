@@ -242,6 +242,21 @@
       unmarkDraftBusy(d.jobId);
     }
   }
+
+  async function onDiscardRetry(d: DraftSummary) {
+    markDraftBusy(d.jobId);
+    try {
+      await generatedDrafts.discardRetry(d);
+      if (
+        previewDraft?.jobId === d.jobId ||
+        (d.draftId && (previewDraft?.draftId === d.draftId || inspection?.draftId === d.draftId))
+      ) {
+        closePreview();
+      }
+    } finally {
+      unmarkDraftBusy(d.jobId);
+    }
+  }
 </script>
 
 <svelte:window onkeydown={onKeydown} />
@@ -315,6 +330,15 @@
                 aria-label={`Retry saving the unsaved ${fieldLabel(d.field)} draft`}
               >
                 Retry Save Draft
+              </button>
+              <button
+                type="button"
+                class="btn secondary"
+                onclick={() => onDiscardRetry(d)}
+                disabled={isDraftBusy(d.jobId)}
+                aria-label={`Discard unsaved ${fieldLabel(d.field)} draft`}
+              >
+                Discard Draft
               </button>
             {/if}
           </div>

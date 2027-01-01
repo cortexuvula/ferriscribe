@@ -51,7 +51,11 @@
         Markdown.configure({ html: false, breaks: true }),
         SearchAndReplace.configure({
           searchResultClass: 'rich-editor-search-hit',
-          disableRegex: false,
+          // Literal search only: clinical notes routinely contain regex
+          // metacharacters (e.g. +, ++, (+), (-), [PHN], q.d., 5*10, a\b).
+          // Leaving disableRegex: false passes raw input to new RegExp(..., 'gui'),
+          // throwing SyntaxError inside ProseMirror's plugin apply().
+          disableRegex: true,
         }),
         Spellcheck.configure({
           onContextMenu: (req) => {

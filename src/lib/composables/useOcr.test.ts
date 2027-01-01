@@ -6,6 +6,17 @@ import type { OcrFileStatus } from '../components/OcrDropZone.svelte';
 
 const mockOcrDocuments = vi.fn();
 const mockCancelOcrDocuments = vi.fn().mockResolvedValue(undefined);
+const destroyCallbacks: Array<() => void> = [];
+
+vi.mock('svelte', async (importOriginal) => {
+  const actual = await importOriginal<typeof import('svelte')>();
+  return {
+    ...actual,
+    onDestroy: (fn: () => void) => {
+      destroyCallbacks.push(fn);
+    },
+  };
+});
 
 vi.mock('../api/ocr', () => ({
   ocrDocuments: (...args: unknown[]) => mockOcrDocuments(...args),
@@ -47,6 +58,7 @@ async function flush() {
 
 beforeEach(() => {
   vi.clearAllMocks();
+  destroyCallbacks.length = 0;
   vi.spyOn(console, 'error').mockImplementation(() => {});
 });
 
@@ -407,14 +419,22 @@ describe('useOcr', () => {
     ocr.clearOcr();
     expect(mockCancelOcrDocuments).not.toHaveBeenCalled();
 
-    // In-flight batch clear signals backend cancellation.
+    // In-flight batch clear signals backend cancellation with that run's batchId.
     const d = deferred<Awaited<ReturnType<typeof mockOcrDocuments>>>();
-    mockOcrDocuments.mockReturnValueOnce(d.promise);
+    let capturedBatchId: string | undefined;
+    mockOcrDocuments.mockImplementationOnce(
+      (_paths: string[], opts?: { batchId?: string }) => {
+        capturedBatchId = opts?.batchId;
+        return d.promise;
+      },
+    );
     ocr.handleOcrFilesSelected(['/tmp/large-scan.pdf']);
     expect(ocr.ocrLoading).toBe(true);
+    expect(capturedBatchId).toBeTruthy();
 
     ocr.clearOcr();
     expect(mockCancelOcrDocuments).toHaveBeenCalledTimes(1);
+    expect(mockCancelOcrDocuments).toHaveBeenCalledWith(capturedBatchId);
 
     // Completed batch clear does not re-trigger ocr_cancel.
     mockOcrDocuments.mockResolvedValueOnce([result('done.pdf', 'ok')]);
@@ -424,5 +444,215 @@ describe('useOcr', () => {
 
     ocr.clearOcr();
     expect(mockCancelOcrDocuments).toHaveBeenCalledTimes(1);
+  });
+
+  it('cross-tab isolation: clearing tab A cancels only tab A batch and leaves tab B undisturbed', async () => {
+    const dA = deferred<Awaited<ReturnType<typeof mockOcrDocuments>>>();
+    const dB = deferred<Awaited<ReturnType<typeof mockOcrDocuments>>>();
+    const calls: Array<{ batchId?: string; signal?: AbortSignal }> = [];
+
+    mockOcrDocuments
+      .mockImplementationOnce((_paths: string[], opts?: { batchId?: string; signal?: AbortSignal }) => {
+        calls.push({ batchId: opts?.batchId, signal: opts?.signal });
+        return dA.promise;
+      })
+      .mockImplementationOnce((_paths: string[], opts?: { batchId?: string; signal?: AbortSignal }) => {
+        calls.push({ batchId: opts?.batchId, signal: opts?.signal });
+        return dB.promise;
+      });
+
+    const tabA = useOcr();
+    const tabB = useOcr();
+
+    tabA.handleOcrFilesSelected(['/tmp/tab-a.pdf']);
+    tabB.handleOcrFilesSelected(['/tmp/tab-b.pdf']);
+
+    expect(calls).toHaveLength(2);
+    expect(calls[0].batchId).toBeTruthy();
+    expect(calls[1].batchId).toBeTruthy();
+    expect(calls[0].batchId).not.toBe(calls[1].batchId);
+
+    // Cancel tab A — only tab A's batchId and signal are cancelled.
+    tabA.clearOcr();
+    expect(mockCancelOcrDocuments).toHaveBeenCalledTimes(1);
+    expect(mockCancelOcrDocuments).toHaveBeenCalledWith(calls[0].batchId);
+    expect(calls[0].signal?.aborted).toBe(true);
+    expect(calls[1].signal?.aborted).toBe(false);
+    expect(tabA.ocrLoading).toBe(false);
+    expect(tabA.ocrFiles).toHaveLength(0);
+    expect(tabB.ocrLoading).toBe(true);
+    expect(tabB.ocrFiles).toHaveLength(1);
+
+    // Tab A's backend cancellation rejects cleanly; tab B finishes normally.
+    dA.reject({ kind: 'Cancelled', message: 'Operation cancelled' });
+    dB.resolve([result('tab-b.pdf', 'Tab B clinical note')]);
+    await flush();
+
+    expect(tabA.ocrFiles).toHaveLength(0);
+    expect(tabA.ocrLoading).toBe(false);
+    expect(tabB.ocrLoading).toBe(false);
+    expect(tabB.ocrFiles[0].status).toBe('done');
+    expect(tabB.ocrText).toBe('--- tab-b.pdf ---\nTab B clinical note');
+    expect(console.error).not.toHaveBeenCalled();
+  });
+
+  it('unmounting tab A cancels only tab A batch; shouldCancelOnDestroy: false preserves it', async () => {
+    const dA = deferred<Awaited<ReturnType<typeof mockOcrDocuments>>>();
+    const dB = deferred<Awaited<ReturnType<typeof mockOcrDocuments>>>();
+    const dHandoff = deferred<Awaited<ReturnType<typeof mockOcrDocuments>>>();
+    const batchIds: Array<string | undefined> = [];
+
+    mockOcrDocuments
+      .mockImplementationOnce((_p: string[], opts?: { batchId?: string }) => {
+        batchIds.push(opts?.batchId);
+        return dA.promise;
+      })
+      .mockImplementationOnce((_p: string[], opts?: { batchId?: string }) => {
+        batchIds.push(opts?.batchId);
+        return dB.promise;
+      })
+      .mockImplementationOnce((_p: string[], opts?: { batchId?: string }) => {
+        batchIds.push(opts?.batchId);
+        return dHandoff.promise;
+      });
+
+    const tabA = useOcr();
+    const destroyA = destroyCallbacks.at(-1)!;
+    const tabB = useOcr();
+    const handoffTab = useOcr({ shouldCancelOnDestroy: () => false });
+    const destroyHandoff = destroyCallbacks.at(-1)!;
+
+    tabA.handleOcrFilesSelected(['/tmp/a.pdf']);
+    tabB.handleOcrFilesSelected(['/tmp/b.pdf']);
+    handoffTab.handleOcrFilesSelected(['/tmp/handoff.pdf']);
+
+    // Unmounting handoffTab while shouldCancelOnDestroy() is false must NOT cancel.
+    destroyHandoff();
+    expect(mockCancelOcrDocuments).not.toHaveBeenCalled();
+
+    // Unmounting tabA cancels ONLY tabA's batchId.
+    destroyA();
+    expect(mockCancelOcrDocuments).toHaveBeenCalledTimes(1);
+    expect(mockCancelOcrDocuments).toHaveBeenCalledWith(batchIds[0]);
+    expect(tabA.ocrLoading).toBe(false);
+    expect(tabB.ocrLoading).toBe(true);
+
+    dB.resolve([result('b.pdf', 'B still running')]);
+    dHandoff.resolve([result('handoff.pdf', 'Handoff ok')]);
+    await flush();
+    expect(tabB.ocrText).toBe('--- b.pdf ---\nB still running');
+    expect(handoffTab.ocrText).toBe('--- handoff.pdf ---\nHandoff ok');
+  });
+
+  it('multiple overlapping drops in one tab get distinct batchIds and clearOcr cancels all of them', async () => {
+    const d1 = deferred<Awaited<ReturnType<typeof mockOcrDocuments>>>();
+    const d2 = deferred<Awaited<ReturnType<typeof mockOcrDocuments>>>();
+    const d3 = deferred<Awaited<ReturnType<typeof mockOcrDocuments>>>();
+    const batchIds: Array<string | undefined> = [];
+
+    mockOcrDocuments
+      .mockImplementationOnce((_p: string[], opts?: { batchId?: string }) => {
+        batchIds.push(opts?.batchId);
+        return d1.promise;
+      })
+      .mockImplementationOnce((_p: string[], opts?: { batchId?: string }) => {
+        batchIds.push(opts?.batchId);
+        return d2.promise;
+      })
+      .mockImplementationOnce((_p: string[], opts?: { batchId?: string }) => {
+        batchIds.push(opts?.batchId);
+        return d3.promise;
+      });
+
+    const ocr = useOcr();
+    ocr.handleOcrFilesSelected(['/tmp/first.pdf']);
+    ocr.handleOcrFilesSelected(['/tmp/second.pdf']);
+
+    ocr.clearOcr();
+    expect(mockCancelOcrDocuments).toHaveBeenCalledTimes(2);
+    expect(mockCancelOcrDocuments).toHaveBeenNthCalledWith(1, batchIds[0]);
+    expect(mockCancelOcrDocuments).toHaveBeenNthCalledWith(2, batchIds[1]);
+
+    // A new run started immediately gets a distinct batchId unaffected by prior cancels.
+    ocr.handleOcrFilesSelected(['/tmp/third.pdf']);
+    expect(batchIds[2]).toBeTruthy();
+    expect(batchIds[2]).not.toBe(batchIds[0]);
+    expect(batchIds[2]).not.toBe(batchIds[1]);
+
+    d1.reject({ kind: 'Cancelled', message: 'cancelled' });
+    d2.reject({ kind: 'Cancelled', message: 'cancelled' });
+    d3.resolve([result('third.pdf', 'fresh run')]);
+    await flush();
+
+    expect(ocr.ocrLoading).toBe(false);
+    expect(ocr.ocrText).toBe('--- third.pdf ---\nfresh run');
+  });
+
+  it('removing all loading chips of one batch cancels only that batch without affecting another', async () => {
+    const d1 = deferred<Awaited<ReturnType<typeof mockOcrDocuments>>>();
+    const d2 = deferred<Awaited<ReturnType<typeof mockOcrDocuments>>>();
+    const calls: Array<{ batchId?: string; signal?: AbortSignal }> = [];
+
+    mockOcrDocuments
+      .mockImplementationOnce((_p: string[], opts?: { batchId?: string; signal?: AbortSignal }) => {
+        calls.push({ batchId: opts?.batchId, signal: opts?.signal });
+        return d1.promise;
+      })
+      .mockImplementationOnce((_p: string[], opts?: { batchId?: string; signal?: AbortSignal }) => {
+        calls.push({ batchId: opts?.batchId, signal: opts?.signal });
+        return d2.promise;
+      });
+
+    const ocr = useOcr();
+    ocr.handleOcrFilesSelected(['/tmp/a1.pdf', '/tmp/a2.pdf']);
+    ocr.handleOcrFilesSelected(['/tmp/b.pdf']);
+
+    const a1Id = ocr.ocrFiles.find((f) => f.filename === 'a1.pdf')!.id;
+    const a2Id = ocr.ocrFiles.find((f) => f.filename === 'a2.pdf')!.id;
+
+    // Removing only 1 of 2 chips in batch 1 must NOT cancel batch 1 yet.
+    ocr.handleRemoveOcrFile(a1Id);
+    expect(mockCancelOcrDocuments).not.toHaveBeenCalled();
+    expect(calls[0].signal?.aborted).toBe(false);
+
+    // Removing the last remaining chip of batch 1 cancels ONLY batch 1.
+    ocr.handleRemoveOcrFile(a2Id);
+    expect(mockCancelOcrDocuments).toHaveBeenCalledTimes(1);
+    expect(mockCancelOcrDocuments).toHaveBeenCalledWith(calls[0].batchId);
+    expect(calls[0].signal?.aborted).toBe(true);
+    expect(calls[1].signal?.aborted).toBe(false);
+    expect(ocr.ocrLoading).toBe(true);
+
+    // Batch 1 rejection is ignored silently; batch 2 resolves cleanly.
+    d1.reject({ kind: 'Cancelled', message: 'cancelled' });
+    d2.resolve([result('b.pdf', 'still works')]);
+    await flush();
+
+    expect(ocr.ocrLoading).toBe(false);
+    expect(ocr.ocrFiles).toHaveLength(1);
+    expect(ocr.ocrText).toBe('--- b.pdf ---\nstill works');
+    expect(console.error).not.toHaveBeenCalled();
+  });
+
+  it('handles backend Cancelled TauriError and DOM AbortError cleanly without error logging', async () => {
+    const ocr = useOcr();
+
+    mockOcrDocuments.mockRejectedValueOnce({ kind: 'Cancelled', message: 'Operation cancelled' });
+    ocr.handleOcrFilesSelected(['/tmp/tauri-cancel.pdf']);
+    await flush();
+    expect(ocr.ocrFiles[0].status).toBe('error');
+    expect(ocr.ocrFiles[0].error).toBe('Cancelled');
+    expect(ocr.ocrLoading).toBe(false);
+
+    const abortErr = new Error('The operation was aborted');
+    abortErr.name = 'AbortError';
+    mockOcrDocuments.mockRejectedValueOnce(abortErr);
+    ocr.handleOcrFilesSelected(['/tmp/dom-abort.pdf']);
+    await flush();
+    const domChip = ocr.ocrFiles.find((f) => f.filename === 'dom-abort.pdf');
+    expect(domChip?.status).toBe('error');
+    expect(domChip?.error).toBe('Cancelled');
+    expect(ocr.ocrLoading).toBe(false);
+    expect(console.error).not.toHaveBeenCalled();
   });
 });

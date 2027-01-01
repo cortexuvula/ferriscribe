@@ -140,4 +140,15 @@ describe('RichEditor programmatic editability versus content admission', () => {
     await tick();
     expect(editor.getText()).toBe('External update.');
   });
+
+  it('keeps SearchAndReplace in literal mode so clinical punctuation never crashes Find', async () => {
+    render(RichEditor, { value: 'Labs: Na+ 140, (+) Murphy, [PT_NAME], q.d., 5*10, a\\b.' });
+    await tick();
+    const editor = realEditor();
+    for (const term of ['+', '++', '(+)', '[PT_NAME]', 'q.d.', '5*10', 'a\\b', '(', '[']) {
+      expect(() => editor.commands.setSearchTerm(term)).not.toThrow();
+    }
+    editor.commands.setSearchTerm('Na+');
+    expect(editor.storage.searchAndReplace.results).toHaveLength(1);
+  });
 });

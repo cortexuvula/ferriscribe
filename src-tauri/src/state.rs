@@ -271,12 +271,47 @@ pub struct TranslationCapture {
     pub started_at_ms: i64,
 }
 
+/// A stopped Translate-tab utterance capture retained on disk ONLY for
+/// retryable failures (`EndpointOffline`, missing AI model, or missing AI
+/// provider). The microphone stream has already been dropped and
+/// `AppState::recording_active` has been released (`false`), while `wav_path`
+/// remains protected from sweeps by `AppState::active_translation_wav`.
+pub struct StoppedTranslationCapture {
+    /// Path of the stopped temp WAV awaiting retry or discard.
+    pub wav_path: PathBuf,
+    /// Who spoke this utterance.
+    pub speaker: medical_translation::session::Speaker,
+    /// Recorded capture duration in seconds at the moment the live mic stopped.
+    pub capture_secs: f64,
+    /// Wall-clock epoch milliseconds when capture started.
+    pub started_at_ms: i64,
+    /// Watchdog signal verdict captured when the live mic stopped.
+    pub no_speech_signal: bool,
+    /// First OS-level stream error observed during capture, if any.
+    pub stream_error: Option<String>,
+}
+
+/// UI snapshot of [`TranslationCaptureSlot`] returned inside
+/// `TranslationSessionSnapshot`.
+#[derive(Debug, Clone, PartialEq)]
+pub struct TranslationCaptureUiSnapshot {
+    /// True ONLY while a live microphone stream is actively recording.
+    pub capture_active: bool,
+    pub capture_speaker: Option<medical_translation::session::Speaker>,
+    pub capture_started_at_ms: Option<i64>,
+    /// True when a stopped utterance WAV is retained on disk waiting for
+    /// explicit Retry or Discard.
+    pub pending_retry: bool,
+    pub pending_retry_speaker: Option<medical_translation::session::Speaker>,
+}
+
 /// Lifecycle state of the Translate tab's utterance capture slot.
 ///
-/// Tracking `Starting` explicitly closes the race where `translation_capture_stop`,
-/// `translation_capture_cancel`, or medical `stop_recording` arrives while
-/// `translation_capture_start` is still opening the cpal input device on its
-/// background thread.
+/// Separates live microphone ownership (`Starting`, `Active`, and the brief
+/// mic-closing phase of `Processing`) from post-mic processing and retained
+/// retry WAVs (`StoppedPendingRetry`) so a stopped utterance never holds
+/// `recording_active = true`, never blocks quit/close/restart, never lies to
+/// the tray or `ui_snapshot()`, and never collides with `audio.rs`.
 #[derive(Default)]
 pub enum TranslationCaptureSlot {
     #[default]
@@ -284,42 +319,82 @@ pub enum TranslationCaptureSlot {
     /// `translation_capture_start` has claimed `recording_active` and is
     /// initializing the audio device on a dedicated thread.
     Starting {
+        #[allow(dead_code)]
         speaker: medical_translation::session::Speaker,
+        #[allow(dead_code)]
         started_at_ms: i64,
         cancel_requested: bool,
     },
     /// Live audio stream is capturing to [`TranslationCapture::wav_path`].
+    /// Holds `recording_active = true`.
     Active(TranslationCapture),
+    /// `translation_capture_stop` is stopping the mic (`mic_stopping == true`,
+    /// brief) or running preflight/STT/LLM (`mic_stopping == false`,
+    /// `recording_active == false`) over `wav_path`. `active_translation_wav`
+    /// protects `wav_path` from sweeps; `cancel_requested` armed by cancel or
+    /// shutdown forces shredding instead of transitioning to
+    /// `StoppedPendingRetry`.
+    Processing {
+        #[allow(dead_code)]
+        speaker: medical_translation::session::Speaker,
+        wav_path: PathBuf,
+        cancel_requested: bool,
+        mic_stopping: bool,
+    },
+    /// Microphone stream is stopped (`recording_active == false`) and the
+    /// utterance WAV is retained on disk for explicit Retry or Discard after a
+    /// retryable error (`EndpointOffline`, missing AI model, or missing AI
+    /// provider). Protected from sweeps by `active_translation_wav`.
+    StoppedPendingRetry(StoppedTranslationCapture),
 }
 
 impl TranslationCaptureSlot {
+    #[allow(dead_code)]
     pub fn is_idle(&self) -> bool {
         matches!(self, Self::Idle)
     }
 
-    pub fn ui_snapshot(
-        &self,
-    ) -> (
-        bool,
-        Option<medical_translation::session::Speaker>,
-        Option<i64>,
-    ) {
+    /// True ONLY when this slot currently owns `AppState::recording_active`
+    /// (live microphone opening, capturing, or closing its cpal handle).
+    /// `Processing { mic_stopping: false, .. }` and `StoppedPendingRetry` have
+    /// already released `recording_active`.
+    pub fn holds_recording_slot(&self) -> bool {
+        matches!(
+            self,
+            Self::Starting { .. }
+                | Self::Active(_)
+                | Self::Processing {
+                    mic_stopping: true,
+                    ..
+                }
+        )
+    }
+
+    pub fn ui_snapshot(&self) -> TranslationCaptureUiSnapshot {
         match self {
-            Self::Idle => (false, None, None),
-            Self::Starting {
-                cancel_requested: true,
-                ..
-            } => (false, None, None),
-            Self::Starting {
-                speaker,
-                started_at_ms,
-                cancel_requested: false,
-            } => (true, Some(speaker.clone()), Some(*started_at_ms)),
-            Self::Active(capture) => (
-                true,
-                Some(capture.speaker.clone()),
-                Some(capture.started_at_ms),
-            ),
+            Self::Active(capture) => TranslationCaptureUiSnapshot {
+                capture_active: true,
+                capture_speaker: Some(capture.speaker.clone()),
+                capture_started_at_ms: Some(capture.started_at_ms),
+                pending_retry: false,
+                pending_retry_speaker: None,
+            },
+            Self::StoppedPendingRetry(stopped) => TranslationCaptureUiSnapshot {
+                capture_active: false,
+                capture_speaker: None,
+                capture_started_at_ms: None,
+                pending_retry: true,
+                pending_retry_speaker: Some(stopped.speaker.clone()),
+            },
+            Self::Idle | Self::Starting { .. } | Self::Processing { .. } => {
+                TranslationCaptureUiSnapshot {
+                    capture_active: false,
+                    capture_speaker: None,
+                    capture_started_at_ms: None,
+                    pending_retry: false,
+                    pending_retry_speaker: None,
+                }
+            }
         }
     }
 }

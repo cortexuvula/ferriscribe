@@ -37,6 +37,11 @@ export interface TranslationSessionInfo {
   capture_speaker?: TranslationSpeaker | null;
   /** Epoch-ms timestamp when the active capture began, for elapsed recovery. */
   capture_started_at_ms?: number | null;
+  /** True when a stopped utterance WAV is retained on the backend waiting for
+   *  explicit Retry or Discard (after an offline/open-settings or missing-model error). */
+  pending_retry?: boolean;
+  /** Speaker of the retained pending-retry utterance, when `pending_retry` is true. */
+  pending_retry_speaker?: TranslationSpeaker | null;
 }
 
 /** Result of stopping an utterance capture (mirrors `CaptureStopResult` in
@@ -82,13 +87,18 @@ export function captureStart(speaker: TranslationSpeaker): Promise<void> {
   );
 }
 
-/** Stop the active utterance capture, transcribe, and translate it.
- *  Invoked directly (NOT via `invokeWithOfflineHandling`) because stopping
- *  takes and shreds the throwaway WAV before STT/LLM runs — retrying a
- *  non-idempotent stop would always fail with "No translation capture is in
- *  progress" and mislead the clinician that the utterance was saved. */
+/** Stop the active utterance capture, validate AI/STT readiness, transcribe,
+ *  and translate it. Routed through `invokeWithOfflineHandling` because the
+ *  backend stops the mic stream immediately while retaining the throwaway WAV
+ *  on `EndpointOffline` failures — clicking Retry in the offline dialog safely
+ *  reprocesses the preserved utterance, while cancelling discards and shreds it
+ *  via `captureCancel()`. */
 export function captureStop(): Promise<CaptureStopResult> {
-  return invoke('translation_capture_stop');
+  return invokeWithOfflineHandling(
+    'translation_capture_stop',
+    {},
+    { recordingSaved: false }
+  );
 }
 
 /** Cancel an active or starting translation capture without running STT/LLM.

@@ -22,6 +22,7 @@ const applyApiMock = vi.fn(
 );
 const dismissApiMock = vi.fn(async (..._a: any[]): Promise<string> => 'dismissed');
 const retryApiMock = vi.fn(async (..._a: any[]): Promise<any> => ({ draftId: 'd-1' }));
+const discardRetryApiMock = vi.fn(async (..._a: unknown[]): Promise<boolean> => true);
 
 vi.mock('../api/generatedDrafts', () => ({
   listGeneratedDrafts: (...a: any[]) => listMock(...a),
@@ -29,6 +30,7 @@ vi.mock('../api/generatedDrafts', () => ({
   applyGeneratedDraft: (...a: any[]) => applyApiMock(...a),
   dismissGeneratedDraft: (...a: any[]) => dismissApiMock(...a),
   retryPreserveGeneratedDraft: (...a: any[]) => retryApiMock(...a),
+  discardRetryGeneratedDraft: (...a: unknown[]) => discardRetryApiMock(...a),
   ackProducerPublishRendezvous: vi.fn(async () => true),
 }));
 
@@ -186,6 +188,43 @@ describe('generatedDrafts store — dismiss and retry save', () => {
     expect(successToast).toHaveBeenCalledWith('Draft saved to the encrypted local store');
   });
 
+  it('discardRetry calls discardRetryGeneratedDraft with jobId, toasts, and reloads', async () => {
+    const held = draft({ lifecycleState: 'preservation_failed', source: 'retry_memory', jobId: 'job-9', draftId: '' });
+    listMock.mockResolvedValueOnce([held]).mockResolvedValueOnce([]);
+    await generatedDrafts.load();
+    const ok = await generatedDrafts.discardRetry(generatedDrafts.reviewable[0]!);
+    expect(ok).toBe(true);
+    expect(discardRetryApiMock).toHaveBeenCalledWith('job-9');
+    expect(dismissApiMock).not.toHaveBeenCalled();
+    expect(successToast).toHaveBeenCalledWith('Draft discarded');
+    expect(generatedDrafts.reviewable).toHaveLength(0);
+  });
+
+  it('dismiss routes retry_memory / preservation_failed drafts to discardRetryGeneratedDraft (never empty draftId)', async () => {
+    const held = draft({ lifecycleState: 'preservation_failed', source: 'retry_memory', jobId: 'job-11', draftId: '' });
+    discardRetryApiMock.mockResolvedValueOnce(false);
+    listMock.mockResolvedValueOnce([held]).mockResolvedValueOnce([]);
+    await generatedDrafts.load();
+    await generatedDrafts.dismiss(generatedDrafts.reviewable[0]!);
+    expect(discardRetryApiMock).toHaveBeenCalledWith('job-11');
+    expect(dismissApiMock).not.toHaveBeenCalled();
+    expect(successToast).toHaveBeenCalledWith('Draft already resolved');
+  });
+
+  it('dismiss clears inspection and pendingApplyOps for persisted drafts', async () => {
+    const d = draft({});
+    listMock.mockResolvedValue([d]);
+    await generatedDrafts.load();
+    expect(generatedDrafts.inspect(generatedDrafts.reviewable[0]!)).not.toBeNull();
+    applyApiMock.mockRejectedValueOnce(new Error('lost ack'));
+    await generatedDrafts.apply(generatedDrafts.reviewable[0]!);
+    await generatedDrafts.dismiss(generatedDrafts.reviewable[0]!);
+    // After dismiss, apply must refuse without a fresh Preview (pendingApplyOps cleared).
+    applyApiMock.mockClear();
+    await generatedDrafts.apply(d);
+    expect(applyApiMock).not.toHaveBeenCalled();
+  });
+
   it('#11-4: sanitizes raw backend errors in logs and toasts (never leaks patient filenames)', async () => {
     const { log } = await import('../api/logging');
     listMock.mockRejectedValueOnce(new Error('DB error on Patient_John_Doe.wav'));
@@ -199,6 +238,14 @@ describe('generatedDrafts store — dismiss and retry save', () => {
     dismissApiMock.mockRejectedValueOnce(new Error('Row locked for Patient_John_Doe.wav'));
     await generatedDrafts.dismiss(draft({}));
     expect(errorToast).toHaveBeenCalledWith('Dismiss failed: unexpected error');
+    expect(errorToast.mock.calls.at(-1)?.[0]).not.toContain('Patient_John_Doe');
+
+    discardRetryApiMock.mockRejectedValueOnce(new Error('Failed for Patient_John_Doe.wav'));
+    const discarded = await generatedDrafts.discardRetry(
+      draft({ lifecycleState: 'preservation_failed', source: 'retry_memory', jobId: 'job-err', draftId: '' }),
+    );
+    expect(discarded).toBe(false);
+    expect(errorToast).toHaveBeenCalledWith('Discard failed: unexpected error');
     expect(errorToast.mock.calls.at(-1)?.[0]).not.toContain('Patient_John_Doe');
   });
 });

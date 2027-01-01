@@ -30,11 +30,23 @@
   const { onNext, onBack, onSkip }: Props = $props();
 
   type LocalProvider = 'lmstudio' | 'ollama' | 'omlx';
-  const PROVIDERS: readonly { id: LocalProvider; label: string; defaultPort: number }[] = [
-    { id: 'lmstudio', label: 'LM Studio', defaultPort: 1234 },
-    { id: 'ollama', label: 'Ollama', defaultPort: 11434 },
-    { id: 'omlx', label: 'oMLX', defaultPort: 8000 },
+  type ApiKeySlot = 'lmstudio_api_key' | 'ollama_api_key' | 'omlx_api_key';
+  const PROVIDERS: readonly {
+    id: LocalProvider;
+    label: string;
+    defaultPort: number;
+    apiKeySlot: ApiKeySlot;
+  }[] = [
+    { id: 'lmstudio', label: 'LM Studio', defaultPort: 1234, apiKeySlot: 'lmstudio_api_key' },
+    { id: 'ollama', label: 'Ollama', defaultPort: 11434, apiKeySlot: 'ollama_api_key' },
+    { id: 'omlx', label: 'oMLX', defaultPort: 8000, apiKeySlot: 'omlx_api_key' },
   ];
+
+  function apiKeySlotFor(p: LocalProvider): ApiKeySlot {
+    if (p === 'lmstudio') return 'lmstudio_api_key';
+    if (p === 'omlx') return 'omlx_api_key';
+    return 'ollama_api_key';
+  }
 
   const OCR_VLM_TOKENS = ['ocr', 'vl', 'vlm', 'vision', 'llava', 'pixtral', 'internvl', 'minicpm'];
 
@@ -92,6 +104,7 @@
   let saving = $state(false);
   let saveError = $state<string | null>(null);
   let disposed = false;
+  let keysSeq = 0;
   let probeSeq = 0;
   let modelsSeq = 0;
 
@@ -130,6 +143,28 @@
     if (p === 'lmstudio') return Number(lmPort);
     if (p === 'omlx') return Number(omlxPort);
     return Number(ollamaPort);
+  }
+
+  function endpointConfigPatch(p: LocalProvider): Partial<AppConfig> {
+    if (p === 'lmstudio') {
+      return {
+        ai_provider: 'lmstudio',
+        lmstudio_host: hostFor('lmstudio'),
+        lmstudio_port: isValidPort(portFor('lmstudio')) ? portFor('lmstudio') : 1234,
+      };
+    }
+    if (p === 'omlx') {
+      return {
+        ai_provider: 'omlx',
+        omlx_host: hostFor('omlx'),
+        omlx_port: isValidPort(portFor('omlx')) ? portFor('omlx') : 8000,
+      };
+    }
+    return {
+      ai_provider: 'ollama',
+      ollama_host: hostFor('ollama'),
+      ollama_port: isValidPort(portFor('ollama')) ? portFor('ollama') : 11434,
+    };
   }
 
   function endpointMatchesSaved(p: LocalProvider): boolean {
@@ -193,11 +228,12 @@
   }
 
   async function loadStoredKeys() {
+    const seq = ++keysSeq;
     await Promise.allSettled(
-      PROVIDERS.map(async ({ id }) => {
+      PROVIDERS.map(async ({ id, apiKeySlot }) => {
         try {
-          const key = await getApiKey(id);
-          if (!disposed && key && !apiKeyDirty[id]) {
+          const key = await getApiKey(apiKeySlot);
+          if (!disposed && seq === keysSeq && key && !apiKeyDirty[id]) {
             apiKeys = { ...apiKeys, [id]: key };
           }
         } catch {
@@ -249,6 +285,8 @@
     userPickedProvider = true;
     if (next === provider) return;
     provider = next;
+    ++modelsSeq;
+    loadingModels = false;
     saveError = null;
     test.reset();
     models = [];
@@ -261,6 +299,7 @@
   }
 
   function onEndpointFieldEdit() {
+    userPickedProvider = true;
     saveError = null;
     test.reset();
     models = [];
@@ -295,11 +334,12 @@
     let key: string | null = apiKeys[targetProvider] || null;
     if (!key && !apiKeyDirty[targetProvider]) {
       try {
-        key = await getApiKey(targetProvider);
+        key = await getApiKey(apiKeySlotFor(targetProvider));
       } catch {
         key = null;
       }
     }
+    if (disposed || targetProvider !== provider) return;
 
     const won = await test.run(async () => {
       const msg = await testFnFor(targetProvider)(host, port, key);
@@ -314,24 +354,23 @@
     if (!endpointMatchesSaved(targetProvider)) {
       try {
         if (apiKeyDirty[targetProvider]) {
-          await setApiKey(targetProvider, apiKeys[targetProvider]);
-          apiKeyDirty = { ...apiKeyDirty, [targetProvider]: false };
+          const keyToSave = apiKeys[targetProvider];
+          await setApiKey(apiKeySlotFor(targetProvider), keyToSave);
+          if (!disposed && apiKeys[targetProvider] === keyToSave) {
+            apiKeyDirty = { ...apiKeyDirty, [targetProvider]: false };
+          }
         }
+        if (disposed || targetProvider !== provider) return;
         await settings.save({
           ...settings.state,
-          ai_provider: targetProvider,
-          lmstudio_host: hostFor('lmstudio'),
-          lmstudio_port: isValidPort(portFor('lmstudio')) ? portFor('lmstudio') : 1234,
-          ollama_host: hostFor('ollama'),
-          ollama_port: isValidPort(portFor('ollama')) ? portFor('ollama') : 11434,
-          omlx_host: hostFor('omlx'),
-          omlx_port: isValidPort(portFor('omlx')) ? portFor('omlx') : 8000,
+          ...endpointConfigPatch(targetProvider),
         });
         await reinitProviders();
       } catch {
         return;
       }
     }
+    if (disposed || targetProvider !== provider) return;
     await fetchModelsFor(targetProvider);
   }
 
@@ -354,7 +393,11 @@
       omlxPort = settings.state.omlx_port || 8000;
       selectedAiModel = settings.state.ai_model || '';
       selectedOcrModel = settings.state.ocr_model ?? '';
+      apiKeys = { lmstudio: '', ollama: '', omlx: '' };
+      apiKeyDirty = { lmstudio: false, ollama: false, omlx: false };
       test.reset();
+      await loadStoredKeys();
+      if (disposed) return;
       await probeLocalProviders(true);
     } catch (e) {
       if (!disposed) {
@@ -374,21 +417,19 @@
     }
     saving = true;
     saveError = null;
+    const targetProvider = provider;
     try {
-      if (apiKeyDirty[provider]) {
-        await setApiKey(provider, apiKeys[provider]);
-        apiKeyDirty = { ...apiKeyDirty, [provider]: false };
+      if (apiKeyDirty[targetProvider]) {
+        const keyToSave = apiKeys[targetProvider];
+        await setApiKey(apiKeySlotFor(targetProvider), keyToSave);
+        if (!disposed && apiKeys[targetProvider] === keyToSave) {
+          apiKeyDirty = { ...apiKeyDirty, [targetProvider]: false };
+        }
       }
 
       const initialConfig: AppConfig = {
         ...settings.state,
-        ai_provider: provider,
-        lmstudio_host: hostFor('lmstudio'),
-        lmstudio_port: isValidPort(portFor('lmstudio')) ? portFor('lmstudio') : 1234,
-        ollama_host: hostFor('ollama'),
-        ollama_port: isValidPort(portFor('ollama')) ? portFor('ollama') : 11434,
-        omlx_host: hostFor('omlx'),
-        omlx_port: isValidPort(portFor('omlx')) ? portFor('omlx') : 8000,
+        ...endpointConfigPatch(targetProvider),
         ...(selectedAiModel ? { ai_model: selectedAiModel } : {}),
         ocr_model: selectedOcrModel || null,
       };
@@ -399,7 +440,7 @@
       await reinitProviders();
 
       try {
-        const fetched = await listModels(provider);
+        const fetched = await listModels(targetProvider);
         if (!disposed && fetched.length > 0) {
           const patch: Partial<AppConfig> = {};
           const chosenAi =

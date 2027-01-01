@@ -517,4 +517,182 @@ describe('TranslateTab', () => {
     await waitFor(() => expect(screen.queryByRole('alert')).toBeNull());
     expect(speakBtn.disabled).toBe(false);
   });
+
+  it('cancelling during capture startup via Cancel button or Escape returns cleanly to idle with no processing status', async () => {
+    let rejectStart!: (err: unknown) => void;
+    h.captureStart.mockImplementationOnce(
+      () => new Promise<void>((_, rej) => (rejectStart = rej))
+    );
+
+    render(TranslateTab);
+    await waitFor(() => expect(translation.languages.length).toBeGreaterThan(0));
+
+    const patientBtn = screen.getByRole('button', {
+      name: /Patient \(Spanish\)/i,
+    }) as HTMLButtonElement;
+    await fireEvent.click(patientBtn);
+    await waitFor(() => expect(rejectStart).toBeTypeOf('function'));
+
+    // Cancel button is visible and enabled while startup is pending.
+    const cancelBtn = screen.getByRole('button', { name: /Cancel/i }) as HTMLButtonElement;
+    expect(cancelBtn.disabled).toBe(false);
+
+    await fireEvent.click(cancelBtn);
+    rejectStart({ kind: 'Cancelled', message: 'Cancelled' });
+
+    await waitFor(() => expect(h.captureCancel).toHaveBeenCalledTimes(1));
+    await waitFor(() => expect(translation.busy).toBe(false));
+
+    expect(translation.phase).toBe('idle');
+    expect(translation.activeSpeaker).toBeNull();
+    expect(document.body.textContent).not.toContain('Processing');
+    expect(document.body.textContent).not.toContain('Transcribing…');
+    expect(document.body.textContent).not.toContain('Translating…');
+    expect(document.body.textContent).not.toContain('Listening —');
+    expect(screen.queryByRole('alert')).toBeNull();
+    expect(patientBtn.disabled).toBe(false);
+
+    // Also verify Escape cancels startup cleanly.
+    let rejectStart2!: (err: unknown) => void;
+    h.captureStart.mockImplementationOnce(
+      () => new Promise<void>((_, rej) => (rejectStart2 = rej))
+    );
+    await fireEvent.click(patientBtn);
+    await waitFor(() => expect(rejectStart2).toBeTypeOf('function'));
+
+    await fireEvent.keyDown(window, { key: 'Escape' });
+    rejectStart2({ kind: 'Cancelled', message: 'Cancelled' });
+
+    await waitFor(() => expect(h.captureCancel).toHaveBeenCalledTimes(2));
+    await waitFor(() => expect(translation.busy).toBe(false));
+    expect(translation.phase).toBe('idle');
+    expect(screen.queryByRole('alert')).toBeNull();
+    expect(patientBtn.disabled).toBe(false);
+  });
+
+  it('shows Retry/Discard banner on AiProvider error and OfflineCancelled("opened_settings"), disables Talk buttons, and supports Retry & Discard', async () => {
+    const { OfflineCancelled } = await import('../api/invokeWithOfflineHandling');
+    render(TranslateTab);
+    await waitFor(() => expect(translation.languages.length).toBeGreaterThan(0));
+
+    const patientBtn = screen.getByRole('button', {
+      name: /Patient \(Spanish\)/i,
+    }) as HTMLButtonElement;
+    const providerBtn = screen.getByRole('button', {
+      name: /Physician \(English\)/i,
+    }) as HTMLButtonElement;
+
+    // 1. AiProvider missing-model error preserves WAV and renders Retry/Discard + error banner.
+    h.captureStop.mockRejectedValueOnce({
+      kind: 'AiProvider',
+      message: 'No AI model configured for translation. Select a model in Settings → Models.',
+    });
+    await fireEvent.click(patientBtn);
+    await waitFor(() => expect(translation.phase).toBe('recording'));
+    await fireEvent.click(patientBtn);
+
+    await waitFor(() => expect(translation.pendingRetry).toBe(true));
+    expect(h.captureCancel).not.toHaveBeenCalled();
+    expect(screen.getByRole('alert').textContent).toContain('No AI model configured');
+    expect(screen.getByRole('button', { name: 'Retry translation' })).toBeTruthy();
+    expect(screen.getByRole('button', { name: 'Discard recording' })).toBeTruthy();
+    expect(patientBtn.disabled).toBe(true);
+    expect(providerBtn.disabled).toBe(true);
+
+    // Retry succeeds and clears the banner + re-enables Talk buttons.
+    h.captureStop.mockResolvedValueOnce({
+      entry: makeEntry('patient', 'Hola', 'Hello', 'es', 'en'),
+      note: null,
+    });
+    await fireEvent.click(screen.getByRole('button', { name: 'Retry translation' }));
+    await waitFor(() => expect(translation.entries).toHaveLength(1));
+    expect(translation.pendingRetry).toBe(false);
+    expect(screen.queryByRole('button', { name: 'Retry translation' })).toBeNull();
+    expect(patientBtn.disabled).toBe(false);
+
+    // 2. OfflineCancelled('opened_settings') preserves WAV and lets Discard shred it.
+    h.captureStop.mockRejectedValueOnce(new OfflineCancelled('opened_settings'));
+    await fireEvent.click(providerBtn);
+    await waitFor(() => expect(translation.phase).toBe('recording'));
+    await fireEvent.click(providerBtn);
+
+    await waitFor(() => expect(translation.pendingRetry).toBe(true));
+    expect(h.captureCancel).not.toHaveBeenCalled();
+    expect(screen.getByRole('status').textContent).toContain('Retry translation');
+    await fireEvent.click(screen.getByRole('button', { name: 'Discard recording' }));
+    await waitFor(() => expect(h.captureCancel).toHaveBeenCalledTimes(1));
+    await waitFor(() => expect(translation.pendingRetry).toBe(false));
+    expect(providerBtn.disabled).toBe(false);
+  });
+
+  it('rehydrate with pending_retry renders Retry/Discard banner without fake recording state', async () => {
+    h.getSession.mockResolvedValueOnce({
+      source_lang: 'en',
+      target_lang: 'es',
+      history: [],
+      mode: 'bidirectional',
+      created_at: '2026-09-04T12:00:00Z',
+      capture_active: false,
+      pending_retry: true,
+      pending_retry_speaker: 'patient',
+    });
+
+    render(TranslateTab);
+    await waitFor(() => expect(translation.pendingRetry).toBe(true));
+
+    expect(translation.phase).toBe('idle');
+    expect(document.body.textContent).not.toContain('Listening —');
+    expect(screen.getByRole('button', { name: 'Retry translation' })).toBeTruthy();
+    expect(screen.getByRole('button', { name: 'Discard recording' })).toBeTruthy();
+  });
+
+  it('disables speak-aloud button during capture startup and shows disabled "Cancelling…" while cancelCapture is pending', async () => {
+    h.getSession.mockResolvedValueOnce({
+      source_lang: 'en',
+      target_lang: 'es',
+      history: [makeEntry('provider', 'Hello', 'Hola', 'en', 'es')],
+      mode: 'bidirectional',
+      created_at: '2026-09-04T12:00:00Z',
+    });
+
+    let rejectStart!: (err: unknown) => void;
+    let resolveCancel!: () => void;
+    h.captureStart.mockImplementationOnce(
+      () => new Promise<void>((_, rej) => (rejectStart = rej))
+    );
+    h.captureCancel.mockImplementationOnce(
+      () => new Promise<void>((res) => (resolveCancel = res))
+    );
+
+    render(TranslateTab);
+    await waitFor(() => expect(translation.entries).toHaveLength(1));
+
+    const speakBtn = screen.getByRole('button', {
+      name: /Read Spanish translation aloud/i,
+    }) as HTMLButtonElement;
+    expect(speakBtn.disabled).toBe(false);
+
+    // Click Patient talk button -> enters starting (phase is still 'idle', captureActive is true).
+    await fireEvent.click(screen.getByRole('button', { name: /Patient \(Spanish\)/i }));
+    await waitFor(() => expect(rejectStart).toBeTypeOf('function'));
+    expect(translation.starting).toBe(true);
+    expect(translation.phase).toBe('idle');
+    expect(speakBtn.disabled).toBe(true);
+
+    // Click Cancel -> button stays mounted displaying "Cancelling…" (disabled) while captureCancel is pending.
+    await fireEvent.click(screen.getByRole('button', { name: /Cancel/i }));
+    await waitFor(() => expect(resolveCancel).toBeTypeOf('function'));
+    const cancellingBtn = screen.getByRole('button', {
+      name: 'Cancelling…',
+    }) as HTMLButtonElement;
+    expect(cancellingBtn.disabled).toBe(true);
+    expect(speakBtn.disabled).toBe(true);
+
+    // Complete cancel and reject stale start -> returns cleanly to idle and re-enables speak button.
+    resolveCancel();
+    rejectStart({ kind: 'Cancelled', message: 'Cancelled' });
+    await waitFor(() => expect(translation.busy).toBe(false));
+    expect(screen.queryByRole('button', { name: 'Cancelling…' })).toBeNull();
+    expect(speakBtn.disabled).toBe(false);
+  });
 });

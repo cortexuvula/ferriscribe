@@ -41,6 +41,7 @@
 
   const patientTalkDisabled = $derived(
     translation.busy ||
+      translation.pendingRetry ||
       medicalRecordingActive ||
       (translation.phase !== 'idle' &&
         !(translation.phase === 'recording' && translation.activeSpeaker === 'patient'))
@@ -48,6 +49,7 @@
 
   const providerTalkDisabled = $derived(
     translation.busy ||
+      translation.pendingRetry ||
       medicalRecordingActive ||
       (translation.phase !== 'idle' &&
         !(translation.phase === 'recording' && translation.activeSpeaker === 'provider'))
@@ -246,7 +248,11 @@
   function handleGlobalKeydown(e: KeyboardEvent) {
     if (anyOverlayOpen()) return;
 
-    if (e.key === 'Escape' && translation.phase === 'recording' && !translation.busy) {
+    if (
+      e.key === 'Escape' &&
+      ((translation.phase === 'recording' && !translation.busy) ||
+        (translation.starting && !translation.cancelling))
+    ) {
       e.preventDefault();
       void translation.cancelCapture();
       return;
@@ -318,7 +324,9 @@
       ? `Listening — ${speakerLabel(translation.activeSpeaker ?? 'provider')} · tap again to stop`
       : translation.phase === 'transcribing'
         ? 'Transcribing…'
-        : 'Translating…'
+        : translation.phase === 'translating'
+          ? 'Translating…'
+          : ''
   );
 
   const nearCaptureCap = $derived(
@@ -453,8 +461,8 @@
                 type="button"
                 class="meta-btn"
                 onclick={() => void translation.speak(entry)}
-                disabled={translation.phase === 'recording' || medicalRecordingActive || translation.speaking}
-                title={translation.phase === 'recording' || medicalRecordingActive
+                disabled={translation.captureActive || medicalRecordingActive || translation.speaking}
+                title={translation.captureActive || medicalRecordingActive
                   ? 'Stop recording before playing audio'
                   : `Read the translation aloud (${languageName(entry.target_lang)})`}
                 aria-label={`Read ${languageName(entry.target_lang)} translation aloud`}
@@ -533,6 +541,34 @@
     </div>
   {/if}
 
+  {#if translation.pendingRetry}
+    <div class="pending-retry-banner" role="region" aria-label="Saved recording waiting for retry">
+      <span class="pending-retry-text">
+        {translation.pendingRetrySpeaker
+          ? `${speakerLabel(translation.pendingRetrySpeaker)} recording saved — retry once ready or discard.`
+          : 'Recording saved — retry once ready or discard.'}
+      </span>
+      <div class="pending-retry-actions">
+        <button
+          type="button"
+          class="retry-btn"
+          onclick={() => void translation.retryPendingUtterance()}
+          disabled={controlsBusy}
+        >
+          Retry translation
+        </button>
+        <button
+          type="button"
+          class="discard-btn"
+          onclick={() => void translation.discardPendingUtterance()}
+          disabled={controlsBusy}
+        >
+          Discard recording
+        </button>
+      </div>
+    </div>
+  {/if}
+
   <div class="input-area">
     <div class="talk-row">
       <button
@@ -569,15 +605,15 @@
           🎤 Physician{draftProviderLang ? ` (${languageName(draftProviderLang)})` : ''}
         {/if}
       </button>
-      {#if translation.phase === 'recording'}
+      {#if translation.phase === 'recording' || translation.starting || translation.cancelling}
         <button
           type="button"
           class="talk-btn cancel-capture"
           onclick={() => void translation.cancelCapture()}
-          disabled={translation.busy}
+          disabled={(translation.phase === 'recording' && translation.busy) || translation.cancelling}
           title="Discard this capture without transcribing (Esc)"
         >
-          ✕ Cancel
+          {translation.cancelling ? 'Cancelling…' : '✕ Cancel'}
         </button>
       {/if}
     </div>
@@ -1008,6 +1044,72 @@
     cursor: pointer;
     font-size: 12px;
     padding: 0 4px;
+  }
+
+  .pending-retry-banner {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 10px;
+    flex-wrap: wrap;
+    margin: 0 12px 6px;
+    padding: 8px 12px;
+    font-size: 12px;
+    color: var(--text-primary);
+    background-color: var(--bg-card);
+    border: 1px solid var(--border);
+    border-left: 3px solid var(--accent);
+    border-radius: var(--radius-sm);
+  }
+
+  .pending-retry-text {
+    line-height: 1.4;
+  }
+
+  .pending-retry-actions {
+    display: flex;
+    gap: 8px;
+    flex-shrink: 0;
+  }
+
+  .retry-btn {
+    padding: 5px 12px;
+    font-size: 12px;
+    font-weight: 500;
+    color: var(--text-inverse);
+    background-color: var(--accent-solid);
+    border: none;
+    border-radius: var(--radius-sm);
+    cursor: pointer;
+  }
+
+  .retry-btn:hover:not(:disabled) {
+    background-color: var(--accent-solid-hover);
+  }
+
+  .retry-btn:disabled {
+    opacity: 0.5;
+    cursor: not-allowed;
+  }
+
+  .discard-btn {
+    padding: 5px 12px;
+    font-size: 12px;
+    font-weight: 500;
+    color: var(--danger-text);
+    background-color: transparent;
+    border: 1px solid var(--danger);
+    border-radius: var(--radius-sm);
+    cursor: pointer;
+  }
+
+  .discard-btn:hover:not(:disabled) {
+    background-color: var(--danger-bg);
+  }
+
+  .discard-btn:disabled {
+    opacity: 0.5;
+    cursor: not-allowed;
   }
 
   .input-area {

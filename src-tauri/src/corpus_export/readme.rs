@@ -7,16 +7,18 @@ pub fn render_readme(
     pair_count: u32,
     base_models: &[String],
     ferri_scribe_version: &str,
+    strictness: super::RedactionStrictness,
 ) -> String {
     let models = if base_models.is_empty() {
         "(unspecified)".to_string()
     } else {
         base_models.join(", ")
     };
+    let strictness_label = strictness.as_str();
     format!(
         r#"# Training corpus export
 
-Exported from FerriScribe v{ferri_scribe_version}.
+Exported from FerriScribe v{ferri_scribe_version} (redaction strictness: **{strictness_label}**).
 
 ## Contents
 
@@ -30,7 +32,7 @@ Each line of `train.jsonl` is a JSON object with this shape:
 
 ```json
 {{"messages": [
-  {{"role": "system", "content": "<prompt template identifier>"}},
+  {{"role": "system", "content": "<clinical system prompt>"}},
   {{"role": "user", "content": "<redacted transcript + context>"}},
   {{"role": "assistant", "content": "<redacted final SOAP note>"}}
 ]}}
@@ -44,14 +46,55 @@ Fine-tune a compatible base model for best results. Mixing drafts from
 different base models into a single fine-tune typically produces a
 confused model — the export already filters to your chosen base.
 
-## Redaction caveats
+## Redaction modes and caveats
 
-Redaction is rule-based, not ML-based. Known limitations:
+Redaction is rule-based, not ML-based. This export was generated with
+**{strictness_label}** strictness (see `manifest.json` for the exact
+`redaction_rules_applied` list and any row exclusion warnings).
 
-- Patient names not stored in the recording's `patient_name` column
-  are NOT redacted (e.g., second/third parties mentioned in the note).
-- Provider names are only partially covered (depends on the
-  `saved_recipients` list; aggressive mode covers more).
+### Standard mode
+
+- Redacts US SSNs (`[SSN]`), Canadian BC Personal Health Numbers / PHNs
+  (`[PHN]`, labeled and MOD-11-validated bare 10-digit numbers), Canadian
+  Social Insurance Numbers / SINs (`[SIN]`, labeled and Luhn-validated
+  3-3-3 numbers), phone numbers (`[PHONE]`), email addresses (`[EMAIL]`),
+  dates of birth (`[DOB]`), medical record / chart numbers (`[MRN]`),
+  street addresses (`[ADDRESS]`), US ZIP codes (`[ZIP]`), Canadian postal
+  codes with province or postal-keyword context (`[POSTAL]`), explicit
+  dates/datetimes (`[DATE]`), and known patient names (`[PT_NAME]`) drawn
+  from the recording's `patient_name` column,
+  `patient_context.patient_name` metadata, and generation input context.
+- Known patient surnames that collide with common clinical/English words
+  (e.g., `Brown`, `White`, `Pain`, `Young`) are NOT blindly redacted when
+  appearing bare without a title or first name; instead, any row where
+  such a bare surname remains is excluded and recorded in `manifest.json`
+  `warnings` for manual review.
+
+### Aggressive mode
+
+- Applies all Standard mode rules, plus:
+  - **Provider / clinician names** (`Dr. ...`, credentialed names such as
+    `M.D.`, `D.O.`, `N.P.`, `FRCPC`, `CCFP`, and labeled clinician fields
+    such as `Attending:` / `Referring Physician:`) → `[PROVIDER]`.
+  - **Healthcare facilities** (named hospitals, clinics, pharmacies, and
+    regional health authorities such as `Vancouver General Hospital` or
+    `Fraser Health`) → `[FACILITY]`.
+  - **Expanded locations, street addresses, and bare Canadian postal
+    codes** (labeled `Address:` / `City:` / `Lives in ...` fields,
+    suite/unit-prefixed street addresses, and bare `A1A 1A1` Canadian
+    postal codes without a province prefix) → `[LOCATION]`.
+  - **Bare ambiguous patient surnames** (2+ letter common-word surnames
+    for the recording's known patient) → `[PT_NAME]`, eliminating
+    manual-review exclusions for those surnames (with the trade-off that
+    matching common words in that recording are also replaced).
+
+### Known limitations
+
+- Patient names not stored in the recording's `patient_name` column,
+  `patient_context.patient_name` metadata, or generation input context are
+  NOT redacted (e.g., second/third parties mentioned in the note).
+- Unlabeled, uncredentialed clinician names without a `Dr.` title or
+  clinician label are not redacted even in Aggressive mode.
 - Free-text re-identification through context (rare diagnosis + small
   town + age) is not addressed by this redaction.
 - Review at least a random sample of the output before using it for
@@ -96,24 +139,41 @@ encrypted channels to a trusted training environment.
         pair_count = pair_count,
         models = models,
         ferri_scribe_version = ferri_scribe_version,
+        strictness_label = strictness_label,
     )
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::corpus_export::RedactionStrictness;
 
     #[test]
-    fn readme_includes_pair_count_and_models() {
-        let out = render_readme(123, &["llama3:70b".to_string()], "0.10.56");
+    fn readme_includes_pair_count_models_and_strictness() {
+        let out = render_readme(
+            123,
+            &["llama3:70b".to_string()],
+            "0.10.56",
+            RedactionStrictness::Standard,
+        );
         assert!(out.contains("123 training pairs"));
         assert!(out.contains("llama3:70b"));
         assert!(out.contains("0.10.56"));
+        assert!(out.contains("**standard**"));
+        // Documents Standard & Aggressive coverage accurately
+        assert!(out.contains("BC Personal Health Numbers / PHNs"));
+        assert!(out.contains("Canadian\n  Social Insurance Numbers / SINs"));
+        assert!(out.contains("[PROVIDER]"));
+        assert!(out.contains("[FACILITY]"));
+        assert!(out.contains("[LOCATION]"));
+        assert!(out.contains("Bare ambiguous patient surnames"));
+        assert!(!out.contains("saved_recipients"));
     }
 
     #[test]
-    fn readme_handles_empty_model_list() {
-        let out = render_readme(5, &[], "0.10.56");
+    fn readme_handles_empty_model_list_and_aggressive_mode() {
+        let out = render_readme(5, &[], "0.10.56", RedactionStrictness::Aggressive);
         assert!(out.contains("(unspecified)"));
+        assert!(out.contains("**aggressive**"));
     }
 }

@@ -26,6 +26,7 @@ import type { DraftSummary } from '../stores/generatedDrafts.svelte';
 const applyMock = vi.fn(async (..._a: any[]): Promise<null> => null);
 const dismissMock = vi.fn(async (..._a: any[]): Promise<void> => {});
 const retrySaveMock = vi.fn(async (..._a: any[]): Promise<void> => {});
+const discardRetryMock = vi.fn(async (_d: DraftSummary): Promise<boolean> => true);
 const detailMock = vi.fn(async (..._a: any[]): Promise<unknown> => null);
 const loadMock = vi.fn(async (..._a: any[]): Promise<void> => {});
 let inspectionValid = true;
@@ -43,6 +44,7 @@ vi.mock('../stores/generatedDrafts.svelte', () => ({
     apply: (...a: any[]) => applyMock(...a),
     dismiss: (...a: any[]) => dismissMock(...a),
     retrySave: (...a: any[]) => retrySaveMock(...a),
+    discardRetry: (d: DraftSummary) => discardRetryMock(d),
     detail: (...a: any[]) => detailMock(...a),
     load: (...a: any[]) => loadMock(...a),
   },
@@ -66,6 +68,7 @@ beforeEach(() => {
   applyMock.mockClear();
   dismissMock.mockClear();
   retrySaveMock.mockClear();
+  discardRetryMock.mockClear();
   detailMock.mockClear();
   loadMock.mockClear();
 });
@@ -115,10 +118,11 @@ describe('GeneratedDraftsBanner — presence and ARIA', () => {
     expect(screen.getByRole('button', { name: 'Dismiss kept SOAP note draft' })).toBeTruthy();
   });
 
-  it('exposes Retry Save Draft (not Apply) for preservation_failed session entries', () => {
+  it('exposes Retry Save Draft and Discard Draft (not Apply) for preservation_failed session entries', () => {
     draftFixtures = [draft({ lifecycleState: 'preservation_failed', source: 'retry_memory', jobId: 'job-9', draftId: '' })];
     render(GeneratedDraftsBanner);
     expect(screen.getByRole('button', { name: 'Retry saving the unsaved SOAP note draft' })).toBeTruthy();
+    expect(screen.getByRole('button', { name: 'Discard unsaved SOAP note draft' })).toBeTruthy();
     expect(screen.queryByRole('button', { name: 'Apply kept SOAP note draft' })).toBeNull();
     expect(screen.getByRole('status').textContent).toContain('Not saved yet');
   });
@@ -175,12 +179,24 @@ describe('GeneratedDraftsBanner — preview, actions, keyboard', () => {
     expect(dismissMock.mock.calls[0]?.[0]?.draftId).toBe('d-1');
   });
 
-  it('Retry Save Draft calls the store retry action with the job id', async () => {
-    draftFixtures = [draft({ lifecycleState: 'preservation_failed', source: 'retry_memory', jobId: 'job-9' })];
+  it('Retry Save Draft and Discard Draft call the store actions with the job id and disable while busy', async () => {
+    draftFixtures = [draft({ lifecycleState: 'preservation_failed', source: 'retry_memory', jobId: 'job-9', draftId: '' })];
     render(GeneratedDraftsBanner);
     await fireEvent.click(screen.getByRole('button', { name: 'Retry saving the unsaved SOAP note draft' }));
     expect(retrySaveMock).toHaveBeenCalledTimes(1);
     expect(retrySaveMock.mock.calls[0]?.[0]?.jobId).toBe('job-9');
+
+    let resolveDiscard!: (v: boolean) => void;
+    discardRetryMock.mockImplementationOnce(() => new Promise<boolean>((r) => { resolveDiscard = r; }));
+    const retryBtn = screen.getByRole('button', { name: 'Retry saving the unsaved SOAP note draft' }) as HTMLButtonElement;
+    const discardBtn = screen.getByRole('button', { name: 'Discard unsaved SOAP note draft' }) as HTMLButtonElement;
+    await fireEvent.click(discardBtn);
+    expect(discardRetryMock).toHaveBeenCalledTimes(1);
+    expect(discardRetryMock.mock.calls[0]?.[0]?.jobId).toBe('job-9');
+    expect(discardBtn.disabled).toBe(true);
+    expect(retryBtn.disabled).toBe(true);
+    resolveDiscard(true);
+    await vi.waitFor(() => expect(discardBtn.disabled).toBe(false));
   });
 
   it('action buttons remain native keyboard-reachable (no negative tabindex)', () => {

@@ -27,10 +27,28 @@
       </div>
     {:else if updater.state === 'installed'}
       <div class="installed-section">
-        <span class="banner-text">✓ Update installed</span>
+        <span class="banner-text">
+          {updater.pendingWindowsInstall ? '✓ Update ready to install' : '✓ Update installed'}
+        </span>
         <div class="banner-actions">
-          <button class="btn-install" onclick={() => handleRestart()}>Restart now</button>
-          <button class="btn-later" onclick={() => updater.dismiss()}>Later</button>
+          <button
+            class="btn-install"
+            disabled={updater.relaunching}
+            onclick={() => handleRestart()}
+          >
+            {#if updater.relaunching}
+              {updater.pendingWindowsInstall ? 'Installing…' : 'Restarting…'}
+            {:else}
+              {updater.pendingWindowsInstall ? 'Install & Restart' : 'Restart now'}
+            {/if}
+          </button>
+          <button
+            class="btn-later"
+            disabled={updater.relaunching}
+            onclick={() => updater.dismiss()}
+          >
+            Later
+          </button>
         </div>
       </div>
       {#if updater.restartError}
@@ -51,6 +69,7 @@
     display: flex;
     align-items: center;
     justify-content: center;
+    flex-wrap: wrap;
     gap: 14px;
     padding: 8px 16px;
     background-color: var(--bg-hover);
@@ -60,21 +79,23 @@
     flex-shrink: 0;
   }
   .banner-text { white-space: nowrap; }
-  .banner-error { color: var(--danger-text); }
+  .banner-error { color: var(--danger-text); white-space: normal; }
   .banner-actions { display: flex; gap: 8px; }
   .btn-install {
     padding: 4px 14px; font-size: 12px; font-weight: 600; color: var(--text-inverse);
     background-color: var(--accent-solid); border: none;
     border-radius: var(--radius-sm); cursor: pointer;
   }
-  .btn-install:hover { background-color: var(--accent-solid-hover); }
+  .btn-install:hover:not(:disabled) { background-color: var(--accent-solid-hover); }
+  .btn-install:disabled,
+  .btn-later:disabled { opacity: 0.6; cursor: not-allowed; }
   .btn-install:focus-visible,
   .btn-later:focus-visible { outline: 2px solid var(--accent); outline-offset: 2px; }
   .btn-later {
     padding: 4px 10px; font-size: 12px; color: var(--text-secondary);
     background: none; border: none; cursor: pointer; text-decoration: underline;
   }
-  .btn-later:hover { color: var(--text-primary); }
+  .btn-later:hover:not(:disabled) { color: var(--text-primary); }
   .progress-bar {
     flex: 1; max-width: 200px; height: 6px; background-color: var(--border);
     border-radius: 3px; overflow: hidden;

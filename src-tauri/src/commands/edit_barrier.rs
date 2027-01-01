@@ -41,6 +41,13 @@ struct AttemptEvent {
     attempt: String,
 }
 
+#[derive(Clone, serde::Serialize)]
+#[serde(rename_all = "camelCase")]
+struct ShutdownRollbackNotice {
+    sharing_stopped: bool,
+    message: &'static str,
+}
+
 /// Holds input admission closed through the pipeline/sharing settle and
 /// terminal action. Dropping for error/cancellation exact-resumes only this
 /// attempt. Coordinator flush/save tasks remain coordinator-owned.
@@ -57,15 +64,38 @@ pub(crate) struct ClosingLease {
     gate: Option<ExitGate>,
     attempt: Uuid,
     coordinator: Arc<EditCoordinator>,
+    live_diarization: Option<Arc<crate::live_diarization::LiveDiarizationManager>>,
     app: Option<tauri::AppHandle>,
+    sharing_was_stopped: bool,
     resumed: bool,
 }
 
 async fn resume_frontier_attempt(
     coordinator: &EditCoordinator,
     attempt: Uuid,
+    live_diarization: Option<&crate::live_diarization::LiveDiarizationManager>,
+    sharing_was_stopped: bool,
     app: Option<&tauri::AppHandle>,
 ) {
+    if let Some(live_diar) = live_diarization {
+        live_diar.resume();
+    }
+    if sharing_was_stopped {
+        tracing::warn!(
+            sharing_stopped = true,
+            "office sharing server was stopped before shutdown rollback — re-enable in Settings -> Sharing if needed"
+        );
+        if let Some(app) = app {
+            let _ = app.emit(
+                "shutdown-rollback-notice",
+                ShutdownRollbackNotice {
+                    sharing_stopped: true,
+                    message: "Office sharing server was stopped while preparing to close. \
+                              Restart sharing in Settings → Sharing if other devices need to connect.",
+                },
+            );
+        }
+    }
     if coordinator.resume_frontier(attempt).await {
         #[cfg(feature = "synthetic-native")]
         rust_medical_assistant_lib::synthetic_native::shutdown::event(
@@ -85,15 +115,53 @@ async fn resume_frontier_attempt(
 }
 
 impl ClosingLease {
-    /// Explicitly await `resume_frontier` and emit `edit-frontier-resume`
-    /// BEFORE any caller drops `ExitGate` (which clears `QUITTING`). Prevents
-    /// a post-refusal retry from racing an async resume task and hitting
-    /// `EDIT_FRONTIER_BUSY`.
+    /// Record that Office Sharing was stopped during `settle_recoverable` so a
+    /// subsequent rollback (`resume`) can log and emit a notice to the UI.
+    pub(crate) fn mark_sharing_stopped(&mut self) {
+        self.sharing_was_stopped = true;
+    }
+
+    #[cfg(test)]
+    pub(crate) fn sharing_was_stopped(&self) -> bool {
+        self.sharing_was_stopped
+    }
+
+    #[cfg(test)]
+    pub(crate) fn new_for_test(
+        gate: Option<ExitGate>,
+        attempt: Uuid,
+        coordinator: Arc<EditCoordinator>,
+        live_diarization: Option<Arc<crate::live_diarization::LiveDiarizationManager>>,
+        sharing_was_stopped: bool,
+    ) -> Self {
+        Self {
+            gate,
+            attempt,
+            coordinator,
+            live_diarization,
+            app: None,
+            sharing_was_stopped,
+            resumed: false,
+        }
+    }
+
+    /// Explicitly await `resume_frontier`, restore `LiveDiarizationManager`,
+    /// and emit `edit-frontier-resume` BEFORE any caller drops `ExitGate`
+    /// (which clears `QUITTING`). Prevents a post-refusal retry from racing an
+    /// async resume task and hitting `EDIT_FRONTIER_BUSY`.
     pub(crate) async fn resume(mut self) {
         self.resumed = true;
-        resume_frontier_attempt(&self.coordinator, self.attempt, self.app.as_ref()).await;
+        resume_frontier_attempt(
+            &self.coordinator,
+            self.attempt,
+            self.live_diarization.as_deref(),
+            self.sharing_was_stopped,
+            self.app.as_ref(),
+        )
+        .await;
         // If `self.gate` is attached, it drops here AFTER `resume_frontier`
-        // has completed and `edit-frontier-resume` has been emitted.
+        // has completed, `live_diarization` has resumed, and
+        // `edit-frontier-resume` has been emitted.
     }
 
     /// Commit to terminal exit without resuming the frontier or clearing
@@ -113,13 +181,48 @@ impl Drop for ClosingLease {
             return;
         }
         // Safety net for external task cancellation / panic unwind where
-        // `resume().await` was not awaited explicitly.
+        // `resume().await` was not awaited explicitly. Resume live diarization
+        // synchronously here so it is never left shut down even if the spawned
+        // task lags.
+        if let Some(live_diar) = self.live_diarization.as_deref() {
+            live_diar.resume();
+        }
         let coordinator = Arc::clone(&self.coordinator);
         let attempt = self.attempt;
         let app = self.app.clone();
+        let sharing_was_stopped = self.sharing_was_stopped;
         tauri::async_runtime::spawn(async move {
-            resume_frontier_attempt(&coordinator, attempt, app.as_ref()).await;
+            resume_frontier_attempt(
+                &coordinator,
+                attempt,
+                None,
+                sharing_was_stopped,
+                app.as_ref(),
+            )
+            .await;
         });
+    }
+}
+
+/// Bounded final retry-draft drain used by quit, window close, and update
+/// restart after `settle_recoverable`. Returns `0` when no retry drafts or
+/// active publish reservations remain; on timeout or remaining unpersisted
+/// entries returns a non-zero count (failing closed without ever hanging
+/// shutdown indefinitely).
+pub(crate) async fn persist_retry_drafts_bounded(state: &AppState, timeout: Duration) -> usize {
+    match tokio::time::timeout(timeout, state.edit_coordinator.persist_all_retry_drafts()).await {
+        Ok(remaining) => remaining,
+        Err(_) => {
+            let live = state.edit_coordinator.retry_draft_count()
+                + state.edit_coordinator.outstanding_publish_reservations();
+            let count = live.max(1);
+            tracing::warn!(
+                timeout_secs = timeout.as_secs(),
+                retry_draft_count = count,
+                "post-settle retry-draft drain timed out — refusing exit to protect unsaved draft(s)"
+            );
+            count
+        }
     }
 }
 
@@ -140,23 +243,36 @@ pub(crate) async fn prepare_restart(
     let gate = ExitGate;
     let mut lease = prepare_exit(app, state).await?;
     // Only recoverable work may proceed on timeout, never edit durability.
-    if let Ok(Err(_)) = tokio::time::timeout(
+    let sharing_was_running = state.sharing.read().await.is_some();
+    match tokio::time::timeout(
         Duration::from_secs(8),
-        super::quit::settle_recoverable(state),
+        super::quit::settle_recoverable_with_report(state),
     )
     .await
     {
-        lease.resume().await;
-        return Err(AppError::InvalidInput(
-            "EDIT_FRONTIER_REFUSED: recording/export active".into(),
-        ));
+        Ok(Ok(report)) => {
+            if report.sharing_was_stopped {
+                lease.mark_sharing_stopped();
+            }
+        }
+        Ok(Err(_)) => {
+            lease.resume().await;
+            return Err(AppError::InvalidInput(
+                "EDIT_FRONTIER_REFUSED: recording/export active".into(),
+            ));
+        }
+        Err(_) => {
+            if sharing_was_running && state.sharing.read().await.is_none() {
+                lease.mark_sharing_stopped();
+            }
+        }
     }
     // C2 (Stage17 R3): FINAL live retry-draft check AFTER the recoverable
     // settle — cancellable pre-inference reservations are excluded from this
     // count (Decision #3), while any stored retry draft or active
     // post-inference publish holds the restart so completed work is never
     // lost.
-    let remaining = state.edit_coordinator.persist_all_retry_drafts().await;
+    let remaining = persist_retry_drafts_bounded(state, super::quit::QUIT_SETTLE_TIMEOUT).await;
     if remaining > 0 {
         lease.resume().await;
         return Err(AppError::InvalidInput(format!(
@@ -201,7 +317,9 @@ pub(crate) async fn prepare_exit(
         gate: None,
         attempt,
         coordinator: Arc::clone(&coordinator),
+        live_diarization: Some(Arc::clone(&state.live_diarization)),
         app: Some(app.clone()),
+        sharing_was_stopped: false,
         resumed: false,
     };
     #[cfg(feature = "synthetic-native")]
@@ -331,24 +449,54 @@ mod tests {
             assert!(owner);
             coordinator.seal_producer_admission();
 
-            let lease = ClosingLease {
+            let live_diar = Arc::new(crate::live_diarization::LiveDiarizationManager::new());
+            live_diar.shutdown();
+            assert!(
+                !live_diar.insert_cached(
+                    Uuid::new_v4(),
+                    medical_core::types::PrecomputedDiarization {
+                        turns: vec![],
+                        exclusive_turns: None,
+                        engine: "community-1".into(),
+                    },
+                ),
+                "live diarization must reject caching while shut down"
+            );
+
+            let mut lease = ClosingLease {
                 gate: Some(gate),
                 attempt,
                 coordinator: Arc::clone(&coordinator),
+                live_diarization: Some(Arc::clone(&live_diar)),
                 app: None,
+                sharing_was_stopped: false,
                 resumed: false,
             };
+            lease.mark_sharing_stopped();
+            assert!(lease.sharing_was_stopped());
 
             assert!(super::super::restart::exit_committed());
             let (_same, second_owner) = coordinator.begin_frontier().await.expect("busy check");
             assert!(!second_owner, "frontier must stay owned until resume");
 
-            // Explicitly awaiting `resume()` must finish `resume_frontier` AND
-            // unseal producer admission BEFORE `ExitGate` drops and clears `QUITTING`.
+            // Explicitly awaiting `resume()` must finish `resume_frontier`,
+            // restore `LiveDiarizationManager`, AND unseal producer admission
+            // BEFORE `ExitGate` drops and clears `QUITTING`.
             lease.resume().await;
             assert!(
                 !super::super::restart::exit_committed(),
                 "QUITTING must be cleared once ClosingLease::resume() returns"
+            );
+            assert!(
+                live_diar.insert_cached(
+                    Uuid::new_v4(),
+                    medical_core::types::PrecomputedDiarization {
+                        turns: vec![],
+                        exclusive_turns: None,
+                        engine: "community-1".into(),
+                    },
+                ),
+                "ClosingLease::resume() must restore LiveDiarizationManager after shutdown"
             );
             let (_next_attempt, retry_owner) = coordinator
                 .begin_frontier()
@@ -364,5 +512,60 @@ mod tests {
                 "producer admission must be unsealed once resume() finishes"
             );
         });
+    }
+
+    #[tokio::test]
+    async fn persist_retry_drafts_bounded_unblocks_after_discard_and_blocks_while_held() {
+        let (state, rec_id_str) =
+            crate::commands::generation::test_helpers::build_test_state_with_recording(
+                medical_core::types::settings::AppConfig::default(),
+                "Patient reports cough.",
+            )
+            .await;
+        let rec_id = Uuid::parse_str(&rec_id_str).expect("uuid");
+        let inc = {
+            let conn = state.db.conn().expect("conn");
+            conn.execute_batch(
+                "CREATE TRIGGER barrier_block_insert \
+                 BEFORE INSERT ON recording_generated_drafts \
+                 BEGIN SELECT RAISE(FAIL, 'blocked'); END;",
+            )
+            .expect("trigger");
+            medical_db::content_identity::ContentIdentityRepo::snapshot(&conn, &rec_id)
+                .expect("snap")
+                .incarnation
+        };
+        let job_id = Uuid::new_v4();
+        state
+            .edit_coordinator
+            .store_retry_draft(
+                job_id,
+                rec_id,
+                inc,
+                medical_db::content_identity::ContentField::SoapNote,
+                "soap",
+                "Unsaved note",
+                "{}",
+                0,
+                "{}",
+                "ollama",
+                "llama3",
+                "db_pool",
+                "blocked",
+            )
+            .expect("store");
+
+        assert_eq!(
+            persist_retry_drafts_bounded(&state, Duration::from_secs(2)).await,
+            1,
+            "unpersistable retry draft must remain refused while held"
+        );
+
+        assert!(state.edit_coordinator.discard_retry_draft(job_id));
+        assert_eq!(
+            persist_retry_drafts_bounded(&state, Duration::from_secs(2)).await,
+            0,
+            "bounded retry drain must return 0 immediately after discard"
+        );
     }
 }

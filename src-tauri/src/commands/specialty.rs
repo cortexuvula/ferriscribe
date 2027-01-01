@@ -9,7 +9,8 @@
 use medical_core::error::{AppError, AppResult};
 use medical_core::types::settings::AppConfig;
 use medical_processing::specialty::{
-    DocType, SpecialtyPackInfo, assemble_pack_prompt, list_packs, resolve_pack_artifact,
+    DocType, ResolvedPackArtifact, SpecialtyPackInfo, assemble_pack_prompt, list_packs,
+    resolve_pack_artifact_with_source,
 };
 
 use crate::state::AppState;
@@ -17,7 +18,7 @@ use crate::state::AppState;
 use super::generation::MAX_CONTEXT_CHARS;
 
 /// The app-data directory holding user-installed packs.
-fn user_packs_dir(data_dir: &std::path::Path) -> std::path::PathBuf {
+pub(crate) fn user_packs_dir(data_dir: &std::path::Path) -> std::path::PathBuf {
     data_dir.join("specialties")
 }
 
@@ -73,40 +74,41 @@ pub(crate) fn validate_specialty_selection(
 }
 
 /// Resolve a pack artifact body (raw, NOT assembled with the safety block)
-/// on the blocking pool, enforcing the same size cap every custom prompt
-/// gets. Shared by the generation path ([`resolve_specialty_prompt`]) and
+/// together with its [`PackSource`] on the blocking pool, enforcing the same
+/// size cap every custom prompt gets. Shared by the generation path
+/// ([`resolve_specialty_prompt_with_source`], [`resolve_specialty_prompt`]) and
 /// the Settings display command ([`get_specialty_pack_prompt`]).
-async fn resolve_capped_body(
+async fn resolve_capped_body_with_source(
     state: &AppState,
     id: &str,
     doc: DocType,
-) -> AppResult<Option<String>> {
+) -> AppResult<Option<ResolvedPackArtifact>> {
     let data_dir = state.data_dir.clone();
     let id = id.to_string();
     // Kept out of the move closure so the size-cap error can name the pack.
     let id_for_error = id.clone();
     tokio::task::spawn_blocking(move || {
-        resolve_pack_artifact(Some(&id), doc, Some(&user_packs_dir(&data_dir)))
+        resolve_pack_artifact_with_source(Some(&id), doc, Some(&user_packs_dir(&data_dir)))
     })
     .await
     .map_err(|e| AppError::Other(format!("specialty pack resolution task failed: {e}")))?
-    .map(move |body| -> AppResult<String> {
-        if body.len() > MAX_CONTEXT_CHARS {
+    .map(move |resolved| -> AppResult<ResolvedPackArtifact> {
+        if resolved.body.len() > MAX_CONTEXT_CHARS {
             return Err(AppError::InvalidInput(format!(
                 "Specialty pack \"{id_for_error}\" {} prompt too large: {} chars, \
                  limit is {MAX_CONTEXT_CHARS}.",
                 doc.as_str(),
-                body.len(),
+                resolved.body.len(),
             )));
         }
-        Ok(body)
+        Ok(resolved)
     })
     .transpose()
 }
 
-/// Resolve the selected specialty pack's prompt body for one document type,
-/// ready to hand to the generation prompt builders (which assemble it with
-/// the compiled-in safety block).
+/// Resolve the selected specialty pack's prompt body AND origin
+/// (`Bundled` vs `User`) for one document type, ready to hand to the
+/// generation prompt builders and provenance digest builders.
 ///
 /// `Ok(None)` = no specialty selected, the id resolves to nothing, or the
 /// pack does not provide this doc type — the caller falls back to the
@@ -115,11 +117,11 @@ async fn resolve_capped_body(
 /// Runs the directory scan on the blocking pool (small file reads). The
 /// artifact passes the same size cap every custom prompt gets — user pack
 /// files are user input flowing into a system prompt.
-pub(super) async fn resolve_specialty_prompt(
+pub(super) async fn resolve_specialty_prompt_with_source(
     state: &AppState,
     config: &AppConfig,
     doc: DocType,
-) -> AppResult<Option<String>> {
+) -> AppResult<Option<ResolvedPackArtifact>> {
     let Some(id) = config
         .specialty
         .as_deref()
@@ -128,7 +130,19 @@ pub(super) async fn resolve_specialty_prompt(
     else {
         return Ok(None);
     };
-    resolve_capped_body(state, id, doc).await
+    resolve_capped_body_with_source(state, id, doc).await
+}
+
+/// Resolve the selected specialty pack's prompt body for one document type
+/// when the caller does not need the pack's [`PackSource`].
+pub(super) async fn resolve_specialty_prompt(
+    state: &AppState,
+    config: &AppConfig,
+    doc: DocType,
+) -> AppResult<Option<String>> {
+    Ok(resolve_specialty_prompt_with_source(state, config, doc)
+        .await?
+        .map(|r| r.body))
 }
 
 /// The assembled prompt the SELECTED specialty pack serves for one document
@@ -169,8 +183,8 @@ async fn get_specialty_pack_prompt_inner(
     else {
         return Ok(None);
     };
-    let body = resolve_capped_body(state, id, doc).await?;
-    Ok(body.map(|b| assemble_pack_prompt(&b)))
+    let resolved = resolve_capped_body_with_source(state, id, doc).await?;
+    Ok(resolved.map(|r| assemble_pack_prompt(&r.body)))
 }
 
 #[cfg(test)]
@@ -311,5 +325,104 @@ mod tests {
             "expected InvalidInput, got: {err}"
         );
         assert!(err.to_string().contains("nonsense"));
+    }
+
+    /// Disk mutations to user packs (add, edit prompt body, break, fix, remove)
+    /// must be reflected immediately on the very next call — no stale cache.
+    #[tokio::test]
+    async fn live_disk_changes_to_user_packs_are_recognized_immediately() {
+        use crate::commands::generation::test_helpers::build_test_state_with_recording;
+
+        let mut config = AppConfig::default();
+        config.specialty = Some("my-live-pack".into());
+        let (state, _recording_id) = build_test_state_with_recording(config, "transcript").await;
+        let user_dir = user_packs_dir(&state.data_dir);
+
+        // 1. Before pack exists on disk: not listed, validation rejects, display returns None.
+        assert!(
+            !list_packs(Some(&user_dir))
+                .iter()
+                .any(|p| p.id == "my-live-pack")
+        );
+        assert!(
+            get_specialty_pack_prompt_inner(&state, "soap")
+                .await
+                .expect("missing pack resolves to None")
+                .is_none()
+        );
+
+        // 2. Add user pack on disk → immediately listed, validates, and resolves body v1.
+        write_pack(&user_dir, "my-live-pack");
+        assert!(
+            list_packs(Some(&user_dir))
+                .iter()
+                .any(|p| p.id == "my-live-pack" && p.error.is_none())
+        );
+        let mut sel = AppConfig::default();
+        sel.specialty = Some("my-live-pack".into());
+        validate_specialty_selection(None, &sel, &state.data_dir)
+            .expect("newly added pack must validate immediately");
+        let v1 = get_specialty_pack_prompt_inner(&state, "soap")
+            .await
+            .expect("resolve v1")
+            .expect("pack provides soap");
+        assert!(v1.starts_with("my-live-pack body"));
+
+        // 3. Edit prompt file on disk → immediately resolves body v2.
+        std::fs::write(
+            user_dir.join("my-live-pack").join("soap_prompt.md"),
+            "updated body v2",
+        )
+        .expect("write v2");
+        let v2 = get_specialty_pack_prompt_inner(&state, "soap")
+            .await
+            .expect("resolve v2")
+            .expect("pack provides soap");
+        assert!(v2.starts_with("updated body v2"));
+
+        // 4. Break manifest on disk → immediately surfaces error and resolves None.
+        std::fs::write(
+            user_dir.join("my-live-pack").join("manifest.json"),
+            "{ invalid",
+        )
+        .expect("break manifest");
+        assert!(
+            list_packs(Some(&user_dir))
+                .iter()
+                .any(|p| p.name == "my-live-pack" && p.error.is_some())
+        );
+        assert!(
+            get_specialty_pack_prompt_inner(&state, "soap")
+                .await
+                .expect("broken pack resolves to None")
+                .is_none()
+        );
+
+        // 5. Fix manifest on disk → error clears and body v2 resolves again.
+        write_pack(&user_dir, "my-live-pack");
+        assert!(
+            list_packs(Some(&user_dir))
+                .iter()
+                .any(|p| p.id == "my-live-pack" && p.error.is_none())
+        );
+        assert!(
+            !list_packs(Some(&user_dir))
+                .iter()
+                .any(|p| p.name == "my-live-pack" && p.error.is_some())
+        );
+
+        // 6. Remove pack from disk → immediately disappears and resolves None.
+        std::fs::remove_dir_all(user_dir.join("my-live-pack")).expect("remove pack");
+        assert!(
+            !list_packs(Some(&user_dir))
+                .iter()
+                .any(|p| p.id == "my-live-pack")
+        );
+        assert!(
+            get_specialty_pack_prompt_inner(&state, "soap")
+                .await
+                .expect("removed pack resolves to None")
+                .is_none()
+        );
     }
 }

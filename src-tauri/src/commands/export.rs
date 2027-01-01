@@ -64,20 +64,89 @@ fn practitioner_from_db(db: &Arc<medical_db::Database>) -> PractitionerInfo {
     }
 }
 
-/// Atomically write rendered export bytes to a validated destination path:
-/// writes to a private sibling temp file (`create_new`, 0600 on Unix), fsyncs,
-/// then renames onto `dest` so a crash or failure never leaves a truncated PHI
-/// document on disk.
-pub(crate) fn write_export_bytes_atomically(dest: &Path, bytes: &[u8]) -> AppResult<()> {
-    if dest.is_dir() {
-        return Err(AppError::export(
-            "Export path points to a directory".to_string(),
-        ));
+/// RAII guard that shreds (zero-overwrites + fsyncs) and unlinks a sibling
+/// temporary PHI export file on drop unless disarmed after a successful atomic
+/// rename. Ensures write errors, decode failures, early returns, or panics
+/// never leave partial plaintext patient data recoverable on disk.
+struct ShredTempFileGuard {
+    path: std::path::PathBuf,
+    armed: bool,
+}
+
+impl ShredTempFileGuard {
+    fn new(path: std::path::PathBuf) -> Self {
+        Self { path, armed: true }
     }
+
+    fn disarm(&mut self) {
+        self.armed = false;
+    }
+}
+
+impl Drop for ShredTempFileGuard {
+    fn drop(&mut self) {
+        if self.armed
+            && let Err(err) = medical_security::file_crypto::shred_and_unlink(&self.path)
+            && err.kind() != std::io::ErrorKind::NotFound
+        {
+            tracing::debug!(
+                error_kind = ?err.kind(),
+                "shred_and_unlink failed for temporary export file; falling back to unlink"
+            );
+            let _ = std::fs::remove_file(&self.path);
+        }
+    }
+}
+
+/// Atomically write a PHI export file to `dest` with owner-only (`0o600` on
+/// Unix) permissions:
+/// 1. Rejects directories and symlinks at `dest`, and requires a non-empty
+///    parent directory.
+/// 2. Exclusively creates a sibling temporary file (`create_new(true)`,
+///    `0o600` on Unix) with a random UUID suffix.
+/// 3. Arms a [`ShredTempFileGuard`] so any write error, decode error, rename
+///    error, or panic shreds and unlinks the temporary file before returning.
+/// 4. Flushes and syncs the file descriptor, closes the handle (required
+///    before `rename` on Windows), and atomically renames onto `dest`.
+/// 5. Disarms the shred guard only after `rename` succeeds.
+fn write_export_file_atomic<F, E>(dest: &Path, make_err: E, write_fn: F) -> AppResult<()>
+where
+    F: FnOnce(&mut std::fs::File) -> AppResult<()>,
+    E: Fn(String) -> AppError,
+{
+    match std::fs::symlink_metadata(dest) {
+        Ok(meta) => {
+            if meta.file_type().is_symlink() {
+                return Err(make_err("Export path must not be a symlink".to_string()));
+            }
+            if meta.is_dir() {
+                return Err(make_err("Export path points to a directory".to_string()));
+            }
+        }
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+        Err(e) => {
+            return Err(make_err(format!("Failed to inspect export path: {e}")));
+        }
+    }
+
     let parent = dest
         .parent()
-        .ok_or_else(|| AppError::export("Export path has no parent directory".to_string()))?;
-    let tmp_path = parent.join(format!(".ferriscribe-export-{}.tmp", Uuid::new_v4()));
+        .filter(|p| !p.as_os_str().is_empty())
+        .ok_or_else(|| make_err("Export path has no parent directory".to_string()))?;
+
+    let dest_prefix = dest
+        .file_name()
+        .and_then(|n| n.to_str())
+        .filter(|s| !s.is_empty())
+        .map(|s| {
+            let mut end = s.len().min(64);
+            while !s.is_char_boundary(end) {
+                end -= 1;
+            }
+            &s[..end]
+        })
+        .unwrap_or("ferriscribe-export");
+    let tmp_path = parent.join(format!(".{dest_prefix}.{}.tmp", Uuid::new_v4()));
 
     let mut opts = std::fs::OpenOptions::new();
     opts.write(true).create_new(true);
@@ -87,28 +156,42 @@ pub(crate) fn write_export_bytes_atomically(dest: &Path, bytes: &[u8]) -> AppRes
         opts.mode(0o600);
     }
 
-    let write_result = (|| -> std::io::Result<()> {
-        let mut file = opts.open(&tmp_path)?;
-        file.write_all(bytes)?;
-        file.sync_all()?;
-        Ok(())
-    })();
+    let file = opts
+        .open(&tmp_path)
+        .map_err(|e| make_err(format!("Failed to create temporary export file: {e}")))?;
+    let mut guard = ShredTempFileGuard::new(tmp_path.clone());
 
-    if let Err(e) = write_result {
-        let _ = std::fs::remove_file(&tmp_path);
-        return Err(AppError::export(format!(
-            "Failed to write export file: {e}"
-        )));
-    }
+    // Move `file` into an inner scope so the OS handle is always closed BEFORE
+    // `std::fs::rename` (required on Windows) and BEFORE `guard` drops on any
+    // error or panic unwind.
+    let write_result = {
+        let mut file = file;
+        (|| -> AppResult<()> {
+            write_fn(&mut file)?;
+            file.flush()
+                .map_err(|e| make_err(format!("Failed to flush export file: {e}")))?;
+            medical_security::secure_fs::sync_file(&file)
+                .map_err(|e| make_err(format!("Failed to sync export file: {e}")))?;
+            Ok(())
+        })()
+    };
+    write_result?;
 
-    if let Err(e) = std::fs::rename(&tmp_path, dest) {
-        let _ = std::fs::remove_file(&tmp_path);
-        return Err(AppError::export(format!(
-            "Failed to finalize export file: {e}"
-        )));
-    }
-
+    std::fs::rename(&tmp_path, dest)
+        .map_err(|e| make_err(format!("Failed to finalize export file: {e}")))?;
+    guard.disarm();
     Ok(())
+}
+
+/// Atomically write rendered export bytes to a validated destination path:
+/// writes to a private sibling temp file (`create_new`, `0o600` on Unix),
+/// fsyncs, then renames onto `dest` so a crash or failure never leaves a
+/// truncated PHI document on disk (shredding the temp file on failure).
+pub(crate) fn write_export_bytes_atomically(dest: &Path, bytes: &[u8]) -> AppResult<()> {
+    write_export_file_atomic(dest, AppError::export, |file| {
+        file.write_all(bytes)
+            .map_err(|e| AppError::export(format!("Failed to write export file: {e}")))
+    })
 }
 
 pub(crate) fn export_pdf_for_recording(
@@ -341,11 +424,11 @@ pub async fn export_audio(
     file_path: String,
 ) -> AppResult<()> {
     let file_path = crate::commands::validate_user_path(&file_path)?;
-    // Mark the write window: this export decrypts PHI audio to a
-    // PLAINTEXT WAV written incrementally to a user-chosen path — not
-    // atomic, not cancellable — so the coordinated-quit path refuses to
-    // exit while it runs (commands/quit.rs). RAII: decrements on every
-    // exit path, including task panics.
+    // Mark the write window: this export decrypts PHI audio to a private
+    // sibling temporary WAV before atomically renaming it onto the user-chosen
+    // path; coordinated quit uses `_exit` (skipping Drop shred cleanup), so it
+    // refuses to terminate while this export runs (commands/quit.rs). RAII:
+    // decrements on every exit path, including task panics.
     let _export = crate::commands::quit::track_file_export();
     let db = Arc::clone(&state.db);
     let data_dir = state.data_dir.clone();
@@ -392,12 +475,18 @@ pub(crate) fn export_audio_guarded(
         let sha = state.and_then(|s| s.ciphertext_sha256);
         (finalized, sha)
     };
-    write_pcm16_wav_export_checked(
+    let samples_written = write_pcm16_wav_export_checked(
         &recording,
         file_path,
         require_encrypted,
         expected_sha.as_deref(),
     )?;
+    tracing::info!(
+        recording_id = %recording.id,
+        format = "audio",
+        samples = samples_written,
+        "audio export saved"
+    );
     record_export_audit(db, &recording.id, "audio");
     Ok(())
 }
@@ -417,7 +506,7 @@ pub(crate) fn write_pcm16_wav_export(
     recording: &medical_core::types::recording::Recording,
     file_path: &std::path::Path,
 ) -> AppResult<()> {
-    write_pcm16_wav_export_checked(recording, file_path, false, None)
+    write_pcm16_wav_export_checked(recording, file_path, false, None).map(|_| ())
 }
 
 fn write_pcm16_wav_export_checked(
@@ -425,7 +514,7 @@ fn write_pcm16_wav_export_checked(
     file_path: &std::path::Path,
     require_encrypted: bool,
     expected_ciphertext_sha256: Option<&str>,
-) -> AppResult<()> {
+) -> AppResult<u64> {
     // Decrypt the recording (enforcing finalized-ciphertext integrity when
     // FINALIZED, #23) + salvage unfinalized/truncated headers.
     let reader = crate::commands::transcription::helpers::open_recording_wav_checked(
@@ -434,53 +523,69 @@ fn write_pcm16_wav_export_checked(
         expected_ciphertext_sha256,
     )?;
     let spec = reader.spec();
+    if spec.sample_format == hound::SampleFormat::Int
+        && (spec.bits_per_sample == 0 || spec.bits_per_sample > 32)
+    {
+        return Err(AppError::audio(format!(
+            "Unsupported WAV bits_per_sample={} (expected 1..=32)",
+            spec.bits_per_sample
+        )));
+    }
 
-    // Convert samples to i16 regardless of source format.
-    let samples: Vec<i16> = match spec.sample_format {
-        hound::SampleFormat::Float => reader
-            .into_samples::<f32>()
-            .map(|s| {
-                s.map(|v| (v.clamp(-1.0, 1.0) * i16::MAX as f32) as i16)
-                    .map_err(|e| AppError::audio(format!("Failed to decode WAV sample: {e}")))
-            })
-            .collect::<AppResult<Vec<_>>>()?,
-        hound::SampleFormat::Int => {
-            let bits = spec.bits_per_sample;
-            if bits == 0 || bits > 32 {
-                return Err(AppError::audio(format!(
-                    "Unsupported WAV bits_per_sample={bits} (expected 1..=32)"
-                )));
-            }
-            let scale = 1i64 << (bits - 1);
-            reader
-                .into_samples::<i32>()
-                .map(|s| {
-                    s.map(|v| (v as i64 * i16::MAX as i64 / scale) as i16)
-                        .map_err(|e| AppError::audio(format!("Failed to decode WAV sample: {e}")))
-                })
-                .collect::<AppResult<Vec<_>>>()?
-        }
-    };
-
-    // Write as standard 16-bit PCM WAV.
+    // Stream samples directly into a private sibling temp file (0o600 on Unix,
+    // shredded + unlinked on any error or panic) and atomically rename onto
+    // `file_path` after finalizing headers and syncing to disk.
     let out_spec = hound::WavSpec {
         channels: spec.channels,
         sample_rate: spec.sample_rate,
         bits_per_sample: 16,
         sample_format: hound::SampleFormat::Int,
     };
-    let mut writer = hound::WavWriter::create(file_path, out_spec)
-        .map_err(|e| AppError::audio(format!("Failed to create output WAV: {e}")))?;
-    for &sample in &samples {
-        writer
-            .write_sample(sample)
-            .map_err(|e| AppError::audio(format!("WAV write: {e}")))?;
-    }
-    writer
-        .finalize()
-        .map_err(|e| AppError::audio(format!("WAV finalize: {e}")))?;
 
-    Ok(())
+    let mut samples_written: u64 = 0;
+    write_export_file_atomic(file_path, AppError::audio, |file| {
+        let mut buf_writer = std::io::BufWriter::new(&mut *file);
+        let mut writer = hound::WavWriter::new(&mut buf_writer, out_spec)
+            .map_err(|e| AppError::audio(format!("Failed to initialize output WAV: {e}")))?;
+
+        match spec.sample_format {
+            hound::SampleFormat::Float => {
+                for sample in reader.into_samples::<f32>() {
+                    let v = sample.map_err(|e| {
+                        AppError::audio(format!("Failed to decode WAV sample: {e}"))
+                    })?;
+                    let pcm = (v.clamp(-1.0, 1.0) * i16::MAX as f32) as i16;
+                    writer
+                        .write_sample(pcm)
+                        .map_err(|e| AppError::audio(format!("WAV write: {e}")))?;
+                    samples_written += 1;
+                }
+            }
+            hound::SampleFormat::Int => {
+                let scale = 1i64 << (spec.bits_per_sample - 1);
+                for sample in reader.into_samples::<i32>() {
+                    let v = sample.map_err(|e| {
+                        AppError::audio(format!("Failed to decode WAV sample: {e}"))
+                    })?;
+                    let pcm = (v as i64 * i16::MAX as i64 / scale) as i16;
+                    writer
+                        .write_sample(pcm)
+                        .map_err(|e| AppError::audio(format!("WAV write: {e}")))?;
+                    samples_written += 1;
+                }
+            }
+        }
+
+        writer
+            .finalize()
+            .map_err(|e| AppError::audio(format!("WAV finalize: {e}")))?;
+        buf_writer
+            .flush()
+            .map_err(|e| AppError::audio(format!("WAV flush: {e}")))?;
+        Ok(())
+    })?;
+
+    Ok(samples_written)
 }
 
 #[cfg(test)]
@@ -766,17 +871,217 @@ mod tests {
         write_export_bytes_atomically(&dest, b"%PDF-1.4 initial").expect("initial write");
         assert_eq!(std::fs::read(&dest).unwrap(), b"%PDF-1.4 initial");
 
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let mode = std::fs::symlink_metadata(&dest)
+                .expect("metadata")
+                .permissions()
+                .mode()
+                & 0o777;
+            assert_eq!(mode, 0o600, "exported document must be owner-only 0o600");
+        }
+
         // Overwriting an existing target replaces cleanly and leaves no temp files.
         write_export_bytes_atomically(&dest, b"%PDF-1.4 updated").expect("overwrite");
         assert_eq!(std::fs::read(&dest).unwrap(), b"%PDF-1.4 updated");
-        let leftovers: Vec<_> = std::fs::read_dir(tmp.path())
-            .unwrap()
-            .filter_map(Result::ok)
-            .filter(|e| e.file_name().to_string_lossy().ends_with(".tmp"))
-            .collect();
-        assert!(leftovers.is_empty(), "no temp files should remain");
+        assert!(
+            temp_files_in(tmp.path()).is_empty(),
+            "no temp files should remain"
+        );
 
-        // Targeting a directory fails cleanly.
+        // Targeting a directory fails cleanly and leaves no temp files.
         assert!(write_export_bytes_atomically(tmp.path(), b"data").is_err());
+        assert!(temp_files_in(tmp.path()).is_empty());
+
+        // Symlink destination must be rejected without touching the symlink target.
+        #[cfg(unix)]
+        {
+            let victim = tmp.path().join("victim.pdf");
+            std::fs::write(&victim, b"precious").unwrap();
+            let link = tmp.path().join("link.pdf");
+            std::os::unix::fs::symlink(&victim, &link).unwrap();
+            assert!(write_export_bytes_atomically(&link, b"overwrite").is_err());
+            assert_eq!(std::fs::read(&victim).unwrap(), b"precious");
+            assert!(temp_files_in(tmp.path()).is_empty());
+        }
+    }
+
+    fn temp_files_in(dir: &Path) -> Vec<PathBuf> {
+        std::fs::read_dir(dir)
+            .expect("read_dir")
+            .filter_map(Result::ok)
+            .map(|e| e.path())
+            .filter(|p| {
+                p.file_name()
+                    .and_then(|n| n.to_str())
+                    .is_some_and(|n| n.ends_with(".tmp"))
+            })
+            .collect()
+    }
+
+    fn sample_float_wav_bytes() -> Vec<u8> {
+        let spec = hound::WavSpec {
+            channels: 1,
+            sample_rate: 16_000,
+            bits_per_sample: 32,
+            sample_format: hound::SampleFormat::Float,
+        };
+        let mut cursor = std::io::Cursor::new(Vec::new());
+        {
+            let mut writer = hound::WavWriter::new(&mut cursor, spec).expect("writer");
+            for i in 0..64 {
+                let sample = (i as f32 / 64.0) * 2.0 - 1.0;
+                writer.write_sample(sample).expect("sample");
+            }
+            writer.finalize().expect("finalize");
+        }
+        cursor.into_inner()
+    }
+
+    #[test]
+    fn export_audio_writes_valid_atomic_0600_wav_with_no_temp_leftovers_and_records_audit() {
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let src = tmp.path().join("float32.wav");
+        std::fs::write(&src, sample_float_wav_bytes()).expect("write float wav");
+
+        let db = Arc::new(medical_db::Database::open_in_memory().expect("db"));
+        let rec = Recording::new("float32.wav".to_string(), src);
+        {
+            let conn = db.conn().expect("conn");
+            RecordingsRepo::insert(&conn, &rec).expect("insert");
+        }
+
+        let out = tmp.path().join("patient-visit.wav");
+        export_audio_guarded(&db, tmp.path(), &rec.id.to_string(), &out)
+            .expect("guarded audio export succeeds");
+
+        // Valid RIFF/data headers and exact sample count via hound::WavReader.
+        let mut reader = hound::WavReader::open(&out).expect("exported wav parses cleanly");
+        let spec = reader.spec();
+        assert_eq!(spec.channels, 1);
+        assert_eq!(spec.sample_rate, 16_000);
+        assert_eq!(spec.bits_per_sample, 16);
+        assert_eq!(spec.sample_format, hound::SampleFormat::Int);
+        assert_eq!(reader.duration(), 64);
+        let samples: Vec<i16> = reader
+            .samples::<i16>()
+            .map(|s| s.expect("valid sample"))
+            .collect();
+        assert_eq!(samples.len(), 64);
+        assert_eq!(samples[0], -i16::MAX);
+
+        // Owner-only 0o600 permissions on Unix.
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let mode = std::fs::symlink_metadata(&out)
+                .expect("metadata")
+                .permissions()
+                .mode()
+                & 0o777;
+            assert_eq!(mode, 0o600, "exported WAV must be owner-only 0o600");
+        }
+
+        // Zero leftover .tmp files in the destination directory.
+        assert!(
+            temp_files_in(tmp.path()).is_empty(),
+            "no temporary files should remain after successful audio export"
+        );
+
+        // HIPAA EXPORT_RUN audit entry recorded for format=audio.
+        {
+            let conn = db.conn().expect("conn");
+            let entries = medical_db::audit::AuditRepo::list_recent(&conn, 10).expect("audit list");
+            let expected_resource = format!("recording/{}", rec.id);
+            let matching = entries
+                .iter()
+                .filter(|e| {
+                    e.action == medical_db::audit::actions::EXPORT_RUN
+                        && e.resource == expected_resource
+                        && e.details.as_deref() == Some("format=audio")
+                })
+                .count();
+            assert_eq!(
+                matching, 1,
+                "audio export must record an EXPORT_RUN audit row"
+            );
+        }
+
+        // Overwriting an existing WAV replaces it atomically and leaves no temp files.
+        export_audio_guarded(&db, tmp.path(), &rec.id.to_string(), &out)
+            .expect("atomic overwrite succeeds");
+        let reader2 = hound::WavReader::open(&out).expect("overwritten wav parses cleanly");
+        assert_eq!(reader2.duration(), 64);
+        assert!(temp_files_in(tmp.path()).is_empty());
+    }
+
+    #[test]
+    fn export_audio_failure_preserves_existing_destination_and_leaves_zero_temp_files() {
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let out = tmp.path().join("existing.wav");
+        let sentinel = b"EXISTING_DESTINATION_AUDIO_MUST_REMAIN_INTACT";
+        std::fs::write(&out, sentinel).expect("write existing dest");
+
+        // 1. Mid-stream decode failure (samples are written to the temp file,
+        //    then the truncated final sample triggers UnexpectedEof).
+        let mut truncated = sample_wav_bytes();
+        truncated.pop();
+        let src_trunc = tmp.path().join("truncated.wav");
+        std::fs::write(&src_trunc, &truncated).expect("write truncated wav");
+        let rec_trunc = Recording::new("truncated.wav".to_string(), src_trunc);
+
+        let err = write_pcm16_wav_export(&rec_trunc, &out)
+            .expect_err("mid-stream decode error must fail");
+        assert!(matches!(err, AppError::Audio { .. }));
+        assert_eq!(
+            std::fs::read(&out).expect("existing dest still readable"),
+            sentinel,
+            "existing destination must remain unmodified and untruncated on mid-export failure"
+        );
+        assert!(
+            temp_files_in(tmp.path()).is_empty(),
+            "temp file must be shredded and unlinked on mid-export failure"
+        );
+
+        // 2. Unreadable / missing source file leaves destination intact and no temp files.
+        let rec_missing = Recording::new(
+            "missing.wav".to_string(),
+            tmp.path().join("does-not-exist.wav"),
+        );
+        assert!(write_pcm16_wav_export(&rec_missing, &out).is_err());
+        assert_eq!(std::fs::read(&out).unwrap(), sentinel);
+        assert!(temp_files_in(tmp.path()).is_empty());
+
+        // 3. Invalid target (directory and nonexistent parent) leaves no temp files.
+        let src_valid = tmp.path().join("valid.wav");
+        std::fs::write(&src_valid, sample_wav_bytes()).expect("write valid wav");
+        let rec_valid = Recording::new("valid.wav".to_string(), src_valid);
+        assert!(write_pcm16_wav_export(&rec_valid, tmp.path()).is_err());
+        assert!(temp_files_in(tmp.path()).is_empty());
+        assert!(
+            write_pcm16_wav_export(&rec_valid, &tmp.path().join("missing-parent/out.wav")).is_err()
+        );
+        assert!(temp_files_in(tmp.path()).is_empty());
+
+        // 4. Panic mid-write triggers RAII ShredTempFileGuard, preserving `out`
+        //    and leaving zero temp files behind.
+        let panic_res = std::panic::catch_unwind(|| {
+            let _ = write_export_file_atomic(&out, AppError::audio, |file| {
+                file.write_all(b"PARTIAL_SENSITIVE_PHI_PAYLOAD")
+                    .map_err(|e| AppError::audio(e.to_string()))?;
+                panic!("simulated mid-export panic");
+            });
+        });
+        assert!(panic_res.is_err(), "simulated panic should unwind");
+        assert_eq!(
+            std::fs::read(&out).unwrap(),
+            sentinel,
+            "existing destination must remain intact after mid-write panic"
+        );
+        assert!(
+            temp_files_in(tmp.path()).is_empty(),
+            "RAII guard must shred and unlink temp file even on panic"
+        );
     }
 }
