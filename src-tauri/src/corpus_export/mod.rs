@@ -23,9 +23,10 @@ use medical_processing::soap_generator::{SoapPromptConfig, build_soap_prompt};
 use medical_processing::specialty::{DocType, LoadedPack, PackSource, discover_packs};
 use medical_security::phi_redactor::datetime::build_datetime_extension;
 use medical_security::phi_redactor::names::{
-    build_patient_name_extension, contains_ambiguous_bare_surname,
+    build_patient_name_extension, build_patient_name_extension_aggressive,
+    contains_ambiguous_bare_surname,
 };
-use medical_security::phi_redactor::{Extension, PhiRedactor};
+use medical_security::phi_redactor::{Extension, PhiRedactor, build_aggressive_extensions};
 use serde::Serialize;
 use std::collections::HashSet;
 use std::io::Write as _;
@@ -43,18 +44,41 @@ pub struct ExportOptions {
     pub ferri_scribe_version: String,
 }
 
-#[derive(Serialize, Debug, Clone, Copy)]
+#[derive(Serialize, Debug, Clone, Copy, PartialEq, Eq)]
 pub enum RedactionStrictness {
     Standard,
-    Aggressive, // v2 — provider names + locations; v1 acts like Standard
+    Aggressive,
 }
 
 impl RedactionStrictness {
-    fn as_str(self) -> &'static str {
+    pub(crate) fn as_str(self) -> &'static str {
         match self {
             RedactionStrictness::Standard => "standard",
             RedactionStrictness::Aggressive => "aggressive",
         }
+    }
+
+    fn rules_applied(self) -> Vec<String> {
+        let mut rules: Vec<String> = vec![
+            "SSN".into(),
+            "PHN".into(),
+            "SIN".into(),
+            "PHONE".into(),
+            "EMAIL".into(),
+            "DOB".into(),
+            "MRN".into(),
+            "ADDRESS".into(),
+            "ZIP".into(),
+            "POSTAL".into(),
+            "PT_NAME".into(),
+            "DATE".into(),
+        ];
+        if self == RedactionStrictness::Aggressive {
+            rules.push("FACILITY".into());
+            rules.push("LOCATION".into());
+            rules.push("PROVIDER".into());
+        }
+        rules
     }
 }
 
@@ -194,8 +218,15 @@ pub fn export(conn: &Connection, opts: ExportOptions) -> Result<ExportResult, St
     // 4. Build per-recording redaction extensions:
     //    all distinct patient names (recordings.patient_name +
     //    recordings.metadata.patient_context.patient_name +
-    //    generations.input_context_json) + the static datetime extension.
+    //    generations.input_context_json) + the static datetime extension
+    //    (+ aggressive provider/facility/location extensions when Aggressive).
     let datetime_ext = build_datetime_extension();
+    let is_aggressive = opts.redaction_strictness == RedactionStrictness::Aggressive;
+    let aggressive_exts: Vec<Extension> = if is_aggressive {
+        build_aggressive_extensions()
+    } else {
+        Vec::new()
+    };
     let mut warnings: Vec<manifest::Warning> = Vec::new();
     let mut training_records: Vec<jsonl_writer::TrainingRecord> = Vec::new();
     let mut exported_recording_ids: Vec<uuid::Uuid> = Vec::new();
@@ -208,11 +239,19 @@ pub fn export(conn: &Connection, opts: ExportOptions) -> Result<ExportResult, St
             lookup_patient_names(conn, &row.recording_id, row.input_context_json.as_deref());
         let mut extensions: Vec<Extension> = Vec::new();
         for name in &patient_names {
-            if let Some(ext) = build_patient_name_extension(name) {
+            let ext = if is_aggressive {
+                build_patient_name_extension_aggressive(name)
+            } else {
+                build_patient_name_extension(name)
+            };
+            if let Some(ext) = ext {
                 extensions.push(ext);
             }
         }
         extensions.push(datetime_ext.clone()); // Extension derives Clone
+        if is_aggressive {
+            extensions.extend(aggressive_exts.iter().cloned());
+        }
 
         let (raw_system, is_user_supplied_system) =
             resolve_system_prompt(row, &config, selected_pack.as_ref());
@@ -301,18 +340,7 @@ pub fn export(conn: &Connection, opts: ExportOptions) -> Result<ExportResult, St
         base_model_filter: opts.base_model_filter.clone(),
         prompt_template_filter: vec![], // v1: not filtered separately
         redaction_strictness: strictness_str.to_string(),
-        redaction_rules_applied: vec![
-            "SSN".into(),
-            "PHONE".into(),
-            "EMAIL".into(),
-            "DOB".into(),
-            "MRN".into(),
-            "ADDRESS".into(),
-            "ZIP".into(),
-            "POSTAL".into(),
-            "PT_NAME".into(),
-            "DATE".into(),
-        ],
+        redaction_rules_applied: opts.redaction_strictness.rules_applied(),
         warnings: warnings.clone(),
     };
     manifest::write_manifest(&m, &corpus_dir.join("manifest.json"))
@@ -323,6 +351,7 @@ pub fn export(conn: &Connection, opts: ExportOptions) -> Result<ExportResult, St
         pairs as u32,
         &opts.base_model_filter,
         &opts.ferri_scribe_version,
+        opts.redaction_strictness,
     );
     write_file_atomic(&corpus_dir.join("README.md"), |file| {
         file.write_all(readme_text.as_bytes())
@@ -1089,5 +1118,246 @@ mod tests {
             entries.is_empty(),
             "temp file must be cleaned up on error, found: {entries:?}"
         );
+    }
+
+    #[test]
+    fn standard_and_aggressive_both_redact_bc_phn_and_canadian_sin() {
+        let db = Database::open_in_memory().unwrap();
+        let conn = db.conn().unwrap();
+
+        seed_promoted_recording(
+            &conn,
+            Some("Zebulon Quicksilver"),
+            serde_json::json!({}),
+            Some("follow_up"),
+            "Zebulon Quicksilver (PHN: 9698 658 215, bare 9123456780, SIN: 721-543-890, bare 130-692-544) presents for diabetes follow-up. BP 128/78.",
+            Some(r#"{"context":"CareCard 9698-658-215; Social Insurance Number: 130 692 544"}"#),
+            "Assessment: Type 2 diabetes mellitus. Continue Metformin 500 mg PO BID. PHN 9698 658 215 and SIN 721-543-890 verified.",
+        );
+
+        for strictness in [
+            RedactionStrictness::Standard,
+            RedactionStrictness::Aggressive,
+        ] {
+            let out_dir = safe_temp_dir();
+            let mut opts = default_opts(out_dir.path().to_path_buf());
+            opts.redaction_strictness = strictness;
+            let result = export(&conn, opts).unwrap();
+
+            assert_eq!(result.pairs_written, 1, "strictness={strictness:?}");
+            assert!(
+                result.warnings.is_empty(),
+                "unexpected warnings in {strictness:?}: {:?}",
+                result
+                    .warnings
+                    .iter()
+                    .map(|w| &w.reason)
+                    .collect::<Vec<_>>()
+            );
+
+            let jsonl = std::fs::read_to_string(result.corpus_dir.join("train.jsonl")).unwrap();
+            let manifest_str =
+                std::fs::read_to_string(result.corpus_dir.join("manifest.json")).unwrap();
+            let readme_str = std::fs::read_to_string(result.corpus_dir.join("README.md")).unwrap();
+            let combined = format!("{jsonl}\n{manifest_str}\n{readme_str}");
+
+            for forbidden in [
+                "9698 658 215",
+                "9698-658-215",
+                "9123456780",
+                "721-543-890",
+                "130-692-544",
+                "130 692 544",
+                "Zebulon",
+                "Quicksilver",
+            ] {
+                assert!(
+                    !combined.contains(forbidden),
+                    "strictness={strictness:?} leaked {forbidden:?}"
+                );
+            }
+
+            assert!(jsonl.contains("[PHN]"), "expected [PHN] in {strictness:?}");
+            assert!(jsonl.contains("[SIN]"), "expected [SIN] in {strictness:?}");
+            assert!(jsonl.contains("Metformin 500 mg PO BID"));
+            assert!(jsonl.contains("BP 128/78"));
+
+            let manifest_json: serde_json::Value = serde_json::from_str(&manifest_str).unwrap();
+            let rules = manifest_json["redaction_rules_applied"]
+                .as_array()
+                .expect("rules array");
+            assert!(rules.iter().any(|r| r == "PHN"));
+            assert!(rules.iter().any(|r| r == "SIN"));
+        }
+    }
+
+    #[test]
+    fn aggressive_redacts_providers_facilities_locations_and_ambiguous_surnames_strictly_more_than_standard()
+     {
+        let db = Database::open_in_memory().unwrap();
+        let conn = db.conn().unwrap();
+
+        // User-supplied custom SOAP prompt with clinician, facility, and bare postal code.
+        let mut cfg = AppConfig::default();
+        cfg.custom_soap_prompt = Some(
+            "You are a scribe for Dr. Sarah Chen at Vancouver General Hospital (V6Z 1Y6). Write a concise SOAP note."
+                .to_string(),
+        );
+        SettingsRepo::save_config(&conn, &cfg).unwrap();
+
+        // Row 1: non-ambiguous patient name + providers, facilities, locations, postal code.
+        seed_promoted_recording(
+            &conn,
+            Some("Zebulon Quicksilver"),
+            serde_json::json!({}),
+            Some("follow_up"),
+            "Zebulon Quicksilver referred by Dr. Sarah Chen to Priya Nair, M.D. at Vancouver General Hospital. Suite 300, 750 West Broadway, V6Z 1Y6. Lives in Burnaby. BP 124/76.",
+            None,
+            "Assessment: Essential hypertension. Pick up Lisinopril 10 mg daily at Shoppers Drug Mart Pharmacy. Attending Physician: Dr. James Park, FRCPC.",
+        );
+
+        // Row 2: patient "Alice Brown" with bare ambiguous surname ("Brown") in transcript & note.
+        seed_promoted_recording(
+            &conn,
+            Some("Alice Brown"),
+            serde_json::json!({}),
+            Some("follow_up"),
+            "Alice Brown seen by Dr. Sarah Chen at Fraser Health. Brown reports stable asthma; Brown's inhaler refills sent to Shoppers Drug Mart Pharmacy.",
+            None,
+            "Assessment: Well-controlled asthma for Brown. Follow up with Priya Nair, M.D. at Vancouver General Hospital (V6Z 1Y6).",
+        );
+
+        // --- Standard mode ---
+        let std_dir = safe_temp_dir();
+        let std_res = export(&conn, default_opts(std_dir.path().to_path_buf())).unwrap();
+        assert_eq!(
+            std_res.pairs_written, 1,
+            "Standard mode exports Row 1 and excludes Row 2 (ambiguous surname)"
+        );
+        assert_eq!(std_res.warnings.len(), 1);
+        assert!(
+            std_res.warnings[0]
+                .reason
+                .contains("ambiguous patient surname"),
+            "expected ambiguous surname warning in Standard mode, got: {}",
+            std_res.warnings[0].reason
+        );
+
+        let std_jsonl = std::fs::read_to_string(std_res.corpus_dir.join("train.jsonl")).unwrap();
+        assert!(!std_jsonl.contains("Zebulon"));
+        assert!(!std_jsonl.contains("Quicksilver"));
+        assert!(!std_jsonl.contains("Alice"));
+        // Standard keeps provider names, facilities, and bare postal codes/locations.
+        assert!(std_jsonl.contains("Dr. Sarah Chen"));
+        assert!(std_jsonl.contains("Priya Nair, M.D."));
+        assert!(std_jsonl.contains("Vancouver General Hospital"));
+        assert!(std_jsonl.contains("V6Z 1Y6"));
+
+        let std_manifest: serde_json::Value = serde_json::from_str(
+            &std::fs::read_to_string(std_res.corpus_dir.join("manifest.json")).unwrap(),
+        )
+        .unwrap();
+        assert_eq!(std_manifest["redaction_strictness"], "standard");
+        let std_rules = std_manifest["redaction_rules_applied"].as_array().unwrap();
+        assert!(!std_rules.iter().any(|r| r == "PROVIDER"));
+        assert!(!std_rules.iter().any(|r| r == "FACILITY"));
+        assert!(!std_rules.iter().any(|r| r == "LOCATION"));
+
+        // --- Aggressive mode ---
+        let agg_dir = safe_temp_dir();
+        let mut agg_opts = default_opts(agg_dir.path().to_path_buf());
+        agg_opts.redaction_strictness = RedactionStrictness::Aggressive;
+        let agg_res = export(&conn, agg_opts).unwrap();
+
+        assert_eq!(
+            agg_res.pairs_written, 2,
+            "Aggressive mode must export BOTH rows with zero ambiguous_surname_residual"
+        );
+        assert!(
+            agg_res.warnings.is_empty(),
+            "Aggressive mode must emit zero warnings for Alice Brown, got: {:?}",
+            agg_res
+                .warnings
+                .iter()
+                .map(|w| &w.reason)
+                .collect::<Vec<_>>()
+        );
+
+        let agg_jsonl = std::fs::read_to_string(agg_res.corpus_dir.join("train.jsonl")).unwrap();
+        let agg_manifest_str =
+            std::fs::read_to_string(agg_res.corpus_dir.join("manifest.json")).unwrap();
+        let agg_readme = std::fs::read_to_string(agg_res.corpus_dir.join("README.md")).unwrap();
+
+        for forbidden in [
+            "Zebulon",
+            "Quicksilver",
+            "Alice",
+            "Brown",
+            "Sarah Chen",
+            "Priya Nair",
+            "James Park",
+            "Vancouver General Hospital",
+            "Shoppers Drug Mart",
+            "Fraser Health",
+            "750 West Broadway",
+            "V6Z 1Y6",
+            "Burnaby",
+        ] {
+            assert!(
+                !agg_jsonl.contains(forbidden),
+                "Aggressive train.jsonl leaked {forbidden:?}"
+            );
+            assert!(
+                !agg_manifest_str.contains(forbidden),
+                "Aggressive manifest.json leaked {forbidden:?}"
+            );
+        }
+
+        // Verify placeholders across system prompt, user input, and assistant note.
+        let rows: Vec<serde_json::Value> = agg_jsonl
+            .lines()
+            .map(|l| serde_json::from_str(l).unwrap())
+            .collect();
+        assert_eq!(rows.len(), 2);
+        for rec in &rows {
+            let sys = rec["messages"][0]["content"].as_str().unwrap();
+            assert!(
+                sys.contains("[PROVIDER]"),
+                "system prompt missing [PROVIDER]: {sys}"
+            );
+            assert!(
+                sys.contains("[FACILITY]"),
+                "system prompt missing [FACILITY]: {sys}"
+            );
+            assert!(
+                sys.contains("[LOCATION]"),
+                "system prompt missing [LOCATION]: {sys}"
+            );
+            assert!(sys.contains("Write a concise SOAP note."));
+        }
+        assert!(agg_jsonl.contains("[PT_NAME]"));
+        assert!(agg_jsonl.contains("[PROVIDER]"));
+        assert!(agg_jsonl.contains("[FACILITY]"));
+        assert!(agg_jsonl.contains("[LOCATION]"));
+        // Clinical content preserved intact.
+        assert!(agg_jsonl.contains("Essential hypertension"));
+        assert!(agg_jsonl.contains("Lisinopril 10 mg daily"));
+        assert!(agg_jsonl.contains("BP 124/76"));
+        assert!(agg_jsonl.contains("Well-controlled asthma"));
+
+        // Verify manifest rules and README strictness docs.
+        let agg_manifest: serde_json::Value = serde_json::from_str(&agg_manifest_str).unwrap();
+        assert_eq!(agg_manifest["redaction_strictness"], "aggressive");
+        let agg_rules = agg_manifest["redaction_rules_applied"].as_array().unwrap();
+        for expected_rule in ["PHN", "SIN", "FACILITY", "LOCATION", "PROVIDER"] {
+            assert!(
+                agg_rules.iter().any(|r| r == expected_rule),
+                "missing {expected_rule} in aggressive manifest"
+            );
+        }
+        assert!(agg_readme.contains("aggressive"));
+        assert!(agg_readme.contains("BC"));
+        assert!(agg_readme.contains("PHN"));
+        assert!(agg_readme.contains("SIN"));
     }
 }

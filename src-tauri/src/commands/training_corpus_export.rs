@@ -371,68 +371,161 @@ mod tests {
         );
     }
 
-    #[tokio::test]
-    async fn training_corpus_export_inner_runs_with_state_and_releases_file_export_guard() {
-        use crate::commands::generation::test_helpers::build_test_state_with_recording;
+    fn run_serialized_export_test<F, Fut>(f: F)
+    where
+        F: FnOnce() -> Fut,
+        Fut: std::future::Future<Output = ()>,
+    {
+        let _serial = medical_security::keychain::serial_test_lock();
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .expect("current-thread tokio runtime");
+        rt.block_on(f());
+    }
 
-        let (state, _rec_id) = build_test_state_with_recording(
-            medical_core::types::settings::AppConfig::default(),
-            "transcript",
-        )
-        .await;
-        let out_dir = safe_temp_dir();
+    #[test]
+    fn training_corpus_export_inner_runs_with_state_and_releases_file_export_guard() {
+        run_serialized_export_test(|| async {
+            use crate::commands::generation::test_helpers::build_test_state_with_recording;
 
-        {
-            let conn = state.db.conn().unwrap();
-            let mut rec = Recording::new("ctx_only.wav", std::path::PathBuf::from("ctx_only.wav"));
-            rec.patient_name = None;
-            rec.metadata = serde_json::json!({
-                "patient_context": { "patient_name": "Cassandra Nightingale" }
-            });
-            RecordingsRepo::insert(&conn, &rec).unwrap();
-            let g = GenerationsRepo::record_generation(
-                &conn,
-                GenerationInsert {
-                    recording_id: rec.id,
-                    output_type: "soap",
-                    ai_provider: "ollama",
-                    ai_model: "qwen3:8b",
-                    prompt_template_name: Some("soap"),
-                    input_transcript: "Cassandra Nightingale presents with seasonal cough.",
-                    input_context_json: None,
-                    draft_text: "Draft.",
+            let (state, _rec_id) = build_test_state_with_recording(
+                medical_core::types::settings::AppConfig::default(),
+                "transcript",
+            )
+            .await;
+            let out_dir = safe_temp_dir();
+
+            {
+                let conn = state.db.conn().unwrap();
+                let mut rec =
+                    Recording::new("ctx_only.wav", std::path::PathBuf::from("ctx_only.wav"));
+                rec.patient_name = None;
+                rec.metadata = serde_json::json!({
+                    "patient_context": { "patient_name": "Cassandra Nightingale" }
+                });
+                RecordingsRepo::insert(&conn, &rec).unwrap();
+                let g = GenerationsRepo::record_generation(
+                    &conn,
+                    GenerationInsert {
+                        recording_id: rec.id,
+                        output_type: "soap",
+                        ai_provider: "ollama",
+                        ai_model: "qwen3:8b",
+                        prompt_template_name: Some("soap"),
+                        input_transcript: "Cassandra Nightingale presents with seasonal cough.",
+                        input_context_json: None,
+                        draft_text: "Draft.",
+                    },
+                )
+                .unwrap();
+                GenerationsRepo::update_final_text(
+                    &conn,
+                    rec.id,
+                    "soap",
+                    "Assessment: Viral URI for Cassandra Nightingale.",
+                )
+                .unwrap();
+                GenerationsRepo::set_corpus_status(&conn, g.id, "promoted").unwrap();
+            }
+
+            let before = crate::commands::quit::file_export_in_flight();
+            let response = training_corpus_export_inner(
+                &state,
+                ExportRequest {
+                    output_dir: out_dir.path().to_string_lossy().to_string(),
+                    base_model_filter: vec!["qwen3:8b".into()],
+                    redaction_strictness: "standard".into(),
                 },
             )
-            .unwrap();
-            GenerationsRepo::update_final_text(
-                &conn,
-                rec.id,
-                "soap",
-                "Assessment: Viral URI for Cassandra Nightingale.",
+            .await
+            .expect("export inner succeeds");
+            let after = crate::commands::quit::file_export_in_flight();
+            assert_eq!(before, after, "file export guard must release cleanly");
+            assert_eq!(response.pairs_written, 1);
+
+            let corpus_path = std::path::PathBuf::from(&response.corpus_dir);
+            let jsonl = std::fs::read_to_string(corpus_path.join("train.jsonl")).unwrap();
+            assert!(!jsonl.contains("Cassandra"));
+            assert!(!jsonl.contains("Nightingale"));
+            assert!(jsonl.contains("[PT_NAME]"));
+        });
+    }
+
+    #[test]
+    fn training_corpus_export_inner_aggressive_redacts_canadian_ids_providers_facilities_locations_and_ambiguous_surnames()
+     {
+        run_serialized_export_test(|| async {
+            use crate::commands::generation::test_helpers::build_test_state_with_recording;
+
+            let (state, _rec_id) = build_test_state_with_recording(
+                medical_core::types::settings::AppConfig::default(),
+                "transcript",
             )
-            .unwrap();
-            GenerationsRepo::set_corpus_status(&conn, g.id, "promoted").unwrap();
-        }
+            .await;
+            let out_dir = safe_temp_dir();
 
-        let before = crate::commands::quit::file_export_in_flight();
-        let response = training_corpus_export_inner(
-            &state,
-            ExportRequest {
-                output_dir: out_dir.path().to_string_lossy().to_string(),
-                base_model_filter: vec!["qwen3:8b".into()],
-                redaction_strictness: "standard".into(),
-            },
-        )
-        .await
-        .expect("export inner succeeds");
-        let after = crate::commands::quit::file_export_in_flight();
-        assert_eq!(before, after, "file export guard must release cleanly");
-        assert_eq!(response.pairs_written, 1);
+            {
+                let conn = state.db.conn().unwrap();
+                seed_generation(
+                    &conn,
+                    Some("Alice Brown"),
+                    "qwen3:8b",
+                    "Alice Brown (PHN: 9698 658 215, SIN: 721-543-890) evaluated by Dr. Sarah Chen at Vancouver General Hospital, Suite 300, 750 West Broadway, V6Z 1Y6. Brown reports stable migraine.",
+                    Some(
+                        "Assessment: Migraine stable for Brown. Follow up with Priya Nair, M.D. Refills at Shoppers Drug Mart Pharmacy.",
+                    ),
+                    "promoted",
+                );
+            }
 
-        let corpus_path = std::path::PathBuf::from(&response.corpus_dir);
-        let jsonl = std::fs::read_to_string(corpus_path.join("train.jsonl")).unwrap();
-        assert!(!jsonl.contains("Cassandra"));
-        assert!(!jsonl.contains("Nightingale"));
-        assert!(jsonl.contains("[PT_NAME]"));
+            let before = crate::commands::quit::file_export_in_flight();
+            let response = training_corpus_export_inner(
+                &state,
+                ExportRequest {
+                    output_dir: out_dir.path().to_string_lossy().to_string(),
+                    base_model_filter: vec!["qwen3:8b".into()],
+                    redaction_strictness: "aggressive".into(),
+                },
+            )
+            .await
+            .expect("aggressive export inner succeeds");
+            let after = crate::commands::quit::file_export_in_flight();
+            assert_eq!(before, after, "file export guard must release cleanly");
+
+            assert_eq!(response.pairs_written, 1);
+            assert_eq!(response.warning_count, 0);
+
+            let corpus_path = std::path::PathBuf::from(&response.corpus_dir);
+            let jsonl = std::fs::read_to_string(corpus_path.join("train.jsonl")).unwrap();
+            let manifest = std::fs::read_to_string(corpus_path.join("manifest.json")).unwrap();
+            let combined = format!("{jsonl}\n{manifest}");
+
+            for forbidden in [
+                "Alice",
+                "Brown",
+                "9698 658 215",
+                "721-543-890",
+                "Sarah Chen",
+                "Priya Nair",
+                "Vancouver General Hospital",
+                "Shoppers Drug Mart",
+                "750 West Broadway",
+                "V6Z 1Y6",
+            ] {
+                assert!(
+                    !combined.contains(forbidden),
+                    "aggressive command export leaked {forbidden:?}"
+                );
+            }
+            assert!(jsonl.contains("[PT_NAME]"));
+            assert!(jsonl.contains("[PHN]"));
+            assert!(jsonl.contains("[SIN]"));
+            assert!(jsonl.contains("[PROVIDER]"));
+            assert!(jsonl.contains("[FACILITY]"));
+            assert!(jsonl.contains("[LOCATION]"));
+            assert!(jsonl.contains("Migraine stable"));
+            assert!(manifest.contains("\"redaction_strictness\": \"aggressive\""));
+        });
     }
 }
