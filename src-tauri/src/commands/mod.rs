@@ -87,50 +87,176 @@ pub(crate) fn check_windows_system_dirs(raw: &str) -> AppResult<()> {
     Ok(())
 }
 
-/// Return `true` if `canonical` is strictly beneath macOS's per-user temporary
-/// directory root (`/var/folders` or `/private/var/folders`), where macOS
-/// `$TMPDIR`, Mail attachments, Quick Look, Preview, Safari, and Finder
-/// drag-and-drop temp files reside.
-///
-/// The root directories `/var/folders` and `/private/var/folders` themselves
-/// are rejected, sibling names such as `/private/var/folders_evil` are
-/// rejected by component-wise `strip_prefix`, and any non-normal component
-/// (such as `..` or `.`) in the suffix is rejected as defense in depth for
-/// direct callers of [`check_unix_system_dirs`].
-#[cfg_attr(not(target_os = "macos"), allow(dead_code))]
-pub(crate) fn is_allowed_macos_var_folders_path(canonical: &Path) -> bool {
-    const ALLOWED_PREFIXES: &[&str] = &["/private/var/folders", "/var/folders"];
-    for prefix in ALLOWED_PREFIXES {
-        if let Ok(rest) = canonical.strip_prefix(Path::new(prefix)) {
-            let mut has_normal = false;
-            let mut all_normal = true;
-            for comp in rest.components() {
-                match comp {
-                    std::path::Component::Normal(_) => has_normal = true,
-                    _ => {
-                        all_normal = false;
-                        break;
-                    }
-                }
-            }
-            if has_normal && all_normal {
-                return true;
+/// Query a Darwin `confstr(3)` path variable (such as `_CS_DARWIN_USER_TEMP_DIR`
+/// or `_CS_DARWIN_USER_CACHE_DIR`) on macOS.
+#[cfg(target_os = "macos")]
+fn darwin_confstr_path(name: libc::c_int) -> Option<PathBuf> {
+    use std::ffi::OsString;
+    use std::os::unix::ffi::OsStringExt;
+
+    // SAFETY: POSIX `confstr(3)` specifies that passing a null buffer with
+    // length 0 returns the required buffer size (including trailing NUL), or 0
+    // on error / unset variable.
+    let len = unsafe { libc::confstr(name, std::ptr::null_mut(), 0) };
+    if len <= 1 {
+        return None;
+    }
+    let mut buf = vec![0u8; len];
+    // SAFETY: `buf` is valid for writes of `len` bytes and aligned for `c_char`.
+    let written = unsafe { libc::confstr(name, buf.as_mut_ptr().cast::<libc::c_char>(), len) };
+    if written == 0 || written > len {
+        return None;
+    }
+    let nul_pos = buf[..written]
+        .iter()
+        .position(|&b| b == 0)
+        .unwrap_or(written);
+    buf.truncate(nul_pos);
+    if buf.is_empty() {
+        return None;
+    }
+    Some(PathBuf::from(OsString::from_vec(buf)))
+}
+
+/// Return `true` if `canonical` is a valid per-user Darwin temp (`T`) or cache
+/// (`C`) root under `/private/var/folders`, owned by the current effective UID
+/// and outside the root/system-daemon `zz` bucket.
+#[cfg(target_os = "macos")]
+fn is_valid_darwin_user_var_folders_root(canonical: &Path) -> bool {
+    use std::os::unix::fs::MetadataExt;
+
+    let Ok(rest) = canonical.strip_prefix(Path::new("/private/var/folders")) else {
+        return false;
+    };
+    let mut comps = rest.components();
+    let Some(std::path::Component::Normal(bucket)) = comps.next() else {
+        return false;
+    };
+    if bucket.eq_ignore_ascii_case("zz") {
+        return false;
+    }
+    let Some(std::path::Component::Normal(_user_hash)) = comps.next() else {
+        return false;
+    };
+    let Some(std::path::Component::Normal(subdir)) = comps.next() else {
+        return false;
+    };
+    if !matches!(subdir.to_str(), Some("T" | "C")) {
+        return false;
+    }
+    if !comps.all(|c| matches!(c, std::path::Component::Normal(_))) {
+        return false;
+    }
+    let Ok(meta) = std::fs::metadata(canonical) else {
+        return false;
+    };
+    if !meta.is_dir() {
+        return false;
+    }
+    // SAFETY: `geteuid(2)` is always safe and cannot fail.
+    meta.uid() == unsafe { libc::geteuid() }
+}
+
+/// Resolve and cache the current user's canonical macOS Darwin temp (`T`) and
+/// cache (`C`) roots under `/private/var/folders`, plus their exact
+/// `/var/folders/...` non-`/private` aliases for direct callers of
+/// [`check_unix_system_dirs`].
+#[cfg(target_os = "macos")]
+static MACOS_ALLOWED_VAR_FOLDERS_ROOTS: std::sync::LazyLock<Vec<PathBuf>> =
+    std::sync::LazyLock::new(resolve_macos_var_folders_roots);
+
+#[cfg(target_os = "macos")]
+fn resolve_macos_var_folders_roots() -> Vec<PathBuf> {
+    let mut candidates = Vec::with_capacity(3);
+    if let Some(p) = darwin_confstr_path(libc::_CS_DARWIN_USER_TEMP_DIR) {
+        candidates.push(p);
+    }
+    if let Some(p) = darwin_confstr_path(libc::_CS_DARWIN_USER_CACHE_DIR) {
+        candidates.push(p);
+    }
+    candidates.push(std::env::temp_dir());
+
+    let mut roots = Vec::new();
+    for candidate in candidates {
+        let Ok(canon) = candidate.canonicalize() else {
+            continue;
+        };
+        if !is_valid_darwin_user_var_folders_root(&canon) {
+            continue;
+        }
+        if !roots.contains(&canon) {
+            roots.push(canon.clone());
+        }
+        if let Ok(stripped) = canon.strip_prefix("/private") {
+            let alias = Path::new("/").join(stripped);
+            if !roots.contains(&alias) {
+                roots.push(alias);
             }
         }
     }
-    false
+    roots
+}
+
+/// Return `true` if `path` is a strict descendant of `root` with at least one
+/// `Component::Normal` beneath `root` and no `.` / `..` or non-normal
+/// components.
+#[cfg(target_os = "macos")]
+fn is_strict_normal_descendant(path: &Path, root: &Path) -> bool {
+    if path
+        .as_os_str()
+        .as_encoded_bytes()
+        .split(|&b| b == b'/')
+        .any(|seg| seg == b"." || seg == b"..")
+    {
+        return false;
+    }
+    let Ok(rest) = path.strip_prefix(root) else {
+        return false;
+    };
+    let mut has_normal = false;
+    for comp in rest.components() {
+        match comp {
+            std::path::Component::Normal(_) => has_normal = true,
+            _ => return false,
+        }
+    }
+    has_normal
+}
+
+/// Return `true` if `canonical` is strictly beneath the current user's macOS
+/// Darwin temporary (`T`) or cache (`C`) root under `/private/var/folders`
+/// (or its exact `/var/folders` alias), where macOS `$TMPDIR`, Mail
+/// attachments, Quick Look, Preview, Safari, and Finder drag-and-drop temp
+/// files reside.
+///
+/// The `/var/folders` and `/private/var/folders` roots, bare bucket dirs
+/// (e.g. `/private/var/folders/01`), the root/system-daemon bucket
+/// (`/private/var/folders/zz/**`), other users' trees, the current user's `0/`
+/// dir and `T`/`C` root directories themselves, sibling names, and any `.` or
+/// `..` components are all rejected.
+#[cfg(target_os = "macos")]
+pub(crate) fn is_allowed_macos_var_folders_path(canonical: &Path) -> bool {
+    if canonical.starts_with("/private/var/folders/zz") || canonical.starts_with("/var/folders/zz")
+    {
+        return false;
+    }
+    MACOS_ALLOWED_VAR_FOLDERS_ROOTS
+        .iter()
+        .any(|root| is_strict_normal_descendant(canonical, root))
 }
 
 /// Check a canonical Unix/macOS path against dangerous system directories
 /// using component-wise [`Path::starts_with`] so sibling names such as
 /// `/libdata` are not falsely rejected by `/lib`.
 ///
-/// On macOS, paths strictly beneath `/var/folders` and `/private/var/folders`
-/// are allowed because macOS stores per-user temporary and drag-and-drop files
-/// (Mail attachments, Quick Look, Preview, Safari, Finder) there. All other
-/// `/var` and `/private/var` subdirectories (such as `/var/log`, `/var/db`,
-/// `/var/root`, `/var/run`, `/var/tmp`) and the `/var/folders` roots
-/// themselves remain blocked.
+/// On macOS, paths strictly beneath the current user's Darwin temp (`T`) or
+/// cache (`C`) directory under `/private/var/folders` (and its exact
+/// `/var/folders` alias) are allowed because macOS stores per-user temporary
+/// and drag-and-drop files (Mail attachments, Quick Look, Preview, Safari,
+/// Finder) there. All other `/var` and `/private/var` subdirectories —
+/// including `/var/folders/zz/**`, bare bucket dirs, other users' `/var/folders`
+/// trees, the user's own `T`/`C` root dirs, `/var/log`, `/var/db`, `/var/root`,
+/// `/var/run`, and `/var/tmp` — remain blocked.
 pub(crate) fn check_unix_system_dirs(canonical: &Path) -> AppResult<()> {
     #[cfg(target_os = "macos")]
     if is_allowed_macos_var_folders_path(canonical) {
@@ -535,47 +661,157 @@ mod tests {
         assert!(check_windows_system_dirs(r"\\?\C:\Users\clinician\Recordings").is_ok());
     }
 
+    #[cfg(target_os = "macos")]
+    fn current_user_darwin_roots() -> (PathBuf, PathBuf) {
+        let temp_root = darwin_confstr_path(libc::_CS_DARWIN_USER_TEMP_DIR)
+            .expect("_CS_DARWIN_USER_TEMP_DIR")
+            .canonicalize()
+            .expect("canonical DARWIN_USER_TEMP_DIR");
+        let cache_root = darwin_confstr_path(libc::_CS_DARWIN_USER_CACHE_DIR)
+            .expect("_CS_DARWIN_USER_CACHE_DIR")
+            .canonicalize()
+            .expect("canonical DARWIN_USER_CACHE_DIR");
+        assert!(
+            temp_root.starts_with("/private/var/folders")
+                && !temp_root.starts_with("/private/var/folders/zz"),
+            "expected macOS user temp dir under non-zz /private/var/folders, got {temp_root:?}"
+        );
+        assert!(
+            cache_root.starts_with("/private/var/folders")
+                && !cache_root.starts_with("/private/var/folders/zz"),
+            "expected macOS user cache dir under non-zz /private/var/folders, got {cache_root:?}"
+        );
+        (temp_root, cache_root)
+    }
+
+    #[cfg(target_os = "macos")]
+    fn var_folders_alias(canonical: &Path) -> PathBuf {
+        Path::new("/").join(
+            canonical
+                .strip_prefix("/private")
+                .expect("canonical path under /private"),
+        )
+    }
+
+    #[cfg(target_os = "macos")]
     #[test]
-    fn is_allowed_macos_var_folders_path_enforces_strict_descendant_and_blocks_escapes() {
-        for allowed in [
-            "/var/folders/01/abcdef123456/T/com.apple.mail/attachment.pdf",
-            "/private/var/folders/01/abcdef123456/T/com.apple.mail/attachment.pdf",
-            "/private/var/folders/xx/yyyyyy/C/com.apple.QuickLook/preview.png",
-            "/private/var/folders/01/abcdef123456/T",
+    fn is_allowed_macos_var_folders_path_enforces_current_user_roots_and_blocks_escapes() {
+        let (temp_root, cache_root) = current_user_darwin_roots();
+        let temp_alias = var_folders_alias(&temp_root);
+        let cache_alias = var_folders_alias(&cache_root);
+
+        // User's parent hash dir (`/private/var/folders/<bucket>/<hash>`) and
+        // bare bucket dir (`/private/var/folders/<bucket>`).
+        let user_hash_dir = temp_root.parent().expect("user hash dir").to_path_buf();
+        let user_bucket_dir = user_hash_dir.parent().expect("bucket dir").to_path_buf();
+        let user_zero_dir = user_hash_dir.join("0");
+
+        // Root validator accepts only current-user T/C roots, never zz, 0, bare buckets, or /tmp.
+        assert!(is_valid_darwin_user_var_folders_root(&temp_root));
+        assert!(is_valid_darwin_user_var_folders_root(&cache_root));
+        for invalid_root in [
+            PathBuf::from("/private/var/folders"),
+            user_bucket_dir.clone(),
+            user_hash_dir.clone(),
+            user_zero_dir.clone(),
+            PathBuf::from("/private/var/folders/zz"),
+            PathBuf::from("/private/var/folders/zz/zyxvpxvq6csfxvn_n0000000000000/0"),
+            PathBuf::from("/private/tmp"),
         ] {
             assert!(
-                is_allowed_macos_var_folders_path(Path::new(allowed)),
-                "{allowed} must be allowed by macOS /var/folders exception"
+                !is_valid_darwin_user_var_folders_root(&invalid_root),
+                "{invalid_root:?} must not be accepted as a Darwin per-user root"
             );
         }
 
-        for rejected in [
-            "/var/folders",
-            "/var/folders/",
-            "/private/var/folders",
-            "/private/var/folders/",
-            "/private/var/folders/.",
-            "/var/folders/..",
-            "/private/var/folders/..",
-            "/private/var/folders/../../etc/hosts",
-            "/var/folders/01/abcdef/T/../../../../var/log/system.log",
-            "/var/folders_evil/doc.pdf",
-            "/private/var/folders_evil/doc.pdf",
-            "/var/tmp/doc.pdf",
-            "/private/var/tmp/doc.pdf",
-            "/var/log/system.log",
-            "/private/var/log/system.log",
-            "/var/db/dslocal",
-            "/private/var/db/dslocal",
-            "/var/root/.ssh/id_rsa",
-            "/private/var/root/.ssh/id_rsa",
-            "/var/run/daemon.pid",
-            "/private/var/run/daemon.pid",
-            "/etc/hosts",
+        // Strict descendants beneath current user's T and C (canonical + /var alias) pass.
+        for allowed in [
+            temp_root.join("com.apple.mail/attachment.pdf"),
+            temp_alias.join("com.apple.mail/attachment.pdf"),
+            temp_root.join("direct-file.pdf"),
+            cache_root.join("com.apple.QuickLook/preview.png"),
+            cache_alias.join("com.apple.QuickLook/preview.png"),
         ] {
             assert!(
-                !is_allowed_macos_var_folders_path(Path::new(rejected)),
-                "{rejected} must NOT match macOS /var/folders exception"
+                is_allowed_macos_var_folders_path(&allowed),
+                "{allowed:?} must be allowed by macOS per-user /var/folders exception"
+            );
+        }
+
+        // Current user's own T/C roots (with or without trailing slash), 0/ dir,
+        // hash dir, bare bucket, zz/**, synthetic other-user hashes, siblings,
+        // dot/dotdot suffixes, and other /var subdirs are ALL rejected.
+        let mut temp_with_slash = temp_root.as_os_str().to_os_string();
+        temp_with_slash.push("/");
+        let mut cache_with_slash = cache_root.as_os_str().to_os_string();
+        cache_with_slash.push("/");
+        let mut temp_sibling = temp_root.as_os_str().to_os_string();
+        temp_sibling.push("_evil/doc.pdf");
+
+        let rejected: Vec<PathBuf> = vec![
+            temp_root.clone(),
+            PathBuf::from(temp_with_slash),
+            temp_alias.clone(),
+            cache_root.clone(),
+            PathBuf::from(cache_with_slash),
+            cache_alias.clone(),
+            PathBuf::from(temp_sibling),
+            user_hash_dir.clone(),
+            user_hash_dir.join("file.pdf"),
+            user_zero_dir.clone(),
+            user_zero_dir.join("file.pdf"),
+            var_folders_alias(&user_zero_dir).join("file.pdf"),
+            user_bucket_dir.clone(),
+            var_folders_alias(&user_bucket_dir),
+            user_bucket_dir.join("other_user_synthetic_hash_00000/T/file.pdf"),
+            user_bucket_dir.join("other_user_synthetic_hash_00000/0/file.pdf"),
+            PathBuf::from("/private/var/folders/01"),
+            PathBuf::from("/var/folders/01"),
+            PathBuf::from("/private/var/folders/xx/other_user_synthetic_hash_00000/T/file.pdf"),
+            PathBuf::from("/var/folders/xx/other_user_synthetic_hash_00000/T/file.pdf"),
+            PathBuf::from("/private/var/folders/xx/other_user_synthetic_hash_00000/C/file.pdf"),
+            PathBuf::from("/private/var/folders/xx/other_user_synthetic_hash_00000/0/file.pdf"),
+            PathBuf::from("/private/var/folders/zz"),
+            PathBuf::from("/var/folders/zz"),
+            PathBuf::from("/private/var/folders/zz/zyxvpxvq6csfxvn_n0000000000000/0/foo"),
+            PathBuf::from("/var/folders/zz/zyxvpxvq6csfxvn_n0000000000000/0/foo"),
+            PathBuf::from("/private/var/folders/zz/zyxvpxvq6csfxvn_n0000000000000/T/foo"),
+            temp_root.join("."),
+            temp_root.join(".."),
+            temp_root.join("./file.pdf"),
+            temp_root.join("sub/./file.pdf"),
+            temp_root.join("sub/../file.pdf"),
+            temp_root.join("../../../../var/log/system.log"),
+            temp_alias.join("."),
+            temp_alias.join("../0/file.pdf"),
+            cache_root.join("."),
+            cache_root.join(".."),
+            PathBuf::from("/var/folders"),
+            PathBuf::from("/var/folders/"),
+            PathBuf::from("/private/var/folders"),
+            PathBuf::from("/private/var/folders/"),
+            PathBuf::from("/private/var/folders/."),
+            PathBuf::from("/var/folders/.."),
+            PathBuf::from("/private/var/folders/.."),
+            PathBuf::from("/private/var/folders/../../etc/hosts"),
+            PathBuf::from("/var/folders_evil/doc.pdf"),
+            PathBuf::from("/private/var/folders_evil/doc.pdf"),
+            PathBuf::from("/var/tmp/doc.pdf"),
+            PathBuf::from("/private/var/tmp/doc.pdf"),
+            PathBuf::from("/var/log/system.log"),
+            PathBuf::from("/private/var/log/system.log"),
+            PathBuf::from("/var/db/dslocal"),
+            PathBuf::from("/private/var/db/dslocal"),
+            PathBuf::from("/var/root/.ssh/id_rsa"),
+            PathBuf::from("/private/var/root/.ssh/id_rsa"),
+            PathBuf::from("/var/run/daemon.pid"),
+            PathBuf::from("/private/var/run/daemon.pid"),
+            PathBuf::from("/etc/hosts"),
+        ];
+        for path in rejected {
+            assert!(
+                !is_allowed_macos_var_folders_path(&path),
+                "{path:?} must NOT match macOS per-user /var/folders exception"
             );
         }
     }
@@ -590,6 +826,15 @@ mod tests {
             "/private/var",
             "/var/folders",
             "/private/var/folders",
+            "/var/folders/01",
+            "/private/var/folders/01",
+            "/var/folders/zz",
+            "/private/var/folders/zz",
+            "/private/var/folders/zz/zyxvpxvq6csfxvn_n0000000000000/0/foo",
+            "/var/folders/01/other_user_synthetic_hash_00000/T/com.apple.mail/lab.pdf",
+            "/private/var/folders/01/other_user_synthetic_hash_00000/T/com.apple.mail/lab.pdf",
+            "/private/var/folders/01/other_user_synthetic_hash_00000/0/lab.pdf",
+            "/private/var/folders/xx/other_user_synthetic_hash_00000/C/com.apple.QuickLook/scan.png",
             "/var/log",
             "/private/var/log",
             "/var/db",
@@ -624,54 +869,78 @@ mod tests {
             );
         }
 
-        let var_folders_samples = [
-            "/var/folders/01/abcdef123456/T/com.apple.mail/lab.pdf",
-            "/private/var/folders/01/abcdef123456/T/com.apple.mail/lab.pdf",
-            "/private/var/folders/01/abcdef123456/C/com.apple.QuickLook/scan.png",
-        ];
-        for sample in var_folders_samples {
-            #[cfg(target_os = "macos")]
-            assert!(
-                check_unix_system_dirs(Path::new(sample)).is_ok(),
-                "{sample} must be allowed on macOS"
-            );
-            #[cfg(not(target_os = "macos"))]
-            assert!(
-                check_unix_system_dirs(Path::new(sample)).is_err(),
-                "{sample} must remain blocked on non-macOS"
-            );
+        #[cfg(target_os = "macos")]
+        {
+            let (temp_root, cache_root) = current_user_darwin_roots();
+            let temp_alias = var_folders_alias(&temp_root);
+            let cache_alias = var_folders_alias(&cache_root);
+
+            for allowed in [
+                temp_root.join("com.apple.mail/lab.pdf"),
+                temp_alias.join("com.apple.mail/lab.pdf"),
+                cache_root.join("com.apple.QuickLook/scan.png"),
+                cache_alias.join("com.apple.QuickLook/scan.png"),
+            ] {
+                assert!(
+                    check_unix_system_dirs(&allowed).is_ok(),
+                    "{allowed:?} must be allowed on macOS"
+                );
+            }
+            for blocked in [&temp_root, &temp_alias, &cache_root, &cache_alias] {
+                assert!(
+                    check_unix_system_dirs(blocked).is_err(),
+                    "Darwin root dir {blocked:?} itself must be blocked"
+                );
+            }
         }
     }
 
     #[cfg(target_os = "macos")]
     #[test]
     fn validate_user_path_allows_macos_var_folders_drag_and_drop_and_blocks_escapes() {
-        // Resolve the macOS per-user temp directory under `/var/folders` /
-        // `/private/var/folders`. Prefer `std::env::temp_dir()` when it points
-        // there; fall back to `getconf DARWIN_USER_TEMP_DIR` if `TMPDIR` was
-        // overridden by a test harness.
-        let env_canon = std::env::temp_dir()
-            .canonicalize()
-            .expect("canonical temp_dir");
-        let canon_temp_root = if env_canon.starts_with("/private/var/folders") {
-            env_canon
-        } else {
-            let output = std::process::Command::new("getconf")
-                .arg("DARWIN_USER_TEMP_DIR")
-                .output()
-                .expect("getconf DARWIN_USER_TEMP_DIR");
-            assert!(
-                output.status.success(),
-                "getconf DARWIN_USER_TEMP_DIR failed"
+        let (canon_temp_root, canon_cache_root) = current_user_darwin_roots();
+
+        // Exercise both current user's T (temp) and C (cache) dirs: existing
+        // files and non-existent save targets, via both canonical
+        // `/private/var/folders/...` and `/var/folders/...` alias paths.
+        for root in [&canon_temp_root, &canon_cache_root] {
+            let dir = tempfile::tempdir_in(root).expect("tempdir in Darwin user root");
+            let existing_file = dir.path().join("mail-attachment.pdf");
+            std::fs::write(&existing_file, b"%PDF-1.4").unwrap();
+            let canon_file = existing_file.canonicalize().unwrap();
+            let var_alias_file = var_folders_alias(&canon_file);
+
+            assert_eq!(
+                validate_user_path(&canon_file.to_string_lossy()).expect("canonical path"),
+                canon_file
             );
-            let raw = String::from_utf8(output.stdout).expect("utf8 DARWIN_USER_TEMP_DIR");
-            PathBuf::from(raw.trim())
-                .canonicalize()
-                .expect("canonical DARWIN_USER_TEMP_DIR")
-        };
-        assert!(
-            canon_temp_root.starts_with("/private/var/folders"),
-            "expected macOS user temp dir under /private/var/folders, got {canon_temp_root:?}"
+            assert_eq!(
+                validate_user_path(&var_alias_file.to_string_lossy()).expect("/var/folders alias"),
+                canon_file
+            );
+
+            let non_existent = dir.path().join("new-export.pdf");
+            let var_alias_new = var_folders_alias(&non_existent);
+            assert_eq!(
+                validate_user_path(&non_existent.to_string_lossy()).expect("canonical new target"),
+                non_existent
+            );
+            assert_eq!(
+                validate_user_path(&var_alias_new.to_string_lossy())
+                    .expect("/var/folders new target"),
+                non_existent
+            );
+        }
+
+        // Also verify `std::env::temp_dir()` descendants pass (whether it points
+        // under `/private/var/folders` or `/tmp` in a custom test harness).
+        let env_temp_dir = tempfile::tempdir().expect("tempdir in std::env::temp_dir()");
+        let env_temp_file = env_temp_dir.path().join("dropped-lab.pdf");
+        std::fs::write(&env_temp_file, b"%PDF-1.4").unwrap();
+        let canon_env_file = env_temp_file.canonicalize().unwrap();
+        assert_eq!(
+            validate_user_path(&env_temp_file.to_string_lossy()).expect("env temp_dir file"),
+            canon_env_file
         );
 
         let dir = tempfile::tempdir_in(&canon_temp_root).expect("tempdir in /private/var/folders");
@@ -679,59 +948,50 @@ mod tests {
         std::fs::write(&existing_file, b"%PDF-1.4").unwrap();
         let canon_file = existing_file.canonicalize().unwrap();
 
-        // Both `/private/var/folders/...` and `/var/folders/...` aliases must pass
-        // and canonicalize to `/private/var/folders/...`.
-        let var_alias_file = Path::new("/var/folders").join(
-            canon_file
-                .strip_prefix("/private/var/folders")
-                .expect("canonical file under /private/var/folders"),
-        );
-        assert_eq!(
-            validate_user_path(&canon_file.to_string_lossy()).expect("canonical path"),
-            canon_file
-        );
-        assert_eq!(
-            validate_user_path(&var_alias_file.to_string_lossy()).expect("/var/folders alias"),
-            canon_file
-        );
+        let user_hash_dir = canon_temp_root
+            .parent()
+            .expect("user hash dir")
+            .to_path_buf();
+        let user_bucket_dir = user_hash_dir.parent().expect("bucket dir").to_path_buf();
 
-        // Non-existent save target inside `/var/folders/...` also passes.
-        let non_existent = dir.path().join("new-export.pdf");
-        let var_alias_new = Path::new("/var/folders").join(
-            non_existent
-                .strip_prefix("/private/var/folders")
-                .expect("non-existent under /private/var/folders"),
-        );
-        assert_eq!(
-            validate_user_path(&non_existent.to_string_lossy()).expect("canonical new target"),
-            non_existent
-        );
-        assert_eq!(
-            validate_user_path(&var_alias_new.to_string_lossy()).expect("/var/folders new target"),
-            non_existent
-        );
-
-        // Roots and non-folders `/var` subdirectories must remain blocked.
-        for blocked in [
-            "/var/folders",
-            "/private/var/folders",
-            "/var/log",
-            "/private/var/log",
-            "/var/db",
-            "/private/var/db",
-            "/var/root",
-            "/private/var/root",
-            "/var/tmp/ferriscribe-blocked.pdf",
-            "/private/var/tmp/ferriscribe-blocked.pdf",
-            "/etc/hosts",
-        ] {
+        // Current user's T/C roots, user hash/0/bucket dirs, /var/folders roots,
+        // /var/folders/zz/**, synthetic other-user hashes, and non-folders `/var`
+        // subdirectories must all remain blocked.
+        let blocked_paths: Vec<PathBuf> = vec![
+            canon_temp_root.clone(),
+            var_folders_alias(&canon_temp_root),
+            canon_cache_root.clone(),
+            var_folders_alias(&canon_cache_root),
+            user_hash_dir.clone(),
+            user_hash_dir.join("0"),
+            user_hash_dir.join("0/ferriscribe-blocked.pdf"),
+            user_bucket_dir.clone(),
+            user_bucket_dir.join("other_user_synthetic_hash_00000/T/file.pdf"),
+            PathBuf::from("/var/folders"),
+            PathBuf::from("/private/var/folders"),
+            PathBuf::from("/private/var/folders/01"),
+            PathBuf::from("/private/var/folders/zz"),
+            PathBuf::from("/var/folders/zz"),
+            PathBuf::from("/private/var/folders/zz/zyxvpxvq6csfxvn_n0000000000000/0/foo"),
+            PathBuf::from("/var/log"),
+            PathBuf::from("/private/var/log"),
+            PathBuf::from("/var/db"),
+            PathBuf::from("/private/var/db"),
+            PathBuf::from("/var/root"),
+            PathBuf::from("/private/var/root"),
+            PathBuf::from("/var/tmp/ferriscribe-blocked.pdf"),
+            PathBuf::from("/private/var/tmp/ferriscribe-blocked.pdf"),
+            PathBuf::from("/etc/hosts"),
+        ];
+        for blocked in blocked_paths {
             assert!(
-                validate_user_path(blocked).is_err(),
-                "{blocked} must be rejected by validate_user_path"
+                validate_user_path(&blocked.to_string_lossy()).is_err(),
+                "{blocked:?} must be rejected by validate_user_path"
             );
         }
 
-        // `..` traversal escaping `/var/folders/...` into `/etc/hosts` or `/var/log`.
+        // `..` traversal escaping `/var/folders/...` into `/etc/hosts`, `/var/log`,
+        // or `/private/var/folders/zz`.
         let escape_etc = dir.path().join("../../../../../../etc/hosts");
         assert!(
             validate_user_path(&escape_etc.to_string_lossy()).is_err(),
@@ -741,6 +1001,11 @@ mod tests {
         assert!(
             validate_user_path(&escape_var_log.to_string_lossy()).is_err(),
             "traversal out of /var/folders into /var/log must be rejected"
+        );
+        let escape_zz = dir.path().join("../../../../zz");
+        assert!(
+            validate_user_path(&escape_zz.to_string_lossy()).is_err(),
+            "traversal into /private/var/folders/zz must be rejected"
         );
 
         // Dotfile protections still apply inside `/var/folders/...`.
@@ -777,7 +1042,7 @@ mod tests {
         );
 
         // Symlinked directory inside `/var/folders/...` pointing into a blocked system dir
-        // must be rejected for both existing reads and non-existent write targets.
+        // (or `/private/var/folders/zz`) must be rejected for reads and writes.
         let dir_link_etc = dir.path().join("etc-dir-link");
         std::os::unix::fs::symlink("/etc", &dir_link_etc).unwrap();
         assert!(
@@ -799,6 +1064,12 @@ mod tests {
             )
             .is_err(),
             "non-existent target via symlinked dir into /var/log must be rejected"
+        );
+        let dir_link_zz = dir.path().join("zz-dir-link");
+        std::os::unix::fs::symlink("/private/var/folders/zz", &dir_link_zz).unwrap();
+        assert!(
+            validate_user_path(&dir_link_zz.join("ferriscribe_probe").to_string_lossy()).is_err(),
+            "target via symlinked dir into /private/var/folders/zz must be rejected"
         );
     }
 
