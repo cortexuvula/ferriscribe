@@ -481,7 +481,11 @@ pub(crate) async fn on_close_requested(app: &tauri::AppHandle, window: &tauri::W
             match settle_refusal {
                 Some(reason) => Some(reason),
                 None => {
-                    let remaining = state.edit_coordinator.persist_all_retry_drafts().await;
+                    let remaining = super::edit_barrier::persist_retry_drafts_bounded(
+                        &state,
+                        QUIT_SETTLE_TIMEOUT,
+                    )
+                    .await;
                     if remaining > 0 {
                         tracing::info!(
                             retry_draft_count = remaining,
@@ -627,7 +631,9 @@ async fn quit_sequence(app: tauri::AppHandle, gate: super::edit_barrier::ExitGat
     let refusal = match refusal {
         Some(reason) => Some(reason),
         None => {
-            let remaining = state.edit_coordinator.persist_all_retry_drafts().await;
+            let remaining =
+                super::edit_barrier::persist_retry_drafts_bounded(&state, QUIT_SETTLE_TIMEOUT)
+                    .await;
             if remaining > 0 {
                 tracing::info!(
                     retry_draft_count = remaining,
@@ -1916,6 +1922,82 @@ mod tests {
                     ..
                 }
             ));
+        });
+    }
+
+    #[test]
+    fn settle_unblocks_cleanly_after_discarding_unpersistable_retry_draft() {
+        run_serialized_quit_test(|| async {
+            let state = quit_test_state().await;
+            let rec = medical_core::types::recording::Recording::new(
+                "draft-discard-quit.wav",
+                std::path::PathBuf::from("/tmp/draft-discard-quit.wav"),
+            );
+            let inc = {
+                let conn = state.db.conn().expect("conn");
+                medical_db::recordings::RecordingsRepo::insert(&conn, &rec).expect("insert");
+                conn.execute_batch(
+                    "CREATE TRIGGER quit_block_draft_insert \
+                     BEFORE INSERT ON recording_generated_drafts \
+                     BEGIN SELECT RAISE(FAIL, 'synthetic db fault'); END;",
+                )
+                .expect("trigger");
+                medical_db::content_identity::ContentIdentityRepo::snapshot(&conn, &rec.id)
+                    .expect("snapshot")
+                    .incarnation
+            };
+
+            let job_id = uuid::Uuid::new_v4();
+            state
+                .edit_coordinator
+                .store_retry_draft(
+                    job_id,
+                    rec.id,
+                    inc,
+                    medical_db::content_identity::ContentField::SoapNote,
+                    "soap",
+                    "Held generated note body",
+                    "{}",
+                    0,
+                    "{}",
+                    "ollama",
+                    "llama3",
+                    "frontier_dirty_or_uncertain",
+                    "synthetic db fault",
+                )
+                .expect("store retry draft");
+
+            // While the unpersisted draft is kept, quit MUST refuse (data-loss
+            // protection remains intact).
+            assert_eq!(
+                settle_for_quit(&state).await,
+                Err(QuitRefusal::RetryDraftsUnpersisted { count: 1 }),
+                "unpersisted retry draft must refuse quit until saved or discarded"
+            );
+
+            // Discarding the draft removes it from retry memory; quit settle
+            // and the bounded post-settle drain must then complete immediately.
+            let removed = super::super::generated_drafts::discard_retry_generated_draft_inner(
+                &state,
+                super::super::generated_drafts::RetryDraftRequest {
+                    job_id: job_id.to_string(),
+                },
+            )
+            .expect("discard succeeds");
+            assert!(removed);
+
+            tokio::time::timeout(Duration::from_secs(2), settle_for_quit(&state))
+                .await
+                .expect("settle_for_quit must not hang after discarding retry draft")
+                .expect("settle_for_quit must succeed after discarding retry draft");
+            assert_eq!(
+                super::super::edit_barrier::persist_retry_drafts_bounded(
+                    &state,
+                    QUIT_SETTLE_TIMEOUT
+                )
+                .await,
+                0
+            );
         });
     }
 }

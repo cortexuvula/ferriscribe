@@ -123,6 +123,28 @@ impl Drop for ClosingLease {
     }
 }
 
+/// Bounded final retry-draft drain used by quit, window close, and update
+/// restart after `settle_recoverable`. Returns `0` when no retry drafts or
+/// active publish reservations remain; on timeout or remaining unpersisted
+/// entries returns a non-zero count (failing closed without ever hanging
+/// shutdown indefinitely).
+pub(crate) async fn persist_retry_drafts_bounded(state: &AppState, timeout: Duration) -> usize {
+    match tokio::time::timeout(timeout, state.edit_coordinator.persist_all_retry_drafts()).await {
+        Ok(remaining) => remaining,
+        Err(_) => {
+            let live = state.edit_coordinator.retry_draft_count()
+                + state.edit_coordinator.outstanding_publish_reservations();
+            let count = live.max(1);
+            tracing::warn!(
+                timeout_secs = timeout.as_secs(),
+                retry_draft_count = count,
+                "post-settle retry-draft drain timed out — refusing exit to protect unsaved draft(s)"
+            );
+            count
+        }
+    }
+}
+
 pub(crate) async fn prepare_restart(
     app: &tauri::AppHandle,
     state: &AppState,
@@ -156,7 +178,7 @@ pub(crate) async fn prepare_restart(
     // count (Decision #3), while any stored retry draft or active
     // post-inference publish holds the restart so completed work is never
     // lost.
-    let remaining = state.edit_coordinator.persist_all_retry_drafts().await;
+    let remaining = persist_retry_drafts_bounded(state, super::quit::QUIT_SETTLE_TIMEOUT).await;
     if remaining > 0 {
         lease.resume().await;
         return Err(AppError::InvalidInput(format!(
@@ -364,5 +386,60 @@ mod tests {
                 "producer admission must be unsealed once resume() finishes"
             );
         });
+    }
+
+    #[tokio::test]
+    async fn persist_retry_drafts_bounded_unblocks_after_discard_and_blocks_while_held() {
+        let (state, rec_id_str) =
+            crate::commands::generation::test_helpers::build_test_state_with_recording(
+                medical_core::types::settings::AppConfig::default(),
+                "Patient reports cough.",
+            )
+            .await;
+        let rec_id = Uuid::parse_str(&rec_id_str).expect("uuid");
+        let inc = {
+            let conn = state.db.conn().expect("conn");
+            conn.execute_batch(
+                "CREATE TRIGGER barrier_block_insert \
+                 BEFORE INSERT ON recording_generated_drafts \
+                 BEGIN SELECT RAISE(FAIL, 'blocked'); END;",
+            )
+            .expect("trigger");
+            medical_db::content_identity::ContentIdentityRepo::snapshot(&conn, &rec_id)
+                .expect("snap")
+                .incarnation
+        };
+        let job_id = Uuid::new_v4();
+        state
+            .edit_coordinator
+            .store_retry_draft(
+                job_id,
+                rec_id,
+                inc,
+                medical_db::content_identity::ContentField::SoapNote,
+                "soap",
+                "Unsaved note",
+                "{}",
+                0,
+                "{}",
+                "ollama",
+                "llama3",
+                "db_pool",
+                "blocked",
+            )
+            .expect("store");
+
+        assert_eq!(
+            persist_retry_drafts_bounded(&state, Duration::from_secs(2)).await,
+            1,
+            "unpersistable retry draft must remain refused while held"
+        );
+
+        assert!(state.edit_coordinator.discard_retry_draft(job_id));
+        assert_eq!(
+            persist_retry_drafts_bounded(&state, Duration::from_secs(2)).await,
+            0,
+            "bounded retry drain must return 0 immediately after discard"
+        );
     }
 }

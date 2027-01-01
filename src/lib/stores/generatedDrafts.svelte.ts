@@ -4,6 +4,7 @@ import {
   applyGeneratedDraft,
   dismissGeneratedDraft,
   retryPreserveGeneratedDraft,
+  discardRetryGeneratedDraft,
   type DraftSummary,
   type DraftDetail,
   type ApplyDraftResult,
@@ -220,14 +221,40 @@ class GeneratedDraftsStore {
     }
   }
 
-  /** Dismiss Draft (idempotent; never touches recording text). */
+  /** Dismiss Draft (idempotent; never touches recording text). For
+   *  unpersisted `retry_memory` / `preservation_failed` entries, routes to
+   *  `discardRetry` so the session-memory entry is cleared cleanly and
+   *  cannot block Quit/Close/Restart. */
   async dismiss(draft: DraftSummary): Promise<void> {
+    if (draft.source === 'retry_memory' || draft.lifecycleState === 'preservation_failed') {
+      await this.discardRetry(draft);
+      return;
+    }
     try {
       await dismissGeneratedDraft(draft.draftId);
+      this.pendingApplyOps.delete(draft.draftId);
+      this.invalidateInspection(draft.draftId);
       toasts.success('Draft dismissed');
       await this.load();
     } catch (e) {
       toasts.error(`Dismiss failed: ${sanitizedErr(e)}`);
+    }
+  }
+
+  /** Explicitly discard an unpersisted session-memory `preservation_failed`
+   *  retry draft so an unpersistable entry cannot block Quit/Close/Restart.
+   *  Never touches clinician recording text. */
+  async discardRetry(draft: DraftSummary): Promise<boolean> {
+    try {
+      const removed = await discardRetryGeneratedDraft(draft.jobId);
+      this.pendingApplyOps.delete(draft.draftId || draft.jobId);
+      if (draft.draftId) this.invalidateInspection(draft.draftId);
+      toasts.success(removed ? 'Draft discarded' : 'Draft already resolved');
+      await this.load();
+      return true;
+    } catch (e) {
+      toasts.error(`Discard failed: ${sanitizedErr(e)}`);
+      return false;
     }
   }
 

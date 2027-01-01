@@ -677,6 +677,13 @@ pub async fn dismiss_generated_draft(
     state: tauri::State<'_, AppState>,
     request: DismissDraftRequest,
 ) -> AppResult<String> {
+    dismiss_generated_draft_inner(&state, request).await
+}
+
+pub(crate) async fn dismiss_generated_draft_inner(
+    state: &AppState,
+    request: DismissDraftRequest,
+) -> AppResult<String> {
     let draft_id = Uuid::parse_str(&request.draft_id)
         .map_err(|e| AppError::InvalidInput(format!("Invalid draft ID: {e}")))?;
     let db = Arc::clone(&state.db);
@@ -772,6 +779,13 @@ pub async fn retry_preserve_generated_draft(
 #[tauri::command]
 pub async fn discard_retry_generated_draft(
     state: tauri::State<'_, AppState>,
+    request: RetryDraftRequest,
+) -> AppResult<bool> {
+    discard_retry_generated_draft_inner(&state, request)
+}
+
+pub(crate) fn discard_retry_generated_draft_inner(
+    state: &AppState,
     request: RetryDraftRequest,
 ) -> AppResult<bool> {
     let job_id = Uuid::parse_str(&request.job_id)
@@ -901,5 +915,105 @@ mod tests {
             matches!(r_none, ApplyDraftResult::Conflict { .. }),
             "missing operation_id must never match as an idempotent replay: {r_none:?}"
         );
+    }
+
+    #[tokio::test]
+    async fn discard_retry_and_dismiss_draft_settle_cleanly_for_shutdown() {
+        let (state, rec_id, incarnation, draft_id, _soap_gen) =
+            test_state_with_unapplied_draft().await;
+
+        // 1. Block DB draft inserts so an unpersisted retry draft cannot persist.
+        {
+            let conn = state.db.conn().expect("conn");
+            conn.execute_batch(
+                "CREATE TRIGGER test_block_draft_insert \
+                 BEFORE INSERT ON recording_generated_drafts \
+                 BEGIN SELECT RAISE(FAIL, 'disk full'); END;",
+            )
+            .expect("trigger");
+        }
+        let job_id = Uuid::new_v4();
+        state
+            .edit_coordinator
+            .store_retry_draft(
+                job_id,
+                rec_id,
+                incarnation,
+                ContentField::SoapNote,
+                "soap",
+                "Unsaved generated SOAP body",
+                "{}",
+                0,
+                "{}",
+                "ollama",
+                "llama3",
+                "frontier_dirty_or_uncertain",
+                "disk full",
+            )
+            .expect("store retry draft");
+
+        // While kept, shutdown drain refuses (1 retry draft remains).
+        assert_eq!(state.edit_coordinator.persist_all_retry_drafts().await, 1);
+
+        // Invalid job_id refuses cleanly with InvalidInput.
+        let bad_err = discard_retry_generated_draft_inner(
+            &state,
+            RetryDraftRequest {
+                job_id: "not-a-uuid".into(),
+            },
+        )
+        .expect_err("invalid uuid must error");
+        assert!(matches!(bad_err, AppError::InvalidInput(_)));
+
+        // Discarding removes the entry and immediately unblocks shutdown drain.
+        let removed = discard_retry_generated_draft_inner(
+            &state,
+            RetryDraftRequest {
+                job_id: job_id.to_string(),
+            },
+        )
+        .expect("discard ok");
+        assert!(removed, "first discard must report removed=true");
+        let removed_again = discard_retry_generated_draft_inner(
+            &state,
+            RetryDraftRequest {
+                job_id: job_id.to_string(),
+            },
+        )
+        .expect("repeat discard ok");
+        assert!(!removed_again, "second discard must be an idempotent false");
+        assert_eq!(state.edit_coordinator.retry_draft_count(), 0);
+        assert_eq!(
+            state.edit_coordinator.persist_all_retry_drafts().await,
+            0,
+            "shutdown drain must settle to 0 immediately after discard"
+        );
+
+        // 2. Dismissing a persisted unapplied draft is idempotent and leaves
+        //    shutdown drain clean without touching clinician recording text.
+        {
+            let conn = state.db.conn().expect("conn");
+            conn.execute_batch("DROP TRIGGER test_block_draft_insert;")
+                .expect("drop trigger");
+        }
+        let dismissed = dismiss_generated_draft_inner(
+            &state,
+            DismissDraftRequest {
+                draft_id: draft_id.to_string(),
+            },
+        )
+        .await
+        .expect("dismiss ok");
+        assert_eq!(dismissed, "dismissed");
+        let dismissed_again = dismiss_generated_draft_inner(
+            &state,
+            DismissDraftRequest {
+                draft_id: draft_id.to_string(),
+            },
+        )
+        .await
+        .expect("idempotent repeat dismiss ok");
+        assert_eq!(dismissed_again, "dismissed");
+        assert_eq!(state.edit_coordinator.persist_all_retry_drafts().await, 0);
     }
 }

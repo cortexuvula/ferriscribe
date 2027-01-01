@@ -108,6 +108,12 @@ export async function retryPreserveGeneratedDraft(jobId: string): Promise<DraftD
   });
 }
 
+export async function discardRetryGeneratedDraft(jobId: string): Promise<boolean> {
+  return invokeWithOfflineHandling('discard_retry_generated_draft', {
+    request: { jobId },
+  });
+}
+
 /** Acknowledge a producer publication rendezvous (frontend responder). */
 export async function ackProducerPublishRendezvous(
   nonce: string,

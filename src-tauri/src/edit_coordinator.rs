@@ -1885,7 +1885,7 @@ impl EditCoordinator {
             .inner
             .retry_state
             .lock()
-            .unwrap()
+            .unwrap_or_else(|e| e.into_inner())
             .drafts
             .remove(&job_id)
             .is_some();
@@ -2015,13 +2015,18 @@ impl EditCoordinator {
     pub async fn retry_preserve_draft(&self, job_id: Uuid) -> Result<(), String> {
         enum RetryPersistOutcome {
             Persisted,
+            EvictedDiscarded,
             EvictedPurged,
             EvictedNotActive,
             EvictedSupersededIncarnation(String),
         }
 
         let draft = {
-            let state = self.inner.retry_state.lock().unwrap();
+            let state = self
+                .inner
+                .retry_state
+                .lock()
+                .unwrap_or_else(|e| e.into_inner());
             state
                 .drafts
                 .get(&job_id)
@@ -2030,6 +2035,7 @@ impl EditCoordinator {
         };
 
         let db = self.inner.db.clone();
+        let inner = Arc::clone(&self.inner);
         let draft_for_worker = draft.clone();
 
         let result = tokio::task::spawn_blocking(move || -> Result<RetryPersistOutcome, String> {
@@ -2114,6 +2120,22 @@ impl EditCoordinator {
             GeneratedDraftsRepo::insert_in_tx(&tx, &new_draft)
                 .map_err(|e| format!("insert: {e}"))?;
 
+            // Guard against a concurrent `discard_retry_draft(job_id)` / eviction
+            // arriving while this blocking transaction was in flight: never
+            // commit a draft the user explicitly discarded. `retry_state` is
+            // strictly a leaf mutex (never acquires DB or registry locks), so
+            // checking it here cannot deadlock.
+            let still_present = inner
+                .retry_state
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .drafts
+                .contains_key(&job_id);
+            if !still_present {
+                let _ = tx.rollback();
+                return Ok(RetryPersistOutcome::EvictedDiscarded);
+            }
+
             tx.commit().map_err(|e| format!("commit: {e}"))?;
             Ok(RetryPersistOutcome::Persisted)
         })
@@ -2125,10 +2147,18 @@ impl EditCoordinator {
                 self.inner
                     .retry_state
                     .lock()
-                    .unwrap()
+                    .unwrap_or_else(|e| e.into_inner())
                     .drafts
                     .remove(&job_id);
                 Ok(())
+            }
+            Ok(Ok(RetryPersistOutcome::EvictedDiscarded)) => {
+                tracing::info!(
+                    recording_id = %draft.recording_id,
+                    job_id = %job_id,
+                    "edit_coordinator: aborted retry persist because draft was discarded"
+                );
+                Err(format!("draft for job {job_id} was discarded"))
             }
             Ok(Ok(RetryPersistOutcome::EvictedPurged)) => {
                 self.inner
@@ -2300,7 +2330,11 @@ impl EditCoordinator {
         const MAX_PASSES: usize = 4;
         for _pass in 0..MAX_PASSES {
             let (ids, publish_res) = {
-                let state = self.inner.retry_state.lock().unwrap();
+                let state = self
+                    .inner
+                    .retry_state
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner());
                 (
                     state.drafts.keys().copied().collect::<Vec<_>>(),
                     state.outstanding_publish_reservations(),
@@ -2315,12 +2349,24 @@ impl EditCoordinator {
             }
             let mut progressed = false;
             for id in &ids {
-                if self.retry_preserve_draft(*id).await.is_ok() {
+                let res = self.retry_preserve_draft(*id).await;
+                let removed = !self
+                    .inner
+                    .retry_state
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .drafts
+                    .contains_key(id);
+                if res.is_ok() || removed {
                     progressed = true;
                 }
             }
             let remaining = {
-                let state = self.inner.retry_state.lock().unwrap();
+                let state = self
+                    .inner
+                    .retry_state
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner());
                 state.drafts.len() + state.outstanding_publish_reservations()
             };
             if remaining == 0 {
@@ -2332,7 +2378,11 @@ impl EditCoordinator {
                 return remaining;
             }
         }
-        let state = self.inner.retry_state.lock().unwrap();
+        let state = self
+            .inner
+            .retry_state
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
         state.drafts.len() + state.outstanding_publish_reservations()
     }
 
@@ -4001,5 +4051,107 @@ mod tests {
             .await
             .expect("owning webview must authenticate");
         assert!(!ok, "unknown nonce returns Ok(false)");
+    }
+
+    #[tokio::test]
+    async fn persist_all_retry_drafts_counts_eviction_as_progress_and_respects_discard() {
+        let db = Arc::new(medical_db::Database::open_in_memory().unwrap());
+        let co = EditCoordinator::new(Arc::clone(&db));
+
+        let trashed_rec = medical_core::types::recording::Recording::new(
+            "trashed.wav",
+            std::path::PathBuf::from("/tmp/trashed.wav"),
+        );
+        let active_rec = medical_core::types::recording::Recording::new(
+            "active.wav",
+            std::path::PathBuf::from("/tmp/active.wav"),
+        );
+        let (trashed_inc, active_inc) = {
+            let conn = db.conn().unwrap();
+            medical_db::recordings::RecordingsRepo::insert(&conn, &trashed_rec).unwrap();
+            medical_db::recordings::RecordingsRepo::insert(&conn, &active_rec).unwrap();
+            let t_inc = ContentIdentityRepo::snapshot(&conn, &trashed_rec.id)
+                .unwrap()
+                .incarnation;
+            let a_inc = ContentIdentityRepo::snapshot(&conn, &active_rec.id)
+                .unwrap()
+                .incarnation;
+            medical_db::recordings::RecordingsRepo::soft_delete(&conn, &trashed_rec.id).unwrap();
+            (t_inc, a_inc)
+        };
+
+        let job_trashed = Uuid::new_v4();
+        let job_active = Uuid::new_v4();
+        let job_discarded = Uuid::new_v4();
+
+        co.store_retry_draft(
+            job_trashed,
+            trashed_rec.id,
+            trashed_inc,
+            ContentField::SoapNote,
+            "soap",
+            "trashed draft",
+            "{}",
+            0,
+            "{}",
+            "ollama",
+            "m",
+            "db_pool",
+            "busy",
+        )
+        .unwrap();
+        co.store_retry_draft(
+            job_active,
+            active_rec.id,
+            active_inc,
+            ContentField::SoapNote,
+            "soap",
+            "active draft",
+            "{}",
+            0,
+            "{}",
+            "ollama",
+            "m",
+            "db_pool",
+            "busy",
+        )
+        .unwrap();
+        co.store_retry_draft(
+            job_discarded,
+            active_rec.id,
+            active_inc,
+            ContentField::Referral,
+            "referral",
+            "discarded draft",
+            "{}",
+            0,
+            "{}",
+            "ollama",
+            "m",
+            "db_pool",
+            "busy",
+        )
+        .unwrap();
+
+        // Explicitly discard job_discarded before shutdown drain.
+        assert!(co.discard_retry_draft(job_discarded));
+        assert!(
+            co.retry_preserve_draft(job_discarded).await.is_err(),
+            "discarded retry draft must not persist"
+        );
+
+        // Shutdown drain evicts job_trashed and persists job_active, settling to 0.
+        assert_eq!(co.persist_all_retry_drafts().await, 0);
+        assert_eq!(co.retry_draft_count(), 0);
+
+        let conn = db.conn().unwrap();
+        let saved = GeneratedDraftsRepo::list_summaries(&conn, &active_rec.id, true).unwrap();
+        assert_eq!(saved.len(), 1);
+        assert_eq!(saved[0].job_id, job_active);
+        assert!(
+            GeneratedDraftsRepo::list_summaries(&conn, &trashed_rec.id, true)
+                .unwrap()
+                .is_empty()
+        );
     }
 }
