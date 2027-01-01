@@ -85,14 +85,14 @@ pub enum OwnershipError {
     AlreadyHeld,
     /// A read-only/shared acquisition was asked for a data directory that
     /// does not exist. Readers must never conjure a data directory.
-    #[error("data directory does not exist: {0}")]
+    #[error("data directory does not exist")]
     DataDirMissing(PathBuf),
     /// The data directory could not be canonicalized (it could not be
     /// created, or is not accessible).
-    #[error("cannot canonicalize data directory {0}: {1}")]
+    #[error("cannot canonicalize data directory for lease: {1}")]
     Canonicalize(PathBuf, #[source] std::io::Error),
     /// The lock file could not be opened or locked.
-    #[error("cannot acquire lease on {0}: {1}")]
+    #[error("cannot acquire data directory lease: {1}")]
     Io(PathBuf, #[source] std::io::Error),
 }
 
@@ -338,10 +338,10 @@ pub enum ArtifactGuardError {
     /// The data directory cannot be canonicalized (missing, or on a
     /// filesystem the guard cannot key on — e.g. an unavailable network
     /// mount). Refuse rather than run unguarded.
-    #[error("cannot canonicalize data directory {0} for the artifact guard: {1}")]
+    #[error("cannot canonicalize data directory for the artifact guard: {1}")]
     UnsupportedFilesystem(PathBuf, #[source] std::io::Error),
     /// The lock file could not be opened or locked.
-    #[error("cannot acquire artifact guard on {0}: {1}")]
+    #[error("cannot acquire artifact guard: {1}")]
     Io(PathBuf, #[source] std::io::Error),
 }
 
@@ -1837,5 +1837,37 @@ mod tests {
             matches!(result, Err(OwnershipError::Canonicalize(_, _))),
             "the original error must be returned unchanged: {result:?}"
         );
+    }
+
+    #[test]
+    fn error_display_never_leaks_paths() {
+        let sentinel = "/Users/jane_doe/PatientPhiSecretDir/clinic.db";
+        let path = PathBuf::from(sentinel);
+        let io_err = || std::io::Error::from_raw_os_error(libc::ENOENT);
+
+        let ownership_errs = [
+            OwnershipError::DataDirMissing(path.clone()),
+            OwnershipError::Canonicalize(path.clone(), io_err()),
+            OwnershipError::Io(path.clone(), io_err()),
+        ];
+        for err in &ownership_errs {
+            let rendered = err.to_string();
+            assert!(
+                !rendered.contains("PatientPhiSecretDir") && !rendered.contains("jane_doe"),
+                "OwnershipError Display must not leak paths: {rendered}"
+            );
+        }
+
+        let guard_errs = [
+            ArtifactGuardError::UnsupportedFilesystem(path.clone(), io_err()),
+            ArtifactGuardError::Io(path, io_err()),
+        ];
+        for err in &guard_errs {
+            let rendered = err.to_string();
+            assert!(
+                !rendered.contains("PatientPhiSecretDir") && !rendered.contains("jane_doe"),
+                "ArtifactGuardError Display must not leak paths: {rendered}"
+            );
+        }
     }
 }

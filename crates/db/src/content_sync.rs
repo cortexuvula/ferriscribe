@@ -933,6 +933,57 @@ impl ContentSyncRepo {
         Ok(refs)
     }
 
+    /// Arrival-watermark query over `purged_recordings` (H3): returns every
+    /// ledger entry whose local/server arrival watermark
+    /// `COALESCE(recorded_at, purged_at)` is strictly newer than `since`
+    /// (all entries when `since` is `None`), ordered chronologically by
+    /// `(watermark, purged_at, id)`, together with the newest watermark
+    /// observed (`Option<String>`).
+    ///
+    /// Separating `recorded_at` (local/server wall clock when the entry was
+    /// committed) from `purged_at` (logical LWW deletion timestamp) closes
+    /// two H3 failure modes:
+    /// 1. Delayed/offline `PurgedRef` pushes arriving with `purged_at < T2`
+    ///    receive `recorded_at = server_now > T2`, so peers pulling with
+    ///    `since = T2` still receive the purge notification (with its
+    ///    original logical `purged_at` intact for LWW).
+    /// 2. Fast-clock peer `PurgedRef`s with `purged_at = now + 1h` receive
+    ///    `recorded_at = local_now`, so advancing a push cursor to the
+    ///    returned watermark never starves subsequent local purges.
+    pub fn purged_since_recorded(
+        conn: &Connection,
+        since: Option<&str>,
+    ) -> DbResult<(Vec<PurgedRef>, Option<String>)> {
+        let mut stmt = conn.prepare(
+            "SELECT id, purged_at, COALESCE(recorded_at, purged_at)
+             FROM purged_recordings
+             ORDER BY COALESCE(recorded_at, purged_at), purged_at, id",
+        )?;
+        let mut rows: Vec<(PurgedRef, String)> = stmt
+            .query_map([], |r| {
+                Ok((
+                    PurgedRef {
+                        id: r.get(0)?,
+                        purged_at: r.get(1)?,
+                    },
+                    r.get::<_, String>(2)?,
+                ))
+            })?
+            .collect::<rusqlite::Result<Vec<_>>>()?;
+        rows.sort_by(|(a, aw), (b, bw)| {
+            cmp_lww_timestamps(aw, bw)
+                .then_with(|| cmp_lww_timestamps(&a.purged_at, &b.purged_at))
+                .then_with(|| a.id.cmp(&b.id))
+        });
+        if let Some(since) = since {
+            let (ts, _) = split_cursor(since);
+            rows.retain(|(_, w)| cmp_lww_timestamps(w, ts) == std::cmp::Ordering::Greater);
+        }
+        let max_watermark = rows.last().map(|(_, w)| w.clone());
+        let refs = rows.into_iter().map(|(r, _)| r).collect();
+        Ok((refs, max_watermark))
+    }
+
     /// Return all entries in the local `purged_recordings` ledger ordered
     /// chronologically by `purged_at`, for client → server purge push
     /// (`POST /v1/content/sync`).
@@ -1171,6 +1222,20 @@ impl ContentSyncRepo {
                 Err(e) => return Err(DbError::from(e)),
             };
             if let Some(local_del) = &local_deleted {
+                // H3: Respect `purged_recordings` even when a local tombstone
+                // row still exists (e.g. server or peer kept a local undo
+                // tombstone after `apply_purged_refs`). A stale peer that was
+                // offline across the purge and edited its copy at `T3 > T1`
+                // must NEVER resurrect a permanently purged recording via
+                // `sync_restore`. Only an explicit local user `restore()`
+                // clears the local ledger entry.
+                if Self::purge_ledger_refuses(conn, id_str)? {
+                    tracing::warn!(
+                        recording_id = %id_str,
+                        "sync: refused remote restore of permanently purged recording"
+                    );
+                    continue;
+                }
                 if cmp_lww_timestamps(&remote.updated_at, local_del) == std::cmp::Ordering::Greater
                 {
                     Self::sync_restore(conn, id_str, &remote.updated_at)?;
@@ -1696,8 +1761,11 @@ impl ContentSyncRepo {
     }
 
     /// Record a received `PurgedRef` into the local `purged_recordings`
-    /// ledger inside an active transaction, keeping the newer timestamp on
-    /// conflict (idempotent — avoids sync ping-pong loops).
+    /// ledger inside an active transaction, keeping the newer logical
+    /// `purged_at` timestamp on conflict (idempotent — avoids sync ping-pong
+    /// loops) and stamping `recorded_at` with local/server `Utc::now()` so
+    /// delayed/offline purges advance the arrival watermark independently of
+    /// peer clocks (H3).
     ///
     /// Returns `Ok(true)` when a new ledger row was inserted or an existing
     /// row's `purged_at` strictly advanced; `Ok(false)` on identical or older
@@ -1712,16 +1780,18 @@ impl ContentSyncRepo {
             .optional()?;
         match existing {
             None => {
+                let recorded_at = chrono::Utc::now().to_rfc3339();
                 conn.execute(
-                    "INSERT INTO purged_recordings (id, purged_at) VALUES (?1, ?2)",
-                    params![id, purged_at],
+                    "INSERT INTO purged_recordings (id, purged_at, recorded_at) VALUES (?1, ?2, ?3)",
+                    params![id, purged_at, recorded_at],
                 )?;
                 Ok(true)
             }
             Some(cur) if cmp_lww_timestamps(purged_at, &cur) == std::cmp::Ordering::Greater => {
+                let recorded_at = chrono::Utc::now().to_rfc3339();
                 conn.execute(
-                    "UPDATE purged_recordings SET purged_at = ?2 WHERE id = ?1",
-                    params![id, purged_at],
+                    "UPDATE purged_recordings SET purged_at = ?2, recorded_at = ?3 WHERE id = ?1",
+                    params![id, purged_at, recorded_at],
                 )?;
                 Ok(true)
             }

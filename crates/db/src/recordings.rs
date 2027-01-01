@@ -86,6 +86,13 @@ pub struct SnapshotPurgeOutcome {
     /// immediate attempt covers them and completion is never claimed for
     /// unfulfilled work.
     pub cleanup_enqueued: Vec<crate::cleanup_intent::CleanupIntent>,
+    /// Count of remaining soft-deleted rows in Trash still protected by
+    /// `encryption_pending != 0`, queried inside the same purge transaction
+    /// right after deletions (M4). Covers BOTH candidates that raced into
+    /// encryption after preview (`protected`) AND rows already encrypting
+    /// at preview time (omitted from `snapshot`) so callers can report
+    /// remaining protected recordings honestly.
+    pub remaining_protected: u32,
 }
 
 /// Project the richer shared outcome onto the original `Vec<Uuid>` returns
@@ -145,21 +152,25 @@ impl PurgeEligibility<'_> {
 /// recordings join), purge audio-artifact state/reservations (Stage02
 /// B1a), and write the resurrection ledger when this API's contract has
 /// one. Any failure propagates and rolls the WHOLE purge back before any
-/// filesystem operation. Returns whether the row was actually deleted.
+/// filesystem operation.
+///
+/// Returns `Ok(Some(chunks_deleted))` if the row was actually deleted, or
+/// `Ok(None)` if no row matched the predicate.
 fn purge_row_under_predicate(
     tx: &rusqlite::Transaction<'_>,
     fragment: &str,
     values: Vec<rusqlite::types::Value>,
     write_ledger: bool,
     purged_at: &str,
-) -> DbResult<bool> {
+    has_graph_table: bool,
+) -> DbResult<Option<u32>> {
     let id_str = match values.first() {
         Some(rusqlite::types::Value::Text(s)) => s.clone(),
         _ => return Err(DbError::Migration("purge predicate lost its id".into())),
     };
     let values = &values;
-    tx.execute(
-        &format!(
+    {
+        let mut fts_stmt = tx.prepare_cached(&format!(
             "INSERT INTO recordings_fts(rowid, id, filename, transcript, soap_note, referral, letter, patient_name)
              SELECT rowid, id, filename, transcript, soap_note, referral, letter, patient_name
              FROM recordings
@@ -167,17 +178,18 @@ fn purge_row_under_predicate(
                AND NOT EXISTS (
                    SELECT 1 FROM recordings_fts_docsize d WHERE d.id = recordings.rowid
                )"
-        ),
-        rusqlite::params_from_iter(values.iter()),
-    )?;
+        ))?;
+        fts_stmt.execute(rusqlite::params_from_iter(values.iter()))?;
+    }
     // The delete trigger now finds matching indexed values, so the hard
     // DELETE de-indexes cleanly instead of corrupting FTS.
-    let rows = tx.execute(
-        &format!("DELETE FROM recordings WHERE {fragment}"),
-        rusqlite::params_from_iter(values.iter()),
-    )?;
+    let rows = {
+        let mut del_stmt =
+            tx.prepare_cached(&format!("DELETE FROM recordings WHERE {fragment}"))?;
+        del_stmt.execute(rusqlite::params_from_iter(values.iter()))?
+    };
     if rows == 0 {
-        return Ok(false);
+        return Ok(None);
     }
     // RAG chunks for the purged document go in the SAME transaction:
     // orphaned document_chunks are queryable by the vector store with no
@@ -185,10 +197,12 @@ fn purge_row_under_predicate(
     // PHI searchable. A failure here aborts the whole transaction — row,
     // chunks, and ledger all roll back together and the error propagates
     // before ANY artifact cleanup runs.
-    crate::vectors::VectorsRepo::delete_by_document(tx, &id_str)?;
+    let chunks_deleted = crate::vectors::VectorsRepo::delete_by_document(tx, &id_str)?;
     // If the lazily-created RAG graph provenance table exists, prune links for
     // this purged recording and remove entities exclusively sourced from it.
-    prune_graph_provenance_in_tx(tx, &id_str)?;
+    if has_graph_table {
+        prune_graph_provenance_in_tx(tx, &id_str)?;
+    }
     // Audio evidence dies with its row (Stage02 B1a): state and
     // reservations for the purged recording are removed in the SAME
     // transaction as the row deletion.
@@ -197,12 +211,13 @@ fn purge_row_under_predicate(
     crate::audio_artifacts::AudioArtifactsRepo::purge_state(tx, &id)?;
     if write_ledger {
         // Upsert keeps re-purges (and any replay of this batch) idempotent
-        // while refreshing the timestamp. Same transaction as the DELETE.
-        tx.execute(
-            "INSERT INTO purged_recordings (id, purged_at) VALUES (?1, ?2)
-             ON CONFLICT(id) DO UPDATE SET purged_at = excluded.purged_at",
-            rusqlite::params![id_str, purged_at],
+        // while refreshing both `purged_at` and arrival watermark `recorded_at`.
+        // Same transaction as the DELETE.
+        let mut ledger_stmt = tx.prepare_cached(
+            "INSERT INTO purged_recordings (id, purged_at, recorded_at) VALUES (?1, ?2, ?2)
+             ON CONFLICT(id) DO UPDATE SET purged_at = excluded.purged_at, recorded_at = excluded.recorded_at",
         )?;
+        ledger_stmt.execute(rusqlite::params![id_str, purged_at])?;
     }
     crate::audit::AuditRepo::append(
         tx,
@@ -215,59 +230,68 @@ fn purge_row_under_predicate(
             "ledger=false"
         }),
     )?;
-    Ok(true)
+    Ok(Some(chunks_deleted))
 }
 
-/// Prune `graph_entity_documents` provenance for a purged recording and remove
-/// any `graph_entities`/`graph_relations` whose last provenance link was that
-/// recording. No-op when the lazily created RAG graph tables do not exist yet.
-fn prune_graph_provenance_in_tx(tx: &rusqlite::Transaction<'_>, doc_id: &str) -> DbResult<()> {
+/// Check once per purge transaction whether the lazily-created RAG graph
+/// provenance table (`graph_entity_documents`) exists.
+fn graph_provenance_table_exists(tx: &rusqlite::Transaction<'_>) -> DbResult<bool> {
     let has_table: bool = tx.query_row(
         "SELECT EXISTS(SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'graph_entity_documents')",
         [],
         |r| r.get(0),
     )?;
-    if !has_table {
-        return Ok(());
-    }
+    Ok(has_table)
+}
+
+/// Prune `graph_entity_documents` provenance for a purged recording and remove
+/// any `graph_entities`/`graph_relations` whose last provenance link was that
+/// recording. Caller verifies `graph_entity_documents` exists once per tx.
+fn prune_graph_provenance_in_tx(tx: &rusqlite::Transaction<'_>, doc_id: &str) -> DbResult<()> {
     let candidates: Vec<String> = {
-        let mut stmt =
-            tx.prepare("SELECT entity_id FROM graph_entity_documents WHERE document_id = ?1")?;
+        let mut stmt = tx.prepare_cached(
+            "SELECT entity_id FROM graph_entity_documents WHERE document_id = ?1",
+        )?;
         let rows = stmt.query_map([doc_id], |r| r.get::<_, String>(0))?;
         rows.collect::<rusqlite::Result<Vec<_>>>()?
     };
-    tx.execute(
-        "DELETE FROM graph_entity_documents WHERE document_id = ?1",
-        [doc_id],
-    )?;
+    {
+        let mut del_links =
+            tx.prepare_cached("DELETE FROM graph_entity_documents WHERE document_id = ?1")?;
+        del_links.execute([doc_id])?;
+    }
     for entity_id in &candidates {
-        let still_referenced: i64 = tx.query_row(
-            "SELECT COUNT(*) FROM graph_entity_documents WHERE entity_id = ?1",
-            [entity_id],
-            |r| r.get(0),
-        )?;
-        if still_referenced == 0 {
-            tx.execute(
-                "DELETE FROM graph_relations WHERE from_id = ?1 OR to_id = ?1",
-                [entity_id],
+        let still_referenced: i64 = {
+            let mut count_stmt = tx.prepare_cached(
+                "SELECT COUNT(*) FROM graph_entity_documents WHERE entity_id = ?1",
             )?;
-            tx.execute("DELETE FROM graph_entities WHERE id = ?1", [entity_id])?;
+            count_stmt.query_row([entity_id], |r| r.get(0))?
+        };
+        if still_referenced == 0 {
+            let mut del_rel =
+                tx.prepare_cached("DELETE FROM graph_relations WHERE from_id = ?1 OR to_id = ?1")?;
+            del_rel.execute([entity_id])?;
+            let mut del_ent = tx.prepare_cached("DELETE FROM graph_entities WHERE id = ?1")?;
+            del_ent.execute([entity_id])?;
         }
     }
     Ok(())
 }
 
-/// Merge all FTS5 LSM segments in `recordings_fts` and `chunks_fts` after a
-/// permanent purge so tombstone segments containing deleted PHI tokens are
-/// physically eliminated from `*_fts_data` (and never carried forward into
-/// `VACUUM INTO` backups). Runs inside the purge transaction so any rollback
-/// restores prior FTS state atomically.
-fn optimize_fts_after_purge(tx: &rusqlite::Transaction<'_>) -> DbResult<()> {
+/// Merge all FTS5 LSM segments in `recordings_fts` (and `chunks_fts` when
+/// `optimize_chunks` is true — i.e., when at least one chunk was deleted in
+/// the batch) after a permanent purge so tombstone segments containing deleted
+/// PHI tokens are physically eliminated from `*_fts_data` (and never carried
+/// forward into `VACUUM INTO` backups). Runs inside the purge transaction so
+/// any rollback restores prior FTS state atomically.
+fn optimize_fts_after_purge(tx: &rusqlite::Transaction<'_>, optimize_chunks: bool) -> DbResult<()> {
     tx.execute(
         "INSERT INTO recordings_fts(recordings_fts) VALUES('optimize')",
         [],
     )?;
-    tx.execute("INSERT INTO chunks_fts(chunks_fts) VALUES('optimize')", [])?;
+    if optimize_chunks {
+        tx.execute("INSERT INTO chunks_fts(chunks_fts) VALUES('optimize')", [])?;
+    }
     Ok(())
 }
 
@@ -405,40 +429,68 @@ fn merge_cleanup_intent(
     tx: &rusqlite::Transaction<'_>,
     purged: &[CapturedBinding],
     proofs: &[crate::cleanup_intent::PreparedCleanupProof],
+    alias_owned_paths: &std::collections::HashSet<String>,
 ) -> DbResult<Vec<crate::cleanup_intent::CleanupIntent>> {
-    use crate::cleanup_intent::{CleanupIntent, CleanupTarget, PreparedCleanupProof};
-    if purged.iter().all(|b| b.path.is_empty()) {
+    use crate::cleanup_intent::{
+        CleanupIntent, CleanupTarget, LEGACY_ID_PREFIX, PreparedCleanupProof,
+    };
+    use std::collections::HashMap;
+
+    // L4a + L5a: Pre-filter to bindings that actually need cleanup intent
+    // (non-empty path, not excluded by preflight canonical-alias ownership,
+    // and no surviving row still referencing the exact audio_path). If zero
+    // bindings remain, return immediately WITHOUT reading or rewriting
+    // `sync_state.pending_file_removals`.
+    let mut need_cleanup: Vec<&CapturedBinding> = Vec::with_capacity(purged.len());
+    {
+        let mut owner_stmt =
+            tx.prepare_cached("SELECT COUNT(*) FROM recordings WHERE audio_path = ?1")?;
+        for binding in purged {
+            if binding.path.is_empty() || alias_owned_paths.contains(&binding.path) {
+                continue;
+            }
+            let owners: i64 =
+                owner_stmt.query_row(rusqlite::params![binding.path], |r| r.get(0))?;
+            if owners > 0 {
+                continue;
+            }
+            need_cleanup.push(binding);
+        }
+    }
+    if need_cleanup.is_empty() {
         return Ok(Vec::new());
     }
+
+    // Improvement 2: index preflight proofs in O(P) so per-binding lookup
+    // inside the write transaction is O(1) instead of O(N * P).
+    let mut proof_index: HashMap<(Uuid, &str, Option<&str>), &PreparedCleanupProof> =
+        HashMap::with_capacity(proofs.len());
+    for proof in proofs {
+        proof_index
+            .entry((
+                proof.recording_id,
+                proof.path.as_str(),
+                proof.generation.as_deref(),
+            ))
+            .or_insert(proof);
+    }
+
     let mut queue = crate::content_sync::ContentSyncRepo::get_pending_file_removals(tx)?;
-    let mut enqueued = Vec::new();
-    for binding in purged {
-        if binding.path.is_empty() {
-            continue;
-        }
-        // Ownership guard (post-delete, in-transaction): if any SURVIVING
-        // row still references this path, the file belongs to that live
-        // owner. Skip the intent; never unlink a live owner.
-        let owners: i64 = tx.query_row(
-            "SELECT COUNT(*) FROM recordings WHERE audio_path = ?1",
-            rusqlite::params![binding.path],
-            |r| r.get(0),
-        )?;
-        if owners > 0 {
-            continue;
-        }
+    let mut enqueued = Vec::with_capacity(need_cleanup.len());
+    for binding in need_cleanup {
         // Bind a prepared proof ONLY to its exact revalidated binding.
-        let matched: Option<&PreparedCleanupProof> = proofs.iter().find(|p| {
-            p.recording_id == binding.id
-                && p.path == binding.path
-                && p.generation == binding.generation
-        });
+        let matched = proof_index.get(&(
+            binding.id,
+            binding.path.as_str(),
+            binding.generation.as_deref(),
+        ));
+        // L4b: A `PreparedCleanupProof` with `CleanupTarget::Unbound` (or no
+        // matched proof) retains captured FINALIZED `authorized_evidence`.
         let (target, evidence) = match matched.map(|p| p.target.clone()) {
+            Some(CleanupTarget::Unbound) | None => {
+                (CleanupTarget::Unbound, binding.evidence.clone())
+            }
             Some(target) => (target, None),
-            // Unqualified (busy guard / unverifiable): an explicit unbound
-            // obligation that may still carry the DB-only authorized
-            // publication evidence for the drain to verify later.
-            None => (CleanupTarget::Unbound, binding.evidence.clone()),
         };
         let intent = CleanupIntent {
             intent_id: CleanupIntent::mint_intent_id(),
@@ -454,8 +506,12 @@ fn merge_cleanup_intent(
         match already {
             Some(existing) => {
                 // Keep the survivor's immutable identity; an equivalent
-                // obligation never loses captured evidence.
-                if existing.authorized_evidence.is_none() && intent.authorized_evidence.is_some() {
+                // obligation never loses captured evidence, and a
+                // `legacy-sha256:` entry never receives authorized evidence.
+                if !existing.intent_id.starts_with(LEGACY_ID_PREFIX)
+                    && existing.authorized_evidence.is_none()
+                    && intent.authorized_evidence.is_some()
+                {
                     existing.authorized_evidence = intent.authorized_evidence.clone();
                 }
                 enqueued.push(existing.clone());
@@ -1289,8 +1345,10 @@ impl RecordingsRepo {
         if rows == 0 {
             return Err(DbError::NotFound(format!("recording {id}")));
         }
-        crate::vectors::VectorsRepo::delete_by_document(&tx, &id_str)?;
-        prune_graph_provenance_in_tx(&tx, &id_str)?;
+        let chunks_deleted = crate::vectors::VectorsRepo::delete_by_document(&tx, &id_str)?;
+        if graph_provenance_table_exists(&tx)? {
+            prune_graph_provenance_in_tx(&tx, &id_str)?;
+        }
         crate::audio_artifacts::AudioArtifactsRepo::purge_state(&tx, id)?;
         crate::audit::AuditRepo::append(
             &tx,
@@ -1299,7 +1357,7 @@ impl RecordingsRepo {
             &format!("recording/{id_str}"),
             Some("mode=test_delete"),
         )?;
-        optimize_fts_after_purge(&tx)?;
+        optimize_fts_after_purge(&tx, chunks_deleted > 0)?;
         tx.commit()?;
         checkpoint_wal_truncate_best_effort(conn);
         Ok(())
@@ -1664,6 +1722,17 @@ impl RecordingsRepo {
                 "recording {id} (not deleted or not found)"
             )));
         }
+        // #6.10: Reconcile `purged_recordings` atomically with local restore.
+        // If this tombstone originated from `apply_purged_refs`, leaving its
+        // id in `purged_recordings` while active would create a contradictory
+        // local state and broadcast stale `PurgedRef`s for an active recording.
+        // Removing the local ledger entry preserves the local undo window
+        // while peers that already hard-deleted the row retain their own
+        // id-only resurrection fence (`purge_ledger_refuses`).
+        tx.execute(
+            "DELETE FROM purged_recordings WHERE id = ?1",
+            [id.to_string()],
+        )?;
         crate::content_sync::ContentSyncRepo::upsert_revision(
             tx,
             id,
@@ -1812,15 +1881,16 @@ impl RecordingsRepo {
         offset: u32,
     ) -> DbResult<(Vec<TrashedRecordingSummary>, u32)> {
         // Read transaction keeps the total count and page query on the same
-        // snapshot. Both queries exclude rows with unparseable timestamps so
-        // `total` and page items stay consistent and chronological ordering
-        // handles mixed RFC3339 / SQLite datetime formats uniformly.
+        // snapshot. Both queries include EVERY soft-deleted row (`deleted_at
+        // IS NOT NULL`), aligned with `list_soft_deleted_snapshot` (L6c), so
+        // an unparseable timestamp never hides a trashed row from `trashedTotal`
+        // or disables Purge Now. Valid timestamps sort chronologically newest
+        // first across mixed RFC3339 / SQLite formats; rows with unparseable
+        // timestamps sort last and fall back to UNIX_EPOCH for display.
         let tx = conn.unchecked_transaction()?;
         let total: i64 = tx.query_row(
             "SELECT COUNT(*) FROM recordings
-             WHERE deleted_at IS NOT NULL
-               AND datetime(created_at) IS NOT NULL
-               AND datetime(COALESCE(local_deleted_at, deleted_at)) IS NOT NULL",
+             WHERE deleted_at IS NOT NULL",
             [],
             |r| r.get(0),
         )?;
@@ -1829,9 +1899,9 @@ impl RecordingsRepo {
                 "SELECT id, filename, patient_name, duration_seconds, created_at, COALESCE(local_deleted_at, deleted_at)
                  FROM recordings
                  WHERE deleted_at IS NOT NULL
-                   AND datetime(created_at) IS NOT NULL
-                   AND datetime(COALESCE(local_deleted_at, deleted_at)) IS NOT NULL
-                 ORDER BY datetime(COALESCE(local_deleted_at, deleted_at)) DESC, id ASC
+                 ORDER BY CASE WHEN datetime(COALESCE(local_deleted_at, deleted_at)) IS NULL THEN 1 ELSE 0 END ASC,
+                          datetime(COALESCE(local_deleted_at, deleted_at)) DESC,
+                          id ASC
                  LIMIT ?1 OFFSET ?2",
             )?;
             let mut rows = Vec::new();
@@ -1851,21 +1921,19 @@ impl RecordingsRepo {
                 })?;
                 let created_at_str: String = row.get(4)?;
                 let deleted_at_str: String = row.get(5)?;
+                let created_at =
+                    crate::parse_db_timestamp(4, &created_at_str, "recordings.created_at")
+                        .unwrap_or(DateTime::<Utc>::UNIX_EPOCH);
+                let deleted_at =
+                    crate::parse_db_timestamp(5, &deleted_at_str, "recordings.deleted_at")
+                        .unwrap_or(DateTime::<Utc>::UNIX_EPOCH);
                 Ok(TrashedRecordingSummary {
                     id,
                     filename: row.get(1)?,
                     patient_name: row.get(2)?,
                     duration_seconds: row.get(3)?,
-                    created_at: crate::parse_db_timestamp(
-                        4,
-                        &created_at_str,
-                        "recordings.created_at",
-                    )?,
-                    deleted_at: crate::parse_db_timestamp(
-                        5,
-                        &deleted_at_str,
-                        "recordings.deleted_at",
-                    )?,
+                    created_at,
+                    deleted_at,
                 })
             })?;
             for r in iter {
@@ -2082,7 +2150,15 @@ impl RecordingsRepo {
     /// Returns [`DbError::Sqlite`] on any failure; the transaction is rolled
     /// back and no rows are removed.
     pub fn purge_soft_deleted(conn: &Connection, ids: &[Uuid]) -> DbResult<Vec<Uuid>> {
-        Self::purge_soft_deleted_core(conn, ids, false, None, &[]).map(project_purged_ids)
+        Self::purge_soft_deleted_core(
+            conn,
+            ids,
+            false,
+            None,
+            &[],
+            &std::collections::HashSet::new(),
+        )
+        .map(project_purged_ids)
     }
 
     /// [`RecordingsRepo::purge_soft_deleted`], plus a write to the
@@ -2107,7 +2183,15 @@ impl RecordingsRepo {
     /// Returns [`DbError::Sqlite`] on any failure; the transaction is rolled
     /// back, no rows are removed, and no ledger entries are written.
     pub fn purge_soft_deleted_with_ledger(conn: &Connection, ids: &[Uuid]) -> DbResult<Vec<Uuid>> {
-        Self::purge_soft_deleted_core(conn, ids, true, None, &[]).map(project_purged_ids)
+        Self::purge_soft_deleted_core(
+            conn,
+            ids,
+            true,
+            None,
+            &[],
+            &std::collections::HashSet::new(),
+        )
+        .map(project_purged_ids)
     }
 
     /// Retention-policy purge: recheck the age and encryption guards inside
@@ -2120,7 +2204,15 @@ impl RecordingsRepo {
         now: DateTime<Utc>,
     ) -> DbResult<Vec<Uuid>> {
         let cutoff = (now - chrono::TimeDelta::days(days as i64)).to_rfc3339();
-        Self::purge_soft_deleted_core(conn, ids, true, Some(&cutoff), &[]).map(project_purged_ids)
+        Self::purge_soft_deleted_core(
+            conn,
+            ids,
+            true,
+            Some(&cutoff),
+            &[],
+            &std::collections::HashSet::new(),
+        )
+        .map(project_purged_ids)
     }
 
     /// Age-qualified richer adapter (Stage08 C1): the SAME transaction as
@@ -2140,7 +2232,14 @@ impl RecordingsRepo {
         now: DateTime<Utc>,
     ) -> DbResult<SnapshotPurgeOutcome> {
         let cutoff = (now - chrono::TimeDelta::days(days as i64)).to_rfc3339();
-        Self::purge_soft_deleted_core(conn, ids, true, Some(&cutoff), &[])
+        Self::purge_soft_deleted_core(
+            conn,
+            ids,
+            true,
+            Some(&cutoff),
+            &[],
+            &std::collections::HashSet::new(),
+        )
     }
 
     /// Age-qualified richer adapter WITH qualified cleanup proofs
@@ -2157,8 +2256,32 @@ impl RecordingsRepo {
         now: DateTime<Utc>,
         proofs: &[crate::cleanup_intent::PreparedCleanupProof],
     ) -> DbResult<SnapshotPurgeOutcome> {
+        Self::purge_soft_deleted_older_than_with_ledger_outcome_qualified_excluding(
+            conn,
+            ids,
+            days,
+            now,
+            proofs,
+            &std::collections::HashSet::new(),
+        )
+    }
+
+    /// [`Self::purge_soft_deleted_older_than_with_ledger_outcome_qualified`]
+    /// with an optional `alias_owned_paths` exclusion set (L5a): raw
+    /// `audio_path` strings whose canonical target was detected during guarded
+    /// preflight as owned by a surviving recording via a lexical/canonical
+    /// alias are skipped from cleanup-intent enqueueing instead of creating
+    /// permanently `Blocked` queue entries.
+    pub fn purge_soft_deleted_older_than_with_ledger_outcome_qualified_excluding(
+        conn: &Connection,
+        ids: &[Uuid],
+        days: u32,
+        now: DateTime<Utc>,
+        proofs: &[crate::cleanup_intent::PreparedCleanupProof],
+        alias_owned_paths: &std::collections::HashSet<String>,
+    ) -> DbResult<SnapshotPurgeOutcome> {
         let cutoff = (now - chrono::TimeDelta::days(days as i64)).to_rfc3339();
-        Self::purge_soft_deleted_core(conn, ids, true, Some(&cutoff), proofs)
+        Self::purge_soft_deleted_core(conn, ids, true, Some(&cutoff), proofs, alias_owned_paths)
     }
 
     /// Snapshot of EVERY purge-eligible tombstone in the database for the
@@ -2254,11 +2377,33 @@ impl RecordingsRepo {
         snapshot: &[TrashPurgeSnapshotCandidate],
         proofs: &[crate::cleanup_intent::PreparedCleanupProof],
     ) -> DbResult<SnapshotPurgeOutcome> {
+        Self::purge_soft_deleted_snapshot_with_ledger_qualified_excluding(
+            conn,
+            snapshot,
+            proofs,
+            &std::collections::HashSet::new(),
+        )
+    }
+
+    /// [`Self::purge_soft_deleted_snapshot_with_ledger_qualified`] with an
+    /// optional `alias_owned_paths` exclusion set (L5a): raw `audio_path`
+    /// strings whose canonical target was detected during guarded preflight as
+    /// owned by a surviving recording via a lexical/canonical alias are
+    /// skipped from cleanup-intent enqueueing instead of creating permanently
+    /// `Blocked` queue entries.
+    pub fn purge_soft_deleted_snapshot_with_ledger_qualified_excluding(
+        conn: &Connection,
+        snapshot: &[TrashPurgeSnapshotCandidate],
+        proofs: &[crate::cleanup_intent::PreparedCleanupProof],
+        alias_owned_paths: &std::collections::HashSet<String>,
+    ) -> DbResult<SnapshotPurgeOutcome> {
         use rusqlite::OptionalExtension;
 
         let tx = crate::unchecked_transaction_immediate(conn)?;
         let purged_at = Utc::now().to_rfc3339();
+        let has_graph_table = graph_provenance_table_exists(&tx)?;
         let mut outcome = SnapshotPurgeOutcome::default();
+        let mut total_chunks_deleted: u32 = 0;
         // Captured bindings (path + generation + authorized finalized
         // evidence) for the outbox merge — the public `purged` pairs stay
         // (id, path) per the reviewed C1 interface; the generation and
@@ -2275,15 +2420,16 @@ impl RecordingsRepo {
             // only the exact reviewed deletion matches. The generation and
             // the FINALIZED ciphertext evidence are captured HERE, before
             // the cascade deletes the evidence row.
-            let classified: Option<ClassifiedSnapshotBinding> = tx
-                .query_row(
+            let classified: Option<ClassifiedSnapshotBinding> = {
+                let mut classify_stmt = tx.prepare_cached(
                     "SELECT r.audio_path, a.generation, COALESCE(r.encryption_pending, 0),
                             a.lifecycle, a.ciphertext_sha256, a.ciphertext_len
                      FROM recordings r
                      LEFT JOIN audio_artifact_state a ON a.recording_id = r.id
                      WHERE r.id = ?1 AND r.deleted_at IS NOT NULL AND r.deleted_at = ?2",
-                    rusqlite::params![id_str, cand.deleted_at],
-                    |row| {
+                )?;
+                classify_stmt
+                    .query_row(rusqlite::params![id_str, cand.deleted_at], |row| {
                         Ok((
                             row.get(0)?,
                             row.get(1)?,
@@ -2292,9 +2438,9 @@ impl RecordingsRepo {
                             row.get(4)?,
                             row.get(5)?,
                         ))
-                    },
-                )
-                .optional()?;
+                    })
+                    .optional()?
+            };
             let Some((audio_path, generation, encryption_pending, lifecycle, ct_sha, ct_len)) =
                 classified
             else {
@@ -2315,7 +2461,15 @@ impl RecordingsRepo {
             };
             let (fragment, values) = eligibility.predicate(&id_str);
             let bound_path = audio_path.unwrap_or_default();
-            if purge_row_under_predicate(&tx, &fragment, values, true, &purged_at)? {
+            if let Some(chunks) = purge_row_under_predicate(
+                &tx,
+                &fragment,
+                values,
+                true,
+                &purged_at,
+                has_graph_table,
+            )? {
+                total_chunks_deleted = total_chunks_deleted.saturating_add(chunks);
                 captured.push(CapturedBinding {
                     id: cand.id,
                     evidence: captured_evidence(lifecycle, ct_sha, ct_len),
@@ -2330,13 +2484,26 @@ impl RecordingsRepo {
                 outcome.changed.push(cand.id);
             }
         }
+        // M4: Count remaining soft-deleted rows still protected by
+        // `encryption_pending != 0` inside this same transaction right after
+        // the deletes (covers rows already encrypting at preview time as well
+        // as rows that raced into encryption after preview).
+        let remaining_protected: i64 = tx.query_row(
+            "SELECT COUNT(*) FROM recordings
+              WHERE deleted_at IS NOT NULL
+                AND encryption_pending IS NOT NULL
+                AND encryption_pending != 0",
+            [],
+            |r| r.get(0),
+        )?;
+        outcome.remaining_protected = remaining_protected.max(0) as u32;
         // ── Transactional outbox (durable recovery, owner round 3) ──────
         // Shared by ALL four purge APIs (Stage08 C1): record cleanup intent
         // for every purged row's CURRENT audio path IN THIS TRANSACTION,
         // BEFORE the commit.
-        outcome.cleanup_enqueued = merge_cleanup_intent(&tx, &captured, proofs)?;
+        outcome.cleanup_enqueued = merge_cleanup_intent(&tx, &captured, proofs, alias_owned_paths)?;
         if !outcome.purged.is_empty() {
-            optimize_fts_after_purge(&tx)?;
+            optimize_fts_after_purge(&tx, total_chunks_deleted > 0)?;
         }
         tx.commit()?;
         if !outcome.purged.is_empty() {
@@ -2354,6 +2521,7 @@ impl RecordingsRepo {
         write_ledger: bool,
         cutoff: Option<&str>,
         proofs: &[crate::cleanup_intent::PreparedCleanupProof],
+        alias_owned_paths: &std::collections::HashSet<String>,
     ) -> DbResult<SnapshotPurgeOutcome> {
         use rusqlite::OptionalExtension;
         // IMMEDIATE acquires the WAL write lock before the SELECT phase so
@@ -2361,7 +2529,9 @@ impl RecordingsRepo {
         // `SQLITE_BUSY_SNAPSHOT`. If any statement fails, Drop rolls back.
         let tx = crate::unchecked_transaction_immediate(conn)?;
         let purged_at = Utc::now().to_rfc3339();
+        let has_graph_table = graph_provenance_table_exists(&tx)?;
         let mut outcome = SnapshotPurgeOutcome::default();
+        let mut total_chunks_deleted: u32 = 0;
         // Captured bindings (path + generation + authorized finalized
         // evidence) for the outbox merge — generation/evidence are
         // captured BEFORE the destructive cascade deletes the
@@ -2384,17 +2554,16 @@ impl RecordingsRepo {
             // predicate here (restored, re-deleted fresh, encrypting, too
             // young, visible) is simply not purged.
             let (fragment, values) = eligibility.predicate(&id_str);
-            let current: Option<CurrentEligibleBinding> = tx
-                .query_row(
-                    &format!(
-                        "SELECT r.audio_path, a.generation,
-                                a.ciphertext_sha256, a.ciphertext_len, a.lifecycle
-                         FROM recordings r
-                         LEFT JOIN audio_artifact_state a ON a.recording_id = r.id
-                         WHERE {fragment}"
-                    ),
-                    rusqlite::params_from_iter(values.iter()),
-                    |row| {
+            let current: Option<CurrentEligibleBinding> = {
+                let mut current_stmt = tx.prepare_cached(&format!(
+                    "SELECT r.audio_path, a.generation,
+                            a.ciphertext_sha256, a.ciphertext_len, a.lifecycle
+                     FROM recordings r
+                     LEFT JOIN audio_artifact_state a ON a.recording_id = r.id
+                     WHERE {fragment}"
+                ))?;
+                current_stmt
+                    .query_row(rusqlite::params_from_iter(values.iter()), |row| {
                         Ok((
                             row.get(0)?,
                             row.get(1)?,
@@ -2402,16 +2571,24 @@ impl RecordingsRepo {
                             row.get(3)?,
                             row.get(4)?,
                         ))
-                    },
-                )
-                .optional()?;
+                    })
+                    .optional()?
+            };
             let Some((current_path, generation, ct_sha, ct_len, lifecycle)) = current else {
                 continue;
             };
             // Guarded re-index with currently stored values, then the hard
             // DELETE de-indexes cleanly instead of corrupting FTS; chunks,
             // audio-state and (optionally) the ledger commit with the row.
-            if purge_row_under_predicate(&tx, &fragment, values, write_ledger, &purged_at)? {
+            if let Some(chunks) = purge_row_under_predicate(
+                &tx,
+                &fragment,
+                values,
+                write_ledger,
+                &purged_at,
+                has_graph_table,
+            )? {
+                total_chunks_deleted = total_chunks_deleted.saturating_add(chunks);
                 let bound_path = current_path.unwrap_or_default();
                 captured.push(CapturedBinding {
                     id: *id,
@@ -2422,14 +2599,23 @@ impl RecordingsRepo {
                 outcome.purged.push((*id, bound_path));
             }
         }
+        let remaining_protected: i64 = tx.query_row(
+            "SELECT COUNT(*) FROM recordings
+              WHERE deleted_at IS NOT NULL
+                AND encryption_pending IS NOT NULL
+                AND encryption_pending != 0",
+            [],
+            |r| r.get(0),
+        )?;
+        outcome.remaining_protected = remaining_protected.max(0) as u32;
         // Transactional outbox, shared by all four purge APIs (Stage08
         // C1, typed Stage10 C2): durable immutable cleanup intent for
         // every purged row's CURRENT path+generation merges BEFORE the
         // commit; any queue read/parse/write failure rolls the whole
         // purge back and no artifact is ever touched.
-        outcome.cleanup_enqueued = merge_cleanup_intent(&tx, &captured, proofs)?;
+        outcome.cleanup_enqueued = merge_cleanup_intent(&tx, &captured, proofs, alias_owned_paths)?;
         if !outcome.purged.is_empty() {
-            optimize_fts_after_purge(&tx)?;
+            optimize_fts_after_purge(&tx, total_chunks_deleted > 0)?;
         }
         tx.commit()?;
         if !outcome.purged.is_empty() {

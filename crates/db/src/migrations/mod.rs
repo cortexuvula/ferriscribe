@@ -31,6 +31,7 @@ pub mod m024_recording_edit_receipts;
 pub mod m025_recording_generated_drafts;
 pub mod m026_user_dictionary_deleted_at_index;
 pub mod m027_harden_builtin_letter_audiences;
+pub mod m028_purge_indexes_and_ledger_watermark;
 
 use rusqlite::Connection;
 
@@ -189,6 +190,11 @@ pub fn all_migrations() -> &'static [Migration] {
             version: 27,
             name: "harden_builtin_letter_audiences",
             up: m027_harden_builtin_letter_audiences::up,
+        },
+        Migration {
+            version: 28,
+            name: "purge_indexes_and_ledger_watermark",
+            up: m028_purge_indexes_and_ledger_watermark::up,
         },
     ]
 }

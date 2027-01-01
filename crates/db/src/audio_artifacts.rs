@@ -771,14 +771,17 @@ impl AudioArtifactsRepo {
     /// the SAME transaction as the row deletion (purge), so evidence
     /// dies with its row.
     pub fn purge_state(conn: &Connection, recording_id: &Uuid) -> DbResult<()> {
-        conn.execute(
-            "DELETE FROM audio_artifact_state WHERE recording_id = ?1",
-            [recording_id.to_string()],
-        )?;
-        conn.execute(
-            "DELETE FROM audio_capture_reservations WHERE recording_id = ?1",
-            [recording_id.to_string()],
-        )?;
+        let id_str = recording_id.to_string();
+        {
+            let mut stmt =
+                conn.prepare_cached("DELETE FROM audio_artifact_state WHERE recording_id = ?1")?;
+            stmt.execute([&id_str])?;
+        }
+        {
+            let mut stmt = conn
+                .prepare_cached("DELETE FROM audio_capture_reservations WHERE recording_id = ?1")?;
+            stmt.execute([&id_str])?;
+        }
         Ok(())
     }
 }

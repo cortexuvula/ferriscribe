@@ -236,8 +236,11 @@ mod tests {
         )
         .unwrap();
 
-        let applied = MigrationEngine::migrate(&conn).expect("upgrade to v27");
-        assert_eq!(applied, 1);
+        let applied = MigrationEngine::migrate(&conn).expect("upgrade from v26");
+        assert_eq!(
+            applied,
+            all_migrations().iter().filter(|m| m.version > 26).count() as u32
+        );
 
         let insurance_id = Uuid::parse_str("00000000-0000-0000-0000-000000000002").unwrap();
         let insurance = LetterAudiencesRepo::get_by_id(&conn, &insurance_id).unwrap();

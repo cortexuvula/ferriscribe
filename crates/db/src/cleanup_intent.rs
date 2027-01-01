@@ -44,6 +44,8 @@
 //! - Filename, mtime or an FE1 magic prefix are never treated as
 //!   generation or full authority.
 
+use std::path::{Component, Path};
+
 use uuid::Uuid;
 
 use crate::{DbError, DbResult};
@@ -317,6 +319,33 @@ fn validate_intent_id(id: &str) -> Result<(), IntentDecodeError> {
     Err(err("intent id has an unknown form"))
 }
 
+fn validate_no_nul(s: &str, category: &'static str) -> Result<(), IntentDecodeError> {
+    if s.as_bytes().contains(&0) {
+        return Err(err(category));
+    }
+    Ok(())
+}
+
+/// Strict single-filename check for `entry_name` (M8): must be non-empty,
+/// contain no `/`, `\`, or `\0`, and resolve as a single `Component::Normal`
+/// segment (never `.`, `..`, root, or multi-component paths).
+fn validate_entry_name(s: &str) -> Result<(), IntentDecodeError> {
+    if s.is_empty() {
+        return Err(err("target entry_name is empty"));
+    }
+    if s.as_bytes().contains(&0) || s.contains('/') || s.contains('\\') {
+        return Err(err("target entry_name contains separator or nul"));
+    }
+    if s == "." || s == ".." {
+        return Err(err("target entry_name is a traversal segment"));
+    }
+    let mut comps = Path::new(s).components();
+    match (comps.next(), comps.next()) {
+        (Some(Component::Normal(_)), None) => Ok(()),
+        _ => Err(err("target entry_name is not a single normal component")),
+    }
+}
+
 fn decode_target(w: TargetWire) -> Result<CleanupTarget, IntentDecodeError> {
     match w.kind.as_str() {
         "unbound" => {
@@ -338,10 +367,15 @@ fn decode_target(w: TargetWire) -> Result<CleanupTarget, IntentDecodeError> {
                 .canonical_parent
                 .filter(|s| !s.is_empty())
                 .ok_or(err("missing target without canonical_parent"))?;
+            validate_no_nul(
+                &canonical_parent,
+                "missing target canonical_parent contains nul",
+            )?;
             let entry_name = w
                 .entry_name
                 .filter(|s| !s.is_empty())
                 .ok_or(err("missing target without entry_name"))?;
+            validate_entry_name(&entry_name)?;
             if w.platform.is_some()
                 || w.volume_id.is_some()
                 || w.file_id.is_some()
@@ -363,7 +397,12 @@ fn decode_target(w: TargetWire) -> Result<CleanupTarget, IntentDecodeError> {
                 };
             let canonical_parent =
                 need(w.canonical_parent, "file target without canonical_parent")?;
+            validate_no_nul(
+                &canonical_parent,
+                "file target canonical_parent contains nul",
+            )?;
             let entry_name = need(w.entry_name, "file target without entry_name")?;
+            validate_entry_name(&entry_name)?;
             let platform_str = need(w.platform, "file target without platform")?;
             let platform = FilePlatform::from_wire(&platform_str)
                 .ok_or_else(|| err("file target platform not unix/windows"))?;
@@ -476,6 +515,7 @@ impl<'de> serde::Deserialize<'de> for CleanupIntent {
             if w.path.is_empty() {
                 return Err("intent path is empty".to_string());
             }
+            validate_no_nul(&w.path, "intent path contains nul").map_err(|e| e.to_string())?;
             if w.generation.as_ref().is_some_and(|g| g.is_empty()) {
                 return Err("intent generation is empty".to_string());
             }
@@ -492,6 +532,27 @@ impl<'de> serde::Deserialize<'de> for CleanupIntent {
                 }
                 None => None,
             };
+            // M8: Structural ban on destructive authority for `legacy-sha256:`
+            // intents. Legacy entries can never carry File/Missing targets,
+            // authorized_evidence, recording_id, generation, or a digest that
+            // disagrees with sha256(path).
+            if w.intent_id.starts_with(LEGACY_ID_PREFIX) {
+                if target != CleanupTarget::Unbound {
+                    return Err("legacy intent must have unbound target".to_string());
+                }
+                if authorized_evidence.is_some() {
+                    return Err("legacy intent cannot carry authorized evidence".to_string());
+                }
+                if w.recording_id.is_some() {
+                    return Err("legacy intent cannot carry recording_id".to_string());
+                }
+                if w.generation.is_some() {
+                    return Err("legacy intent cannot carry generation".to_string());
+                }
+                if w.intent_id != CleanupIntent::legacy_intent_id(&w.path) {
+                    return Err("legacy intent id digest does not match path".to_string());
+                }
+            }
             Ok(CleanupIntent {
                 intent_id: w.intent_id,
                 recording_id: w.recording_id,
@@ -510,50 +571,54 @@ impl<'de> serde::Deserialize<'de> for CleanupIntent {
 /// - `None` (missing key or SQL NULL) → empty queue.
 /// - A JSON array whose EVERY element is a string → the LEGACY queue:
 ///   each path decodes to an unbound intent with the stable
-///   `legacy-sha256:` id. The caller never rewrites these bytes on read;
-///   they upgrade to the v2 form only inside a real queue mutation.
+///   `legacy-sha256:` id (deduplicated by `intent_id`). The caller never
+///   rewrites these bytes on read; they upgrade to the v2 form only inside
+///   a real queue mutation.
 /// - `{"version":2,"intents":[…]}` → typed intents, strictly validated
 ///   (fields, proof shape, intent-id forms, duplicate CONFLICTING ids —
 ///   byte-identical duplicates are tolerated as a concurrent-writer
 ///   artifact and collapsed).
 /// - Anything else (invalid JSON, wrong root, non-string legacy element,
 ///   unsupported version, invalid intent/proof) → a bounded, PHI-safe
-///   error carrying a static category + line/column only.
+///   [`DbError::CleanupQueue`] carrying a static category only.
 pub fn decode_queue(raw: Option<&str>) -> DbResult<Vec<CleanupIntent>> {
     let Some(json) = raw else {
         return Ok(Vec::new());
     };
     let trimmed = json.trim();
     if trimmed.is_empty() {
-        return Err(DbError::Migration(
-            IntentDecodeError("empty stored value").to_string(),
-        ));
+        return Err(DbError::CleanupQueue("empty stored value"));
     }
-    let value: serde_json::Value = serde_json::from_str(trimmed).map_err(|e| {
-        // Position only — never serde's Display (payload echo).
-        DbError::Migration(format!(
-            "cleanup queue unreadable at line {} column {}",
-            e.line(),
-            e.column()
-        ))
+    let value: serde_json::Value = serde_json::from_str(trimmed).map_err(|_| {
+        // Static category only — never serde's Display (payload echo).
+        DbError::CleanupQueue("malformed json")
     })?;
     match value {
         serde_json::Value::Array(items) => {
-            // Legacy queue: strict — every element must be a string.
+            // Legacy queue: strict — every element must be a non-empty,
+            // NUL-free string; repeated paths collapse by `intent_id` (L3).
             let mut out = Vec::with_capacity(items.len());
+            let mut seen_ids = std::collections::HashSet::with_capacity(items.len());
             for item in &items {
                 let Some(path) = item.as_str() else {
-                    return Err(DbError::Migration(
-                        IntentDecodeError("legacy queue element is not a string").to_string(),
+                    return Err(DbError::CleanupQueue(
+                        "legacy queue element is not a string",
                     ));
                 };
                 if path.is_empty() {
-                    return Err(DbError::Migration(
-                        IntentDecodeError("legacy queue element is an empty path").to_string(),
+                    return Err(DbError::CleanupQueue(
+                        "legacy queue element is an empty path",
                     ));
                 }
+                if path.as_bytes().contains(&0) {
+                    return Err(DbError::CleanupQueue("legacy queue element contains nul"));
+                }
+                let intent_id = CleanupIntent::legacy_intent_id(path);
+                if !seen_ids.insert(intent_id.clone()) {
+                    continue;
+                }
                 out.push(CleanupIntent {
-                    intent_id: CleanupIntent::legacy_intent_id(path),
+                    intent_id,
                     recording_id: None,
                     path: path.to_string(),
                     generation: None,
@@ -567,33 +632,21 @@ pub fn decode_queue(raw: Option<&str>) -> DbResult<Vec<CleanupIntent>> {
             let version = map
                 .get("version")
                 .and_then(serde_json::Value::as_u64)
-                .ok_or_else(|| {
-                    DbError::Migration(
-                        IntentDecodeError("queue root missing integer version").to_string(),
-                    )
-                })?;
+                .ok_or(DbError::CleanupQueue("queue root missing integer version"))?;
             if version != 2 {
-                return Err(DbError::Migration(
-                    IntentDecodeError("unsupported queue version").to_string(),
-                ));
+                return Err(DbError::CleanupQueue("unsupported queue version"));
             }
-            let intents_json = map.get("intents").ok_or_else(|| {
-                DbError::Migration(IntentDecodeError("queue root missing intents").to_string())
-            })?;
+            let intents_json = map
+                .get("intents")
+                .ok_or(DbError::CleanupQueue("queue root missing intents"))?;
             let Some(intents_json) = intents_json.as_array() else {
-                return Err(DbError::Migration(
-                    IntentDecodeError("queue intents is not an array").to_string(),
-                ));
+                return Err(DbError::CleanupQueue("queue intents is not an array"));
             };
             let mut intents: Vec<CleanupIntent> = Vec::with_capacity(intents_json.len());
-            for (idx, item) in intents_json.iter().enumerate() {
-                let intent: CleanupIntent = serde_json::from_value(item.clone()).map_err(|e| {
+            for item in intents_json {
+                let intent: CleanupIntent = serde_json::from_value(item.clone()).map_err(|_| {
                     // Never embed serde's Display text (which echoes string payloads).
-                    // Report only a fixed structural category and item index.
-                    DbError::Migration(format!(
-                        "cleanup queue intent[{idx}] rejected ({:?})",
-                        e.classify()
-                    ))
+                    DbError::CleanupQueue("invalid cleanup queue intent")
                 })?;
                 intents.push(intent);
             }
@@ -604,9 +657,7 @@ pub fn decode_queue(raw: Option<&str>) -> DbResult<Vec<CleanupIntent>> {
             for intent in intents {
                 if let Some(prior) = out.iter().find(|i| i.intent_id == intent.intent_id) {
                     if prior != &intent {
-                        return Err(DbError::Migration(
-                            IntentDecodeError("duplicate conflicting intent ids").to_string(),
-                        ));
+                        return Err(DbError::CleanupQueue("duplicate conflicting intent ids"));
                     }
                     continue; // identical duplicate collapses
                 }
@@ -614,8 +665,8 @@ pub fn decode_queue(raw: Option<&str>) -> DbResult<Vec<CleanupIntent>> {
             }
             Ok(out)
         }
-        _ => Err(DbError::Migration(
-            IntentDecodeError("queue root is neither array nor object").to_string(),
+        _ => Err(DbError::CleanupQueue(
+            "queue root is neither array nor object",
         )),
     }
 }
@@ -643,24 +694,29 @@ pub fn encode_queue(intents: &[CleanupIntent]) -> DbResult<String> {
             .collect(),
     };
     serde_json::to_string(&wire)
-        .map_err(|e| DbError::Migration(format!("serialize cleanup queue: {e}")))
+        .map_err(|_| DbError::CleanupQueue("serialize cleanup queue failed"))
 }
 
 /// Merge new intents into an existing queue, deduplicating only
 /// EQUIVALENT obligations (same path + generation + target). A path
 /// reused for different bytes/generation keeps BOTH intents — they are
-/// different obligations. Returns the merged queue.
+/// different obligations. Never attaches `authorized_evidence` onto a
+/// `legacy-sha256:` intent (M8).
 pub fn merge_intents(queue: &mut Vec<CleanupIntent>, additions: Vec<CleanupIntent>) {
     for add in additions {
         if let Some(existing) = queue.iter_mut().find(|e| e.equivalent_to(&add)) {
             // Equivalent obligation: keep ONE entry, but never DOWNGRADE
-            // authorized evidence — an evidence-carrying merge upgrades an
-            // equivalent plain-unbound survivor in place (same immutable
-            // identity; evidence adds qualification authority, never a
-            // different obligation).
-            if existing.authorized_evidence.is_none() && add.authorized_evidence.is_some() {
+            // authorized evidence — and NEVER attach authorized evidence
+            // onto a `legacy-sha256:` entry (M8 structural ban).
+            if !existing.intent_id.starts_with(LEGACY_ID_PREFIX)
+                && existing.authorized_evidence.is_none()
+                && add.authorized_evidence.is_some()
+            {
                 existing.authorized_evidence = add.authorized_evidence.clone();
             }
+            continue;
+        }
+        if add.intent_id.starts_with(LEGACY_ID_PREFIX) && add.authorized_evidence.is_some() {
             continue;
         }
         queue.push(add);
@@ -879,5 +935,245 @@ mod tests {
         assert_eq!(queue.len(), 1, "still one obligation");
         assert_eq!(queue[0].intent_id, survivor_id, "immutable identity kept");
         assert!(queue[0].authorized_evidence.is_some(), "survivor upgraded");
+    }
+
+    #[test]
+    fn m8_legacy_intent_rejects_destructive_authority_evidence_metadata_and_bad_digest() {
+        let path = "/audio/legacy.wav";
+        let valid_legacy_id = CleanupIntent::legacy_intent_id(path);
+        let ev = AuthorizedEvidence {
+            content_sha256: "d".repeat(64),
+            content_len: 128,
+            crypto_kind: CryptoKind::FinalizedAead,
+        };
+
+        // Valid legacy unbound round-trips cleanly.
+        let valid_legacy = CleanupIntent {
+            intent_id: valid_legacy_id.clone(),
+            recording_id: None,
+            path: path.into(),
+            generation: None,
+            target: CleanupTarget::Unbound,
+            authorized_evidence: None,
+        };
+        let ok_json = encode_queue(std::slice::from_ref(&valid_legacy)).unwrap();
+        assert_eq!(decode_queue(Some(&ok_json)).unwrap(), vec![valid_legacy]);
+
+        // 1. Legacy id + File target must fail closed with DbError::CleanupQueue.
+        let legacy_file = CleanupIntent {
+            intent_id: valid_legacy_id.clone(),
+            recording_id: None,
+            path: path.into(),
+            generation: None,
+            target: CleanupTarget::File(FileTarget {
+                canonical_parent: "/audio".into(),
+                entry_name: "legacy.wav".into(),
+                platform: FilePlatform::Unix,
+                volume_id: "1".into(),
+                file_id: "2".into(),
+                content_sha256: "a".repeat(64),
+                content_len: 10,
+                crypto_kind: CryptoKind::LegacyPlaintext,
+            }),
+            authorized_evidence: None,
+        };
+        let err = decode_queue(Some(&encode_queue(&[legacy_file]).unwrap())).unwrap_err();
+        assert!(matches!(err, DbError::CleanupQueue(_)));
+        assert_eq!(err.phi_safe_category(), "cleanup_queue");
+
+        // 2. Legacy id + Missing target must fail closed.
+        let legacy_missing = CleanupIntent {
+            intent_id: valid_legacy_id.clone(),
+            recording_id: None,
+            path: path.into(),
+            generation: None,
+            target: CleanupTarget::Missing {
+                canonical_parent: "/audio".into(),
+                entry_name: "legacy.wav".into(),
+            },
+            authorized_evidence: None,
+        };
+        assert!(matches!(
+            decode_queue(Some(&encode_queue(&[legacy_missing]).unwrap())),
+            Err(DbError::CleanupQueue(_))
+        ));
+
+        // 3. Legacy id + authorized_evidence must fail closed.
+        let legacy_evidence = CleanupIntent {
+            intent_id: valid_legacy_id.clone(),
+            recording_id: None,
+            path: path.into(),
+            generation: None,
+            target: CleanupTarget::Unbound,
+            authorized_evidence: Some(ev.clone()),
+        };
+        assert!(matches!(
+            decode_queue(Some(&encode_queue(&[legacy_evidence]).unwrap())),
+            Err(DbError::CleanupQueue(_))
+        ));
+
+        // 4. Legacy id + recording_id must fail closed.
+        let legacy_rec = CleanupIntent {
+            intent_id: valid_legacy_id.clone(),
+            recording_id: Some(Uuid::new_v4()),
+            path: path.into(),
+            generation: None,
+            target: CleanupTarget::Unbound,
+            authorized_evidence: None,
+        };
+        assert!(matches!(
+            decode_queue(Some(&encode_queue(&[legacy_rec]).unwrap())),
+            Err(DbError::CleanupQueue(_))
+        ));
+
+        // 5. Legacy id + generation must fail closed.
+        let legacy_gen = CleanupIntent {
+            intent_id: valid_legacy_id.clone(),
+            recording_id: None,
+            path: path.into(),
+            generation: Some("gen-1".into()),
+            target: CleanupTarget::Unbound,
+            authorized_evidence: None,
+        };
+        assert!(matches!(
+            decode_queue(Some(&encode_queue(&[legacy_gen]).unwrap())),
+            Err(DbError::CleanupQueue(_))
+        ));
+
+        // 6. Legacy id whose sha256 does not match `path` must fail closed.
+        let mismatched_digest = CleanupIntent {
+            intent_id: CleanupIntent::legacy_intent_id("/audio/different.wav"),
+            recording_id: None,
+            path: path.into(),
+            generation: None,
+            target: CleanupTarget::Unbound,
+            authorized_evidence: None,
+        };
+        assert!(matches!(
+            decode_queue(Some(&encode_queue(&[mismatched_digest]).unwrap())),
+            Err(DbError::CleanupQueue(_))
+        ));
+
+        // 7. merge_intents must NEVER attach authorized_evidence onto a legacy-sha256: intent.
+        let mut queue = vec![CleanupIntent {
+            intent_id: valid_legacy_id,
+            recording_id: None,
+            path: path.into(),
+            generation: None,
+            target: CleanupTarget::Unbound,
+            authorized_evidence: None,
+        }];
+        let mut addition = unbound(path);
+        addition.authorized_evidence = Some(ev);
+        merge_intents(&mut queue, vec![addition]);
+        assert_eq!(queue.len(), 1);
+        assert!(
+            queue[0].authorized_evidence.is_none(),
+            "legacy-sha256: survivor must never receive authorized_evidence"
+        );
+    }
+
+    #[test]
+    fn m8_decode_target_rejects_bad_entry_name_and_nul_bytes() {
+        for bad_entry in [
+            "/abs/other.wav",
+            "../escape.wav",
+            "..",
+            ".",
+            "sub/nested.wav",
+            r"sub\nested.wav",
+            "null\0byte.wav",
+        ] {
+            let missing_intent = CleanupIntent {
+                intent_id: CleanupIntent::mint_intent_id(),
+                recording_id: None,
+                path: "/audio/good.wav".into(),
+                generation: None,
+                target: CleanupTarget::Missing {
+                    canonical_parent: "/audio".into(),
+                    entry_name: bad_entry.into(),
+                },
+                authorized_evidence: None,
+            };
+            assert!(
+                matches!(
+                    decode_queue(Some(&encode_queue(&[missing_intent]).unwrap())),
+                    Err(DbError::CleanupQueue(_))
+                ),
+                "missing target entry_name {bad_entry:?} must be rejected"
+            );
+
+            let file_intent = CleanupIntent {
+                intent_id: CleanupIntent::mint_intent_id(),
+                recording_id: None,
+                path: "/audio/good.wav".into(),
+                generation: None,
+                target: CleanupTarget::File(FileTarget {
+                    canonical_parent: "/audio".into(),
+                    entry_name: bad_entry.into(),
+                    platform: FilePlatform::Unix,
+                    volume_id: "1".into(),
+                    file_id: "2".into(),
+                    content_sha256: "a".repeat(64),
+                    content_len: 10,
+                    crypto_kind: CryptoKind::LegacyPlaintext,
+                }),
+                authorized_evidence: None,
+            };
+            assert!(
+                matches!(
+                    decode_queue(Some(&encode_queue(&[file_intent]).unwrap())),
+                    Err(DbError::CleanupQueue(_))
+                ),
+                "file target entry_name {bad_entry:?} must be rejected"
+            );
+        }
+
+        // NUL in path or canonical_parent must also be rejected.
+        let nul_path = CleanupIntent {
+            intent_id: CleanupIntent::mint_intent_id(),
+            recording_id: None,
+            path: "/audio/bad\0.wav".into(),
+            generation: None,
+            target: CleanupTarget::Unbound,
+            authorized_evidence: None,
+        };
+        assert!(matches!(
+            decode_queue(Some(&encode_queue(&[nul_path]).unwrap())),
+            Err(DbError::CleanupQueue(_))
+        ));
+
+        let nul_parent = CleanupIntent {
+            intent_id: CleanupIntent::mint_intent_id(),
+            recording_id: None,
+            path: "/audio/ok.wav".into(),
+            generation: None,
+            target: CleanupTarget::Missing {
+                canonical_parent: "/audio\0dir".into(),
+                entry_name: "ok.wav".into(),
+            },
+            authorized_evidence: None,
+        };
+        assert!(matches!(
+            decode_queue(Some(&encode_queue(&[nul_parent]).unwrap())),
+            Err(DbError::CleanupQueue(_))
+        ));
+
+        // NUL in legacy array path must also be rejected.
+        assert!(matches!(
+            decode_queue(Some("[\"/audio/bad\\u0000.wav\"]")),
+            Err(DbError::CleanupQueue(_))
+        ));
+    }
+
+    #[test]
+    fn l3_legacy_array_deduplicates_repeated_paths() {
+        let intents = decode_queue(Some(
+            r#"["/a/dup.wav","/a/other.wav","/a/dup.wav","/a/dup.wav"]"#,
+        ))
+        .unwrap();
+        assert_eq!(intents.len(), 2);
+        assert_eq!(intents[0].path, "/a/dup.wav");
+        assert_eq!(intents[1].path, "/a/other.wav");
     }
 }

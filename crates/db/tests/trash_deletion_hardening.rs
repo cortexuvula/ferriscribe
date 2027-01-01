@@ -765,13 +765,28 @@ fn list_trashed_orders_mixed_formats_chronologically_and_keeps_total_consistent(
     .unwrap();
 
     let (items, total) = RecordingsRepo::list_trashed(&conn, 10, 0).expect("list_trashed");
-    assert_eq!(total, 2, "corrupt timestamp row must not inflate total");
-    assert_eq!(items.len(), 2);
+    let (snap_cands, _) =
+        RecordingsRepo::list_soft_deleted_snapshot(&conn).expect("list_soft_deleted_snapshot");
+    assert_eq!(
+        total as usize,
+        snap_cands.len(),
+        "L6c: list_trashed total must align with list_soft_deleted_snapshot"
+    );
+    assert_eq!(
+        total, 3,
+        "unparseable timestamp tombstone remains visible and purgeable"
+    );
+    assert_eq!(items.len(), 3);
     assert_eq!(
         items[0].id, newer_space.id,
         "12:00 space-format must sort newer than 10:00 T-format"
     );
     assert_eq!(items[1].id, older_rfc.id);
+    assert_eq!(
+        items[2].id, corrupt_ts.id,
+        "unparseable timestamp row sorts last with UNIX_EPOCH fallback"
+    );
+    assert_eq!(items[2].deleted_at, chrono::DateTime::<Utc>::UNIX_EPOCH);
 }
 
 #[test]
@@ -1022,4 +1037,377 @@ fn permanent_purge_cleans_all_dependent_and_cascade_tables() {
         ent_left, 0,
         "exclusive graph entity must be pruned on purge"
     );
+}
+
+// -------------------------------------------------------------------------
+// H3 + #6.10: Arrival-watermark PurgedRef pagination, refusal to sync_restore
+//             a ledgered tombstone, and local restore reconciling ledger
+// -------------------------------------------------------------------------
+
+#[test]
+fn h3_purged_since_recorded_propagates_delayed_offline_purge_and_resists_fast_clock() {
+    let db = Database::open_in_memory().expect("db");
+    let conn = db.conn().expect("conn");
+
+    // 1. Peer C already pulled up to T2 (an earlier edit by Peer B).
+    let t1_offline_purge = "2026-06-01T10:00:00Z";
+    let t2_peer_c_cursor = "2026-06-02T12:00:00Z";
+
+    // 2. Peer A comes online later (wall clock = now > T2) and pushes its
+    //    delayed offline purge (logical purged_at = T1 < T2).
+    let delayed_id = Uuid::new_v4();
+    ContentSyncRepo::apply_purged_refs(
+        &conn,
+        &[PurgedRef {
+            id: delayed_id.to_string(),
+            purged_at: t1_offline_purge.to_string(),
+        }],
+    )
+    .expect("apply delayed offline purge");
+
+    // Logical `purged_since` misses it because T1 < T2.
+    let by_logical = ContentSyncRepo::purged_since(&conn, Some(t2_peer_c_cursor)).unwrap();
+    assert!(
+        by_logical.is_empty(),
+        "logical purged_at (T1) is older than T2"
+    );
+
+    // Arrival-watermark `purged_since_recorded` delivers it because
+    // `recorded_at` was stamped with local/server Utc::now() > T2, while
+    // preserving the original logical `purged_at = T1` on the wire!
+    let (by_recorded, watermark) =
+        ContentSyncRepo::purged_since_recorded(&conn, Some(t2_peer_c_cursor)).unwrap();
+    assert_eq!(by_recorded.len(), 1);
+    assert_eq!(by_recorded[0].id, delayed_id.to_string());
+    assert_eq!(by_recorded[0].purged_at, t1_offline_purge);
+    let wm1 = watermark.expect("watermark returned");
+
+    // 3. Fast-clock peer sends a PurgedRef dated 10 years in the future.
+    let fast_clock_id = Uuid::new_v4();
+    let future_ts = "2036-06-01T00:00:00Z";
+    ContentSyncRepo::apply_purged_refs(
+        &conn,
+        &[PurgedRef {
+            id: fast_clock_id.to_string(),
+            purged_at: future_ts.to_string(),
+        }],
+    )
+    .expect("apply fast-clock purge");
+
+    // Advancing a push cursor to `wm2` (the local recorded_at watermark) does
+    // NOT jump into 2036, so a subsequent local purge still appears strictly
+    // after `wm2`!
+    let (after_fast, wm2) = ContentSyncRepo::purged_since_recorded(&conn, Some(&wm1)).unwrap();
+    assert_eq!(after_fast.len(), 1);
+    assert_eq!(after_fast[0].id, fast_clock_id.to_string());
+    let wm2 = wm2.expect("wm2 returned");
+    assert!(
+        wm2.as_str() < "2036-01-01T00:00:00Z",
+        "recorded_at watermark must track local wall clock, not fast-clock peer's 2036 purged_at: {wm2}"
+    );
+
+    // Ensure strict timestamp advance for the next local purge.
+    std::thread::sleep(std::time::Duration::from_millis(5));
+    let local_rec = seed_rich_recording(&conn, "LocalAfterFastClock");
+    RecordingsRepo::soft_delete(&conn, &local_rec.id).unwrap();
+    let (snap, _) = RecordingsRepo::list_soft_deleted_snapshot(&conn).unwrap();
+    RecordingsRepo::purge_soft_deleted_snapshot_with_ledger(&conn, &snap).unwrap();
+
+    let (after_local, _) = ContentSyncRepo::purged_since_recorded(&conn, Some(&wm2)).unwrap();
+    assert_eq!(
+        after_local.len(),
+        1,
+        "local purge after fast-clock peer ref must NOT be starved"
+    );
+    assert_eq!(after_local[0].id, local_rec.id.to_string());
+}
+
+#[test]
+fn h3_merge_incoming_refuses_remote_restore_of_ledgered_tombstone() {
+    let db = Database::open_in_memory().expect("db");
+    let conn = db.conn().expect("conn");
+
+    // Server has a live recording X created at T0.
+    let rec = seed_rich_recording(&conn, "LedgeredTombstone");
+    conn.execute(
+        "UPDATE recordings SET updated_at = '2026-06-01T00:00:00Z' WHERE id = ?1",
+        [rec.id.to_string()],
+    )
+    .unwrap();
+
+    // Peer A purged X at T1 and pushed PurgedRef(X, T1) to Server.
+    // Server tombstones X (for local undo window) AND writes X to `purged_recordings`.
+    ContentSyncRepo::apply_purged_refs(
+        &conn,
+        &[PurgedRef {
+            id: rec.id.to_string(),
+            purged_at: "2026-06-02T00:00:00Z".to_string(),
+        }],
+    )
+    .expect("apply_purged_refs");
+
+    // Peer C (offline across the purge) edits X at T3 > T1 and pushes a live copy.
+    let mut fields = HashMap::new();
+    fields.insert(
+        "soap_note".to_string(),
+        SyncFieldValue {
+            value: serde_json::json!("Stale offline edit"),
+            updated_at: "2026-06-05T00:00:00Z".to_string(),
+            origin_device: Some("peer-c".to_string()),
+        },
+    );
+    let stale_edit = SyncRecording {
+        id: rec.id.to_string(),
+        filename: rec.filename.clone(),
+        created_at: "2026-05-01T00:00:00Z".to_string(),
+        updated_at: "2026-06-05T00:00:00Z".to_string(),
+        deleted_at: None,
+        patient_name: rec.patient_name.clone(),
+        duration_seconds: rec.duration_seconds,
+        file_size_bytes: None,
+        stt_provider: None,
+        ai_provider: None,
+        fields,
+        audio: None,
+    };
+
+    let merge = ContentSyncRepo::merge_incoming(&conn, &[stale_edit]).expect("merge");
+    assert!(
+        merge.changed_recording_ids.is_empty(),
+        "H3: stale peer edit must NOT resurrect a ledgered tombstone via sync_restore"
+    );
+    let deleted_at: Option<String> = conn
+        .query_row(
+            "SELECT deleted_at FROM recordings WHERE id = ?1",
+            [rec.id.to_string()],
+            |r| r.get(0),
+        )
+        .unwrap();
+    assert!(
+        deleted_at.is_some(),
+        "row must remain tombstoned after refused remote restore"
+    );
+}
+
+#[test]
+fn local_restore_reconciles_purged_recordings_ledger_so_active_row_never_coexists() {
+    let db = Database::open_in_memory().expect("db");
+    let conn = db.conn().expect("conn");
+
+    let rec = seed_rich_recording(&conn, "LocalUndoPeerPurge");
+    conn.execute(
+        "UPDATE recordings SET updated_at = '2026-06-01T00:00:00Z' WHERE id = ?1",
+        [rec.id.to_string()],
+    )
+    .unwrap();
+
+    // Peer purge tombstones the row locally and adds it to `purged_recordings`.
+    ContentSyncRepo::apply_purged_refs(
+        &conn,
+        &[PurgedRef {
+            id: rec.id.to_string(),
+            purged_at: "2026-06-02T00:00:00Z".to_string(),
+        }],
+    )
+    .expect("apply_purged_refs");
+
+    let ledger_before: i64 = conn
+        .query_row(
+            "SELECT COUNT(*) FROM purged_recordings WHERE id = ?1",
+            [rec.id.to_string()],
+            |r| r.get(0),
+        )
+        .unwrap();
+    assert_eq!(ledger_before, 1);
+
+    // Explicit local clinician Restore removes the conflicting local ledger entry.
+    RecordingsRepo::restore(&conn, &rec.id).expect("local restore");
+
+    let deleted_at: Option<String> = conn
+        .query_row(
+            "SELECT deleted_at FROM recordings WHERE id = ?1",
+            [rec.id.to_string()],
+            |r| r.get(0),
+        )
+        .unwrap();
+    assert!(deleted_at.is_none(), "recording is active");
+    let ledger_after: i64 = conn
+        .query_row(
+            "SELECT COUNT(*) FROM purged_recordings WHERE id = ?1",
+            [rec.id.to_string()],
+            |r| r.get(0),
+        )
+        .unwrap();
+    assert_eq!(
+        ledger_after, 0,
+        "#6.10: active recording must never coexist with a local purged_recordings entry"
+    );
+}
+
+// -------------------------------------------------------------------------
+// M4, L4a, L4b, L5a: remaining_protected, shared-owner outbox no-op,
+//                    PreparedCleanupProof(Unbound) evidence retention,
+//                    and canonical alias_owned_paths exclusion
+// -------------------------------------------------------------------------
+
+#[test]
+fn m4_snapshot_purge_reports_remaining_protected_including_preexisting_encrypting_rows() {
+    let db = Database::open_in_memory().expect("db");
+    let conn = db.conn().expect("conn");
+
+    let eligible = seed_rich_recording(&conn, "M4Eligible");
+    let already_enc = seed_rich_recording(&conn, "M4AlreadyEnc");
+    let raced_enc = seed_rich_recording(&conn, "M4RacedEnc");
+
+    conn.execute(
+        "UPDATE recordings SET encryption_pending = 1 WHERE id = ?1",
+        [already_enc.id.to_string()],
+    )
+    .unwrap();
+    RecordingsRepo::soft_delete(&conn, &eligible.id).unwrap();
+    RecordingsRepo::soft_delete(&conn, &already_enc.id).unwrap();
+    RecordingsRepo::soft_delete(&conn, &raced_enc.id).unwrap();
+
+    let (snapshot, preview_protected) =
+        RecordingsRepo::list_soft_deleted_snapshot(&conn).expect("preview");
+    assert_eq!(preview_protected, 1, "already_enc omitted from snapshot");
+    assert_eq!(snapshot.len(), 2, "eligible + raced_enc in snapshot");
+
+    // Flip `raced_enc` into encryption_pending = 1 after preview (preserving
+    // external-content FTS consistency around the raw test UPDATE).
+    conn.execute(
+        "INSERT INTO recordings_fts(rowid, id, filename, transcript, soap_note, referral, letter, patient_name)
+         SELECT rowid, id, filename, transcript, soap_note, referral, letter, patient_name
+         FROM recordings WHERE id = ?1",
+        [raced_enc.id.to_string()],
+    )
+    .unwrap();
+    conn.execute(
+        "UPDATE recordings SET encryption_pending = 1 WHERE id = ?1",
+        [raced_enc.id.to_string()],
+    )
+    .unwrap();
+    conn.execute(
+        "INSERT INTO recordings_fts(recordings_fts, rowid, id, filename, transcript, soap_note, referral, letter, patient_name)
+         SELECT 'delete', rowid, id, filename, transcript, soap_note, referral, letter, patient_name
+         FROM recordings WHERE id = ?1",
+        [raced_enc.id.to_string()],
+    )
+    .unwrap();
+
+    let outcome = RecordingsRepo::purge_soft_deleted_snapshot_with_ledger(&conn, &snapshot)
+        .expect("snapshot purge");
+    assert_eq!(outcome.purged.len(), 1);
+    assert_eq!(outcome.purged[0].0, eligible.id);
+    assert_eq!(outcome.protected, vec![raced_enc.id]);
+    assert_eq!(
+        outcome.remaining_protected, 2,
+        "M4: remaining_protected must include both pre-existing and raced encrypting rows"
+    );
+}
+
+#[test]
+fn l4_shared_owner_and_l5a_alias_exclusion_do_not_touch_corrupt_or_empty_queue() {
+    use std::collections::HashSet;
+
+    let db = Database::open_in_memory().expect("db");
+    let conn = db.conn().expect("conn");
+
+    // Seed a corrupt queue to verify shared-owner / alias-excluded purges
+    // requiring zero file cleanup do NOT read or rewrite `sync_state`.
+    conn.execute(
+        "INSERT OR REPLACE INTO sync_state (key, value) VALUES ('pending_file_removals', '{corrupt')",
+        [],
+    )
+    .unwrap();
+
+    let shared_path = PathBuf::from("/audio/shared_l4a.wav");
+    let mut doomed_exact = Recording::new("doomed_exact.wav", shared_path.clone());
+    doomed_exact.created_at = Utc::now() - Duration::days(60);
+    let mut survivor_exact = Recording::new("survivor_exact.wav", shared_path);
+    survivor_exact.created_at = Utc::now() - Duration::days(60);
+    RecordingsRepo::insert(&conn, &doomed_exact).unwrap();
+    RecordingsRepo::insert(&conn, &survivor_exact).unwrap();
+
+    let alias_path = "/tmp/alias_l5a.wav";
+    let mut doomed_alias = Recording::new("doomed_alias.wav", PathBuf::from(alias_path));
+    doomed_alias.created_at = Utc::now() - Duration::days(60);
+    RecordingsRepo::insert(&conn, &doomed_alias).unwrap();
+
+    RecordingsRepo::soft_delete(&conn, &doomed_exact.id).unwrap();
+    RecordingsRepo::soft_delete(&conn, &doomed_alias.id).unwrap();
+    let (snapshot, _) = RecordingsRepo::list_soft_deleted_snapshot(&conn).unwrap();
+
+    let mut alias_owned = HashSet::new();
+    alias_owned.insert(alias_path.to_string());
+
+    let outcome = RecordingsRepo::purge_soft_deleted_snapshot_with_ledger_qualified_excluding(
+        &conn,
+        &snapshot,
+        &[],
+        &alias_owned,
+    )
+    .expect("purge with zero files needing cleanup must not touch sync_state");
+    assert_eq!(outcome.purged.len(), 2);
+    assert!(outcome.cleanup_enqueued.is_empty());
+
+    // Raw queue bytes untouched.
+    let raw: String = conn
+        .query_row(
+            "SELECT value FROM sync_state WHERE key = 'pending_file_removals'",
+            [],
+            |r| r.get(0),
+        )
+        .unwrap();
+    assert_eq!(raw, "{corrupt");
+}
+
+#[test]
+fn l4b_unbound_prepared_proof_retains_finalized_authorized_evidence() {
+    use medical_db::cleanup_intent::{CleanupTarget, CryptoKind, PreparedCleanupProof};
+
+    let db = Database::open_in_memory().expect("db");
+    let conn = db.conn().expect("conn");
+
+    let audio_path = "/audio/l4b_finalized.enc";
+    let mut rec = Recording::new("l4b_finalized.enc", PathBuf::from(audio_path));
+    rec.created_at = Utc::now() - Duration::days(60);
+    RecordingsRepo::insert(&conn, &rec).unwrap();
+
+    let sha = "e".repeat(64);
+    let generation = "gen-l4b-1";
+    conn.execute(
+        "INSERT INTO audio_artifact_state
+            (recording_id, obligation, placement, lifecycle, generation,
+             evidence_category, ciphertext_sha256, ciphertext_len)
+         VALUES (?1, 'REQUIRED', 'REQUIRED_HERE', 'FINALIZED', ?2,
+                 'local_capture', ?3, 4096)",
+        params![rec.id.to_string(), generation, sha],
+    )
+    .unwrap();
+
+    RecordingsRepo::soft_delete(&conn, &rec.id).unwrap();
+    let (snapshot, _) = RecordingsRepo::list_soft_deleted_snapshot(&conn).unwrap();
+
+    let unbound_proof = PreparedCleanupProof {
+        recording_id: rec.id,
+        path: audio_path.to_string(),
+        generation: Some(generation.to_string()),
+        target: CleanupTarget::Unbound,
+    };
+
+    let outcome = RecordingsRepo::purge_soft_deleted_snapshot_with_ledger_qualified(
+        &conn,
+        &snapshot,
+        &[unbound_proof],
+    )
+    .expect("purge succeeds");
+    assert_eq!(outcome.cleanup_enqueued.len(), 1);
+    let ev = outcome.cleanup_enqueued[0]
+        .authorized_evidence
+        .as_ref()
+        .expect("L4b: PreparedCleanupProof(Unbound) must preserve FINALIZED authorized_evidence");
+    assert_eq!(ev.content_sha256, sha);
+    assert_eq!(ev.content_len, 4096);
+    assert_eq!(ev.crypto_kind, CryptoKind::FinalizedAead);
 }
