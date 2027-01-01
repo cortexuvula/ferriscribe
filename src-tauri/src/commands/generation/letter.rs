@@ -120,6 +120,10 @@ pub(crate) async fn generate_letter_inner(
     } else {
         None
     };
+    let specialty_prompt_digest = super::freshness::specialty_prompt_digest(
+        specialty_body.as_deref(),
+        settings.custom_letter_prompt.as_deref(),
+    );
 
     // ── Stage17 E2: capture pre-inference identity snapshot ────────
     // Letter generation only reads `soap_note` (never `transcript`), so only
@@ -241,6 +245,7 @@ pub(crate) async fn generate_letter_inner(
         normalized_letter_type.as_deref(),
         &audience_digest,
         &config,
+        specialty_prompt_digest.as_deref(),
     );
     let output_digest = super::freshness::digest_str(text.trim());
     let bound_metadata_json = serde_json::to_string(&serde_json::json!({

@@ -174,6 +174,10 @@ pub(crate) async fn generate_peer_discussion_inner(
         _ = cancel.cancelled() => return Err(AppError::Cancelled),
         res = resolve_specialty_prompt(state, &config, PackDocType::PeerDiscussion) => res?,
     };
+    let specialty_prompt_digest = super::freshness::specialty_prompt_digest(
+        specialty_prompt.as_deref(),
+        settings.custom_peer_discussion_prompt.as_deref(),
+    );
 
     let prompt_config = PeerDiscussionPromptConfig {
         physician_name: physician_name.to_string(),
@@ -256,6 +260,7 @@ pub(crate) async fn generate_peer_discussion_inner(
         specialty,
         reason,
         &config,
+        specialty_prompt_digest.as_deref(),
     );
     let output_digest = super::freshness::digest_str(discussion_text.trim());
     let bound_metadata_json = serde_json::to_string(&serde_json::json!({

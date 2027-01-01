@@ -132,4 +132,41 @@ describe('StepLanguage', () => {
     expect(alert.textContent).toContain('save failed');
     expect(onNext).not.toHaveBeenCalled();
   });
+
+  it('refreshes specialty packs on window focus with race fencing', async () => {
+    render(StepLanguage, { props: { onNext: vi.fn(), onBack: vi.fn(), onSkip: vi.fn() } });
+    const specSelect = screen.getByLabelText(/Clinical specialty pack/i) as HTMLSelectElement;
+    await waitFor(() => expect(specSelect.disabled).toBe(false));
+    expect(Array.from(specSelect.options).map((o) => o.value)).toEqual(['', 'cardiology']);
+
+    mockListSpecialtyPacks.mockResolvedValueOnce([
+      {
+        id: 'cardiology',
+        name: 'Cardiology',
+        version: '1.0.0',
+        description: 'Cardiovascular SOAP prompts.',
+        icon: '❤️',
+        source: 'bundled',
+        provided_prompts: ['soap'],
+      },
+      {
+        id: 'custom-derm',
+        name: 'Custom Derm',
+        version: '1.0.0',
+        description: 'User dermatology pack.',
+        icon: null,
+        source: 'user',
+        provided_prompts: ['soap'],
+      },
+    ]);
+    window.dispatchEvent(new Event('focus'));
+
+    await waitFor(() =>
+      expect(Array.from(specSelect.options).map((o) => o.value)).toEqual([
+        '',
+        'cardiology',
+        'custom-derm',
+      ]),
+    );
+  });
 });

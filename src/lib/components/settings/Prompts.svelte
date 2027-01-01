@@ -87,24 +87,65 @@
   // ---- Specialty packs ----
   let packs = $state<SpecialtyPackInfo[]>([]);
   let packsLoadError = $state<string | null>(null);
+  let packsLoaded = $state(false);
+  let packsRefreshing = $state(false);
+  let packsLoadGen = 0;
+  let manualRefreshGen = 0;
+  let destroyed = false;
 
-  async function loadPacks() {
+  async function loadPacks(options: { refreshPrompt?: boolean; manual?: boolean } = {}) {
+    const seq = ++packsLoadGen;
+    if (options.manual) {
+      manualRefreshGen = seq;
+      packsRefreshing = true;
+    }
     try {
-      packs = await listSpecialtyPacks();
+      const next = await listSpecialtyPacks();
+      if (destroyed || seq !== packsLoadGen) return;
+      packs = next;
       packsLoadError = null;
+      packsLoaded = true;
+      if (options.refreshPrompt) {
+        void refreshActivePackPrompt();
+      }
     } catch (e) {
+      if (destroyed || seq !== packsLoadGen) return;
       console.error('Failed to list specialty packs:', sanitizedErr(e));
       packsLoadError = formatError(e);
+      packsLoaded = true;
+    } finally {
+      if (!destroyed && (seq === manualRefreshGen || seq === packsLoadGen)) {
+        packsRefreshing = false;
+      }
     }
   }
+
+  function handleRefreshPacks() {
+    void loadPacks({ refreshPrompt: true, manual: true });
+  }
+
+  /** The specialty value persisted in SQLite (`settings.committedState`),
+   *  falling back to `settings.state` when `committedState` is unavailable
+   *  (pre-load or mocked store). Fetching `getSpecialtyPackPrompt` keys on
+   *  this rather than the optimistic `settings.state.specialty`, because
+   *  `settings.updateField('specialty', ...)` mutates `state` synchronously
+   *  before `save_settings` commits to SQLite. */
+  const committedSpecialty = $derived(
+    settings.committedState ? settings.committedState.specialty : settings.state?.specialty,
+  );
 
   /** The pack serving the currently selected specialty (user packs already
    *  override bundled same-id packs on the backend). */
   const selectedPack = $derived(activePack(packs, settings.state?.specialty));
 
+  /** The pack serving the backend-committed specialty — matches what
+   *  `getSpecialtyPackPrompt` will resolve from SQLite. */
+  const committedPack = $derived(activePack(packs, committedSpecialty));
+
   /** True when the stored specialty id no longer resolves to a usable pack
    *  (uninstalled or broken since it was saved). */
   const specialtyMissing = $derived.by(() => {
+    if (!packsLoaded) return false;
     const id = settings.state?.specialty?.trim();
     if (!id) return false;
     return !packs.some((p) => p.id === id && !p.error);
@@ -148,6 +189,9 @@
     } catch (e) {
       console.error('Failed to save specialty:', sanitizedErr(e));
       toasts.error(`Could not save the specialty: ${formatError(e)}`);
+      // A pack may have been deleted or broken on disk right before the user
+      // selected it — re-scan immediately so the picker reflects disk state.
+      void loadPacks({ refreshPrompt: true });
     }
   }
 
@@ -175,6 +219,9 @@
   }
 
   onDestroy(() => {
+    destroyed = true;
+    packsLoadGen++;
+    promptLoadGen++;
     if (promptStatusTimer) clearTimeout(promptStatusTimer);
   });
 
@@ -194,24 +241,24 @@
       // editorReloadKey ONLY. settings.updateField replaces settings.state
       // wholesale, so a tracked read here re-ran the effect on EVERY
       // settings save — discarding in-progress prompt edits from any other
-      // pane. selectedPack likewise (its identity changes when the pack
+      // pane. committedPack likewise (its identity changes when the pack
       // list reloads).
       const customValue = untrack(
         () => settings.state?.[info.configField],
       ) as string | null | undefined;
       if (customValue && customValue.length > 0) {
-        if (gen !== promptLoadGen) return; // user switched while loading
+        if (destroyed || gen !== promptLoadGen) return; // user switched while loading
         promptEditorText = customValue;
         promptIsCustom = true;
         return;
       }
       promptIsCustom = false;
-      // The selected pack serves this doc type → show the assembled pack
+      // The committed pack serves this doc type → show the assembled pack
       // prompt (body + safety block), exactly what generation sends before
       // placeholder substitution — not the built-in default.
-      if (untrack(() => packProvides(selectedPack, docType))) {
+      if (untrack(() => packProvides(committedPack, docType))) {
         const assembled = await getSpecialtyPackPrompt(docType);
-        if (gen !== promptLoadGen) return; // stale load — user moved on
+        if (destroyed || gen !== promptLoadGen) return; // stale load — user moved on
         if (assembled != null) {
           promptEditorText = assembled;
           return;
@@ -220,10 +267,10 @@
         // broke mid-session) → fall through to the built-in default.
       }
       const defaultText = await getDefaultPrompt(docType);
-      if (gen !== promptLoadGen) return; // stale load — user moved on
+      if (destroyed || gen !== promptLoadGen) return; // stale load — user moved on
       promptEditorText = defaultText;
     } catch (e) {
-      if (gen !== promptLoadGen) return;
+      if (destroyed || gen !== promptLoadGen) return;
       console.error('Failed to load prompt editor:', sanitizedErr(e));
       promptEditorText = '';
       promptIsCustom = false;
@@ -232,7 +279,52 @@
       // silently blank editor would look like data loss.
       toasts.error(`Could not load the prompt: ${formatError(e)}`);
     } finally {
-      if (gen === promptLoadGen) promptLoading = false;
+      if (!destroyed && gen === promptLoadGen) promptLoading = false;
+    }
+  }
+
+  /** Re-fetch the active pack's prompt body from disk after a pack refresh
+   *  when the pack identity/source didn't change (e.g. the user edited a
+   *  custom pack's `soap_prompt.md` on disk without touching `manifest.json`).
+   *  Runs in place without flashing "Loading…" and never clobbers unsaved
+   *  drafts or active custom prompt overrides. */
+  async function refreshActivePackPrompt() {
+    if (destroyed || untrack(() => promptDirty)) return;
+    const doc = untrack(() => activePromptKey);
+    const info = PROMPT_TYPES.find((p) => p.key === doc)!;
+    const customValue = untrack(
+      () => settings.state?.[info.configField],
+    ) as string | null | undefined;
+    if (customValue && customValue.length > 0) return;
+
+    // If editorReloadKey already changed (pack added/removed/broken/source
+    // flipped), the reactive $effect below will run loadPromptEditor(doc).
+    if (untrack(() => editorReloadKey) !== loadedSourceKey) return;
+
+    const pack = untrack(() => committedPack);
+    if (!packProvides(pack, doc)) return;
+
+    const gen = ++promptLoadGen;
+    try {
+      const assembled = await getSpecialtyPackPrompt(doc);
+      if (destroyed || gen !== promptLoadGen || untrack(() => promptDirty)) return;
+      if (assembled != null) {
+        promptEditorText = assembled;
+        promptIsCustom = false;
+        return;
+      }
+      const defaultText = await getDefaultPrompt(doc);
+      if (destroyed || gen !== promptLoadGen || untrack(() => promptDirty)) return;
+      promptEditorText = defaultText;
+      promptIsCustom = false;
+    } catch (e) {
+      if (destroyed || gen !== promptLoadGen || untrack(() => promptDirty)) return;
+      console.error('Failed to refresh prompt editor:', sanitizedErr(e));
+      promptEditorText = '';
+      promptIsCustom = false;
+      toasts.error(`Could not load the prompt: ${formatError(e)}`);
+    } finally {
+      if (!destroyed && gen === promptLoadGen) promptLoading = false;
     }
   }
 
@@ -340,18 +432,37 @@
   }
 
   $effect(() => {
-    loadPacks();
+    void loadPacks();
+
+    const handleFocus = () => {
+      if (document.visibilityState !== 'hidden') {
+        void loadPacks({ refreshPrompt: true });
+      }
+    };
+    const handleVisibilityChange = () => {
+      if (document.visibilityState === 'visible') {
+        void loadPacks({ refreshPrompt: true });
+      }
+    };
+
+    window.addEventListener('focus', handleFocus);
+    document.addEventListener('visibilitychange', handleVisibilityChange);
+    return () => {
+      window.removeEventListener('focus', handleFocus);
+      document.removeEventListener('visibilitychange', handleVisibilityChange);
+    };
   });
 
   /** Everything besides the selected doc type that decides which TEXT the
-   *  editor shows: whether the selected pack serves this doc type, and
-   *  which pack it is. A primitive string, so a wholesale settings.state
-   *  replacement with unchanged values (every settings.updateField) yields
-   *  an equal key and does NOT retrigger the reload effect below — only a
-   *  real change (specialty switched, pack list finished loading) does. */
+   *  editor shows: whether the committed pack serves this doc type, which
+   *  pack it is, and its source (bundled vs user override). A primitive
+   *  string, so a wholesale settings.state replacement with unchanged values
+   *  yields an equal key and does NOT retrigger the reload effect below —
+   *  only a real change (committed specialty switched, pack list arrived,
+   *  user override added/removed) does. */
   const editorReloadKey = $derived.by(() => {
-    const pack = activePack(packs, settings.state?.specialty);
-    return `${packProvides(pack, activePromptKey) ? 'pack' : 'default'}:${pack?.id ?? ''}`;
+    const pack = committedPack;
+    return `${packProvides(pack, activePromptKey) ? 'pack' : 'default'}:${pack?.id ?? ''}:${pack?.source ?? ''}`;
   });
 
   // The doc the editor last loaded content for, and the source key it
@@ -386,8 +497,21 @@
   </p>
 
   <div class="specialty-section">
-    <label for="specialty-select" class="form-label">Specialty</label>
-    <p class="section-description">Choose the local prompt pack used for your documents.</p>
+    <div class="specialty-header">
+      <div class="specialty-header-copy">
+        <label for="specialty-select" class="form-label">Specialty</label>
+        <p class="section-description">Choose the local prompt pack used for your documents.</p>
+      </div>
+      <button
+        type="button"
+        class="btn specialty-refresh-btn"
+        onclick={handleRefreshPacks}
+        disabled={packsRefreshing}
+        title="Re-scan local specialty packs from disk"
+      >
+        {packsRefreshing ? 'Refreshing…' : 'Refresh'}
+      </button>
+    </div>
 
     <select
       id="specialty-select"
@@ -435,7 +559,7 @@
       {/if}
     {/if}
 
-    {#each packs.filter((pk) => pk.error) as broken (broken.name)}
+    {#each packs.filter((pk) => pk.error) as broken, i (`${broken.name}\0${broken.id}\0${broken.error}\0${i}`)}
       <p class="specialty-warning">
         Pack folder “{broken.name}” could not be loaded: {broken.error}
       </p>
@@ -570,6 +694,28 @@
     display: flex;
     flex-direction: column;
     gap: 0.5rem;
+  }
+
+  .specialty-header {
+    display: flex;
+    align-items: flex-start;
+    justify-content: space-between;
+    gap: 0.75rem;
+  }
+
+  .specialty-header-copy {
+    display: flex;
+    flex-direction: column;
+    gap: 0.25rem;
+    min-width: 0;
+  }
+
+  .specialty-header-copy .section-description {
+    margin: 0;
+  }
+
+  .specialty-refresh-btn {
+    flex-shrink: 0;
   }
 
   .specialty-select {

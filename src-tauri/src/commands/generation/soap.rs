@@ -340,6 +340,10 @@ async fn generate_soap_after_started(
         _ = cancel.cancelled() => return Err(AppError::Cancelled),
         res = resolve_specialty_prompt(state, config, PackDocType::Soap) => res?,
     };
+    let specialty_prompt_digest = super::freshness::specialty_prompt_digest(
+        specialty_prompt.as_deref(),
+        settings.custom_soap_prompt.as_deref(),
+    );
 
     let prompt_config = SoapPromptConfig {
         template: soap_template,
@@ -477,6 +481,7 @@ async fn generate_soap_after_started(
         template,
         context,
         patient_context,
+        specialty_prompt_digest.as_deref(),
     );
     let output_digest = super::freshness::digest_str(soap_text.trim());
     let bound_metadata_json = serde_json::to_string(&serde_json::json!({

@@ -17,7 +17,7 @@ use crate::state::AppState;
 use super::generation::MAX_CONTEXT_CHARS;
 
 /// The app-data directory holding user-installed packs.
-fn user_packs_dir(data_dir: &std::path::Path) -> std::path::PathBuf {
+pub(crate) fn user_packs_dir(data_dir: &std::path::Path) -> std::path::PathBuf {
     data_dir.join("specialties")
 }
 
@@ -311,5 +311,104 @@ mod tests {
             "expected InvalidInput, got: {err}"
         );
         assert!(err.to_string().contains("nonsense"));
+    }
+
+    /// Disk mutations to user packs (add, edit prompt body, break, fix, remove)
+    /// must be reflected immediately on the very next call — no stale cache.
+    #[tokio::test]
+    async fn live_disk_changes_to_user_packs_are_recognized_immediately() {
+        use crate::commands::generation::test_helpers::build_test_state_with_recording;
+
+        let mut config = AppConfig::default();
+        config.specialty = Some("my-live-pack".into());
+        let (state, _recording_id) = build_test_state_with_recording(config, "transcript").await;
+        let user_dir = user_packs_dir(&state.data_dir);
+
+        // 1. Before pack exists on disk: not listed, validation rejects, display returns None.
+        assert!(
+            !list_packs(Some(&user_dir))
+                .iter()
+                .any(|p| p.id == "my-live-pack")
+        );
+        assert!(
+            get_specialty_pack_prompt_inner(&state, "soap")
+                .await
+                .expect("missing pack resolves to None")
+                .is_none()
+        );
+
+        // 2. Add user pack on disk → immediately listed, validates, and resolves body v1.
+        write_pack(&user_dir, "my-live-pack");
+        assert!(
+            list_packs(Some(&user_dir))
+                .iter()
+                .any(|p| p.id == "my-live-pack" && p.error.is_none())
+        );
+        let mut sel = AppConfig::default();
+        sel.specialty = Some("my-live-pack".into());
+        validate_specialty_selection(None, &sel, &state.data_dir)
+            .expect("newly added pack must validate immediately");
+        let v1 = get_specialty_pack_prompt_inner(&state, "soap")
+            .await
+            .expect("resolve v1")
+            .expect("pack provides soap");
+        assert!(v1.starts_with("my-live-pack body"));
+
+        // 3. Edit prompt file on disk → immediately resolves body v2.
+        std::fs::write(
+            user_dir.join("my-live-pack").join("soap_prompt.md"),
+            "updated body v2",
+        )
+        .expect("write v2");
+        let v2 = get_specialty_pack_prompt_inner(&state, "soap")
+            .await
+            .expect("resolve v2")
+            .expect("pack provides soap");
+        assert!(v2.starts_with("updated body v2"));
+
+        // 4. Break manifest on disk → immediately surfaces error and resolves None.
+        std::fs::write(
+            user_dir.join("my-live-pack").join("manifest.json"),
+            "{ invalid",
+        )
+        .expect("break manifest");
+        assert!(
+            list_packs(Some(&user_dir))
+                .iter()
+                .any(|p| p.name == "my-live-pack" && p.error.is_some())
+        );
+        assert!(
+            get_specialty_pack_prompt_inner(&state, "soap")
+                .await
+                .expect("broken pack resolves to None")
+                .is_none()
+        );
+
+        // 5. Fix manifest on disk → error clears and body v2 resolves again.
+        write_pack(&user_dir, "my-live-pack");
+        assert!(
+            list_packs(Some(&user_dir))
+                .iter()
+                .any(|p| p.id == "my-live-pack" && p.error.is_none())
+        );
+        assert!(
+            !list_packs(Some(&user_dir))
+                .iter()
+                .any(|p| p.name == "my-live-pack" && p.error.is_some())
+        );
+
+        // 6. Remove pack from disk → immediately disappears and resolves None.
+        std::fs::remove_dir_all(user_dir.join("my-live-pack")).expect("remove pack");
+        assert!(
+            !list_packs(Some(&user_dir))
+                .iter()
+                .any(|p| p.id == "my-live-pack")
+        );
+        assert!(
+            get_specialty_pack_prompt_inner(&state, "soap")
+                .await
+                .expect("removed pack resolves to None")
+                .is_none()
+        );
     }
 }

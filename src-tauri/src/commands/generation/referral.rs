@@ -103,6 +103,10 @@ pub(crate) async fn generate_referral_inner(
         _ = cancel.cancelled() => return Err(AppError::Cancelled),
         res = resolve_specialty_prompt(state, &config, PackDocType::Referral) => res?,
     };
+    let specialty_prompt_digest = super::freshness::specialty_prompt_digest(
+        specialty_body.as_deref(),
+        settings.custom_referral_prompt.as_deref(),
+    );
 
     // ── Stage17 E2: capture pre-inference identity snapshot ────────
     // Referral generation only reads `soap_note` (never `transcript`).
@@ -171,6 +175,7 @@ pub(crate) async fn generate_referral_inner(
         recipient_type,
         urgency,
         &config,
+        specialty_prompt_digest.as_deref(),
     );
     let output_digest = super::freshness::digest_str(text.trim());
     let bound_metadata_json = serde_json::to_string(&serde_json::json!({

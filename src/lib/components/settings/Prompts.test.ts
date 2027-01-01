@@ -349,3 +349,289 @@ describe('Prompts editor prompt source', () => {
     }
   });
 });
+
+const CUSTOM_ONCOLOGY: SpecialtyPackInfo = {
+  id: 'custom-oncology',
+  name: 'Oncology Custom',
+  version: '1.0.0',
+  description: 'User oncology pack',
+  icon: null,
+  source: 'user',
+  provided_prompts: ['soap'],
+};
+
+const CUSTOM_ONCOLOGY_V2: SpecialtyPackInfo = {
+  ...CUSTOM_ONCOLOGY,
+  version: '2.0.0',
+  description: 'Updated user oncology pack',
+  provided_prompts: ['soap', 'referral'],
+};
+
+const BROKEN_CUSTOM_PACK: SpecialtyPackInfo = {
+  id: '',
+  name: 'custom-oncology',
+  version: '',
+  description: '',
+  icon: null,
+  source: 'user',
+  provided_prompts: [],
+  error: 'custom-oncology: manifest.json is not valid JSON',
+};
+
+describe('Prompts specialty pack live refresh', () => {
+  beforeEach(() => {
+    vi.clearAllMocks();
+    resetState();
+    mockListPacks.mockResolvedValue([]);
+    mockGetPackPrompt.mockResolvedValue(null);
+  });
+  afterEach(() => {
+    vi.restoreAllMocks();
+    cleanup();
+  });
+
+  it('discovers newly added custom packs when the window regains focus', async () => {
+    mockListPacks.mockResolvedValueOnce([PSYCHIATRY]);
+    render(Prompts);
+
+    const select = screen.getByLabelText('Specialty') as HTMLSelectElement;
+    await waitFor(() =>
+      expect(Array.from(select.options).map((o) => o.value)).toEqual(['', 'psychiatry']),
+    );
+
+    mockListPacks.mockResolvedValueOnce([PSYCHIATRY, CUSTOM_ONCOLOGY]);
+    window.dispatchEvent(new Event('focus'));
+
+    await waitFor(() =>
+      expect(Array.from(select.options).map((o) => o.value)).toEqual([
+        '',
+        'psychiatry',
+        'custom-oncology',
+      ]),
+    );
+    expect(screen.getByText(/Oncology Custom — v1\.0\.0 \(user\)/)).toBeTruthy();
+  });
+
+  it('refreshes when document becomes visible (ignoring hidden transitions) and clears fixed pack errors', async () => {
+    mockState.specialty = 'custom-oncology';
+    mockListPacks.mockResolvedValueOnce([BROKEN_CUSTOM_PACK]);
+    render(Prompts);
+
+    await waitFor(() =>
+      expect(screen.getByText(/Pack folder “custom-oncology” could not be loaded/)).toBeTruthy(),
+    );
+    expect(screen.getByText(/The selected specialty pack is missing or broken/)).toBeTruthy();
+    await waitFor(() => expect(textarea().value).toBe('DEFAULT PROMPT (soap)'));
+
+    // Transitioning to hidden must NOT re-scan packs.
+    const visSpy = vi.spyOn(document, 'visibilityState', 'get').mockReturnValue('hidden');
+    document.dispatchEvent(new Event('visibilitychange'));
+    expect(mockListPacks).toHaveBeenCalledTimes(1);
+
+    // Fixing the pack on disk and returning to visible clears both warnings
+    // and loads the fixed pack's assembled prompt into the editor.
+    mockListPacks.mockResolvedValueOnce([CUSTOM_ONCOLOGY]);
+    mockGetPackPrompt.mockResolvedValueOnce('ONCOLOGY FIXED BODY\n\n---\n\nSAFETY');
+    visSpy.mockReturnValue('visible');
+    document.dispatchEvent(new Event('visibilitychange'));
+
+    await waitFor(() =>
+      expect(textarea().value).toBe('ONCOLOGY FIXED BODY\n\n---\n\nSAFETY'),
+    );
+    expect(screen.queryByText(/Pack folder “custom-oncology” could not be loaded/)).toBeNull();
+    expect(screen.queryByText(/The selected specialty pack is missing or broken/)).toBeNull();
+    expect(screen.getByText('User oncology pack')).toBeTruthy();
+  });
+
+  it('manual Refresh picks up edited prompt body on disk even when manifest metadata is unchanged, and handles removal', async () => {
+    mockState.specialty = 'custom-oncology';
+    mockListPacks.mockResolvedValueOnce([CUSTOM_ONCOLOGY]);
+    mockGetPackPrompt.mockResolvedValueOnce('ONCOLOGY PROMPT V1\n\n---\n\nSAFETY');
+    render(Prompts);
+
+    await waitFor(() =>
+      expect(textarea().value).toBe('ONCOLOGY PROMPT V1\n\n---\n\nSAFETY'),
+    );
+
+    // Edit soap_prompt.md on disk without changing pack id or provided_prompts.
+    mockListPacks.mockResolvedValueOnce([CUSTOM_ONCOLOGY]);
+    mockGetPackPrompt.mockResolvedValueOnce('ONCOLOGY PROMPT V2\n\n---\n\nSAFETY');
+    await fireEvent.click(screen.getByRole('button', { name: 'Refresh' }));
+
+    await waitFor(() =>
+      expect(textarea().value).toBe('ONCOLOGY PROMPT V2\n\n---\n\nSAFETY'),
+    );
+
+    // Update manifest metadata (version / description / provided_prompts).
+    mockListPacks.mockResolvedValueOnce([CUSTOM_ONCOLOGY_V2]);
+    mockGetPackPrompt.mockResolvedValueOnce('ONCOLOGY PROMPT V3\n\n---\n\nSAFETY');
+    await fireEvent.click(screen.getByRole('button', { name: 'Refresh' }));
+
+    await waitFor(() =>
+      expect(screen.getByText('Updated user oncology pack')).toBeTruthy(),
+    );
+    expect(screen.getByText(/SOAP, Referral/)).toBeTruthy();
+    await waitFor(() =>
+      expect(textarea().value).toBe('ONCOLOGY PROMPT V3\n\n---\n\nSAFETY'),
+    );
+
+    // Remove the pack from disk → missing warning appears and editor falls back to default.
+    mockListPacks.mockResolvedValueOnce([]);
+    await fireEvent.click(screen.getByRole('button', { name: 'Refresh' }));
+
+    await waitFor(() =>
+      expect(screen.getByText(/The selected specialty pack is missing or broken/)).toBeTruthy(),
+    );
+    await waitFor(() => expect(textarea().value).toBe('DEFAULT PROMPT (soap)'));
+  });
+
+  it('reloads when a user pack overrides a bundled pack with the same id (source flip)', async () => {
+    const bundledFm: SpecialtyPackInfo = {
+      id: 'family-medicine',
+      name: 'Family Medicine',
+      version: '1.0.0',
+      description: 'Bundled FM',
+      icon: null,
+      source: 'bundled',
+      provided_prompts: ['soap'],
+    };
+    const userFm: SpecialtyPackInfo = {
+      ...bundledFm,
+      name: 'My Family Medicine',
+      description: 'User override FM',
+      source: 'user',
+    };
+
+    mockState.specialty = 'family-medicine';
+    mockListPacks.mockResolvedValueOnce([bundledFm]);
+    mockGetPackPrompt.mockResolvedValueOnce('BUNDLED FM BODY\n\n---\n\nSAFETY');
+    render(Prompts);
+
+    await waitFor(() => expect(textarea().value).toBe('BUNDLED FM BODY\n\n---\n\nSAFETY'));
+
+    mockListPacks.mockResolvedValueOnce([userFm]);
+    mockGetPackPrompt.mockResolvedValueOnce('USER OVERRIDE FM BODY\n\n---\n\nSAFETY');
+    window.dispatchEvent(new Event('focus'));
+
+    await waitFor(() =>
+      expect(textarea().value).toBe('USER OVERRIDE FM BODY\n\n---\n\nSAFETY'),
+    );
+    expect(screen.getByText('User override FM')).toBeTruthy();
+  });
+
+  it('never clobbers unsaved draft edits during a focus or manual pack refresh', async () => {
+    mockState.specialty = 'custom-oncology';
+    mockListPacks.mockResolvedValueOnce([CUSTOM_ONCOLOGY]);
+    mockGetPackPrompt.mockResolvedValueOnce('ONCOLOGY PROMPT V1\n\n---\n\nSAFETY');
+    render(Prompts);
+
+    await waitFor(() =>
+      expect(textarea().value).toBe('ONCOLOGY PROMPT V1\n\n---\n\nSAFETY'),
+    );
+
+    await fireEvent.input(textarea(), { target: { value: 'MY UNSAVED DRAFT' } });
+
+    mockListPacks.mockResolvedValueOnce([CUSTOM_ONCOLOGY_V2]);
+    mockGetPackPrompt.mockResolvedValueOnce('ONCOLOGY PROMPT V2\n\n---\n\nSAFETY');
+    await fireEvent.click(screen.getByRole('button', { name: 'Refresh' }));
+
+    await waitFor(() =>
+      expect(screen.getByText('Updated user oncology pack')).toBeTruthy(),
+    );
+    expect(textarea().value).toBe('MY UNSAVED DRAFT');
+  });
+
+  it('fences async races so a slow earlier listSpecialtyPacks response or error cannot overwrite a newer refresh', async () => {
+    let resolveSlowMount!: (value: SpecialtyPackInfo[]) => void;
+    mockListPacks.mockImplementationOnce(
+      () => new Promise<SpecialtyPackInfo[]>((resolve) => { resolveSlowMount = resolve; }),
+    );
+    render(Prompts);
+    await waitFor(() => expect(mockListPacks).toHaveBeenCalledTimes(1));
+
+    // Newer manual refresh resolves immediately with CUSTOM_ONCOLOGY_V2.
+    mockListPacks.mockResolvedValueOnce([CUSTOM_ONCOLOGY_V2]);
+    await fireEvent.click(screen.getByRole('button', { name: 'Refresh' }));
+
+    const select = screen.getByLabelText('Specialty') as HTMLSelectElement;
+    await waitFor(() =>
+      expect(Array.from(select.options).map((o) => o.value)).toEqual(['', 'custom-oncology']),
+    );
+    expect(screen.getByText(/Oncology Custom — v2\.0\.0 \(user\)/)).toBeTruthy();
+
+    // Now the stale initial load resolves late with an older list — must be ignored!
+    resolveSlowMount([PSYCHIATRY]);
+    await new Promise((r) => setTimeout(r, 20));
+    expect(Array.from(select.options).map((o) => o.value)).toEqual(['', 'custom-oncology']);
+    expect(screen.queryByText(/Psychiatry/)).toBeNull();
+
+    // Also verify a stale rejection cannot overwrite a newer success with an error banner.
+    let rejectSlowFocus!: (err: Error) => void;
+    mockListPacks.mockImplementationOnce(
+      () => new Promise<SpecialtyPackInfo[]>((_resolve, reject) => { rejectSlowFocus = reject; }),
+    );
+    window.dispatchEvent(new Event('focus'));
+    await waitFor(() => expect(mockListPacks).toHaveBeenCalledTimes(3));
+
+    mockListPacks.mockResolvedValueOnce([CUSTOM_ONCOLOGY_V2]);
+    await fireEvent.click(screen.getByRole('button', { name: 'Refresh' }));
+    await waitFor(() => expect(mockListPacks).toHaveBeenCalledTimes(4));
+
+    rejectSlowFocus(new Error('stale disk error'));
+    await new Promise((r) => setTimeout(r, 20));
+    expect(screen.queryByText(/Could not load specialty packs/)).toBeNull();
+  });
+
+  it('clears packsLoadError when a subsequent Refresh succeeds', async () => {
+    mockListPacks.mockRejectedValueOnce(new Error('Disk temporarily unreadable'));
+    render(Prompts);
+
+    await waitFor(() =>
+      expect(screen.getByText(/Could not load specialty packs:.*Disk temporarily unreadable/)).toBeTruthy(),
+    );
+
+    mockListPacks.mockResolvedValueOnce([CUSTOM_ONCOLOGY]);
+    await fireEvent.click(screen.getByRole('button', { name: 'Refresh' }));
+
+    await waitFor(() =>
+      expect(screen.queryByText(/Could not load specialty packs/)).toBeNull(),
+    );
+    const select = screen.getByLabelText('Specialty') as HTMLSelectElement;
+    expect(Array.from(select.options).map((o) => o.value)).toEqual(['', 'custom-oncology']);
+  });
+
+  it('re-scans packs immediately when saving a newly selected specialty fails (e.g. removed on disk)', async () => {
+    mockListPacks.mockResolvedValueOnce([CUSTOM_ONCOLOGY]);
+    render(Prompts);
+
+    const select = screen.getByLabelText('Specialty') as HTMLSelectElement;
+    await waitFor(() =>
+      expect(Array.from(select.options).map((o) => o.value)).toEqual(['', 'custom-oncology']),
+    );
+
+    mockUpdateField.mockRejectedValueOnce(new Error('Unknown specialty pack "custom-oncology"'));
+    mockListPacks.mockResolvedValueOnce([]);
+    await fireEvent.change(select, { target: { value: 'custom-oncology' } });
+
+    await waitFor(() =>
+      expect(vi.mocked(toasts.error)).toHaveBeenCalledWith(
+        expect.stringContaining('Could not save the specialty'),
+      ),
+    );
+    await waitFor(() =>
+      expect(Array.from(select.options).map((o) => o.value)).toEqual(['']),
+    );
+  });
+
+  it('removes focus and visibilitychange listeners on unmount', async () => {
+    mockListPacks.mockResolvedValue([PSYCHIATRY]);
+    const view = render(Prompts);
+    await waitFor(() => expect(mockListPacks).toHaveBeenCalledTimes(1));
+
+    view.unmount();
+    window.dispatchEvent(new Event('focus'));
+    document.dispatchEvent(new Event('visibilitychange'));
+    await new Promise((r) => setTimeout(r, 20));
+    expect(mockListPacks).toHaveBeenCalledTimes(1);
+  });
+});

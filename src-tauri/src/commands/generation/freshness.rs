@@ -92,10 +92,32 @@ pub(super) struct EffectiveSettings<'a> {
     pub icd_version: &'a medical_core::types::settings::IcdVersion,
     pub specialty: Option<&'a str>,
     pub custom_prompt: Option<&'a str>,
+    /// SHA-256 of the resolved specialty pack prompt body when the pack is
+    /// actually in effect (no non-empty custom prompt overriding it). Editing,
+    /// overriding, or removing a user pack on disk changes this digest even
+    /// when `config.specialty` holds the same pack id.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub specialty_prompt_digest: Option<&'a str>,
+}
+
+/// Hash the resolved specialty pack prompt body when it actually takes effect
+/// (i.e. no non-empty custom prompt overrides it).
+pub(super) fn specialty_prompt_digest(
+    body: Option<&str>,
+    custom_prompt: Option<&str>,
+) -> Option<String> {
+    if custom_prompt.is_some_and(|c| !c.trim().is_empty()) {
+        return None;
+    }
+    body.map(digest_str)
 }
 
 impl<'a> EffectiveSettings<'a> {
-    fn soap(config: &'a AppConfig, template_request: Option<&str>) -> Self {
+    fn soap(
+        config: &'a AppConfig,
+        template_request: Option<&str>,
+        specialty_prompt_digest: Option<&'a str>,
+    ) -> Self {
         Self {
             ai_model: &config.ai_model,
             temperature: config.temperature,
@@ -103,10 +125,15 @@ impl<'a> EffectiveSettings<'a> {
             icd_version: &config.icd_version,
             specialty: config.specialty.as_deref(),
             custom_prompt: config.custom_soap_prompt.as_deref(),
+            specialty_prompt_digest,
         }
     }
 
-    fn simple(config: &'a AppConfig, custom_prompt: Option<&'a str>) -> Self {
+    fn simple(
+        config: &'a AppConfig,
+        custom_prompt: Option<&'a str>,
+        specialty_prompt_digest: Option<&'a str>,
+    ) -> Self {
         Self {
             ai_model: &config.ai_model,
             temperature: config.temperature,
@@ -114,6 +141,7 @@ impl<'a> EffectiveSettings<'a> {
             icd_version: &config.icd_version,
             specialty: config.specialty.as_deref(),
             custom_prompt,
+            specialty_prompt_digest,
         }
     }
 }
@@ -141,6 +169,7 @@ pub(super) fn soap_input_digest(
     template_request: Option<&str>,
     context: Option<&str>,
     patient_context: Option<&PatientContext>,
+    specialty_prompt_digest: Option<&str>,
 ) -> String {
     let input = serde_json::json!({
         "v": 1,
@@ -149,7 +178,7 @@ pub(super) fn soap_input_digest(
         // fields travel exclusively via patient_context below.
         "context": context.map(str::trim).filter(|c| !c.is_empty()),
         "patient_context": patient_context.filter(|pc| !patient_context_is_empty(pc)),
-        "settings": EffectiveSettings::soap(config, template_request),
+        "settings": EffectiveSettings::soap(config, template_request, specialty_prompt_digest),
     });
     digest_json(&input)
 }
@@ -160,6 +189,7 @@ pub(super) fn referral_input_digest(
     recipient_type: Option<&str>,
     urgency: Option<&str>,
     config: &AppConfig,
+    specialty_prompt_digest: Option<&str>,
 ) -> String {
     let input = serde_json::json!({
         "v": 1,
@@ -168,7 +198,11 @@ pub(super) fn referral_input_digest(
             "recipient_type": recipient_type.unwrap_or("Specialist"),
             "urgency": urgency.unwrap_or("routine"),
         },
-        "settings": EffectiveSettings::simple(config, config.custom_referral_prompt.as_deref()),
+        "settings": EffectiveSettings::simple(
+            config,
+            config.custom_referral_prompt.as_deref(),
+            specialty_prompt_digest,
+        ),
     });
     digest_json(&input)
 }
@@ -186,6 +220,8 @@ struct LetterEffectiveSettings<'a> {
     temperature: f32,
     specialty: Option<&'a str>,
     custom_prompt: Option<&'a str>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    specialty_prompt_digest: Option<&'a str>,
 }
 
 /// Resolved audience input for [`letter_input_digest`].
@@ -216,6 +252,7 @@ pub(super) fn letter_input_digest(
     letter_type: Option<&str>,
     audience: &LetterAudienceDigestInput<'_>,
     config: &AppConfig,
+    specialty_prompt_digest: Option<&str>,
 ) -> String {
     let has_audience = !matches!(audience, LetterAudienceDigestInput::None);
     let normalized_letter_type = letter_type
@@ -234,6 +271,11 @@ pub(super) fn letter_input_digest(
             None
         } else {
             config.custom_letter_prompt.as_deref()
+        },
+        specialty_prompt_digest: if has_audience {
+            None
+        } else {
+            specialty_prompt_digest
         },
     };
     let input = serde_json::json!({
@@ -256,6 +298,7 @@ pub(super) fn peer_input_digest(
     specialty: &str,
     reason: &str,
     config: &AppConfig,
+    specialty_prompt_digest: Option<&str>,
 ) -> String {
     let input = serde_json::json!({
         "v": 1,
@@ -269,6 +312,7 @@ pub(super) fn peer_input_digest(
         "settings": EffectiveSettings::simple(
             config,
             config.custom_peer_discussion_prompt.as_deref(),
+            specialty_prompt_digest,
         ),
     });
     digest_json(&input)
@@ -361,6 +405,7 @@ pub async fn get_generation_freshness(
     // load, provenance reads, and verdict computation (in-memory test
     // pools are max_size=1 — two tasks would deadlock on the pool).
     let db = Arc::clone(&state.db);
+    let data_dir = state.data_dir.clone();
     tokio::task::spawn_blocking(move || -> AppResult<FreshnessReport> {
         let conn = db.conn()?;
         // Same semantics as the generation loader: active-only recording
@@ -368,7 +413,13 @@ pub async fn get_generation_freshness(
         let recording = medical_db::recordings::RecordingsRepo::get_by_id_active(&conn, &uuid)?;
         let mut config = medical_db::settings::SettingsRepo::load_config(&conn)?;
         config.migrate();
-        Ok(compute_report(&conn, &recording, &config, &inputs))
+        Ok(compute_report(
+            &conn,
+            &recording,
+            &config,
+            &inputs,
+            Some(data_dir.as_path()),
+        ))
     })
     .await
     .map_err(crate::commands::join_err)?
@@ -383,19 +434,45 @@ fn compute_report(
     recording: &Recording,
     config: &AppConfig,
     inputs: &CurrentDocInputs,
+    data_dir: Option<&std::path::Path>,
 ) -> FreshnessReport {
     use medical_db::generation_provenance::GenerationProvenanceRepo as Repo;
+    use medical_processing::specialty::{DocType as PackDocType, discover_packs};
 
     let _t_digest = text_digest(recording.transcript.as_deref());
     let s_digest = text_digest(recording.soap_note.as_deref());
 
+    // Discover the selected specialty pack ONCE for all four doc types so a
+    // disk edit, user override, or deletion of a custom pack immediately
+    // marks previously generated outputs stale. Skipped when no specialty is
+    // selected (zero disk I/O in the default case).
+    let selected_pack = config
+        .specialty
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .and_then(|specialty_id| {
+            let user_dir = data_dir.map(super::super::specialty::user_packs_dir);
+            let (packs, _) = discover_packs(user_dir.as_deref());
+            packs.into_iter().find(|p| p.id() == specialty_id)
+        });
+    let pack_digest_for = |doc: PackDocType, custom_prompt: Option<&str>| -> Option<String> {
+        let body = selected_pack
+            .as_ref()
+            .and_then(|p| p.artifacts.get(&doc))
+            .map(String::as_str);
+        specialty_prompt_digest(body, custom_prompt)
+    };
+
     // ── SOAP ────────────────────────────────────────────────────────────
+    let soap_pack_digest = pack_digest_for(PackDocType::Soap, config.custom_soap_prompt.as_deref());
     let soap_now = soap_input_digest(
         recording,
         config,
         inputs.template.as_deref(),
         inputs.context.as_deref(),
         inputs.patient_context.as_ref(),
+        soap_pack_digest.as_deref(),
     );
     let soap_verdict = match Repo::get(conn, recording.id, "soap") {
         Ok(None) | Err(_) => unknown_read("missing_provenance"),
@@ -412,11 +489,16 @@ fn compute_report(
 
     // ── Referral (SOAP-derived) ─────────────────────────────────────────
     let folded = folded_context(inputs.patient_context.as_ref(), inputs.context.as_deref());
+    let referral_pack_digest = pack_digest_for(
+        PackDocType::Referral,
+        config.custom_referral_prompt.as_deref(),
+    );
     let referral_now = referral_input_digest(
         folded.as_deref(),
         inputs.recipient_type.as_deref(),
         inputs.urgency.as_deref(),
         config,
+        referral_pack_digest.as_deref(),
     );
     let referral_verdict = derived_verdict(
         Repo::get(conn, recording.id, "referral"),
@@ -439,11 +521,17 @@ fn compute_report(
         },
         (Some(id), None) => LetterAudienceDigestInput::Missing { id },
     };
+    let letter_pack_digest = if inputs.audience_id.is_none() {
+        pack_digest_for(PackDocType::Letter, config.custom_letter_prompt.as_deref())
+    } else {
+        None
+    };
     let letter_now = letter_input_digest(
         folded.as_deref(),
         inputs.letter_type.as_deref(),
         &letter_audience,
         config,
+        letter_pack_digest.as_deref(),
     );
     let letter_verdict = derived_verdict(
         Repo::get(conn, recording.id, "letter"),
@@ -453,6 +541,10 @@ fn compute_report(
     );
 
     // ── Peer discussion (transcript-mirroring) ──────────────────────────
+    let peer_pack_digest = pack_digest_for(
+        PackDocType::PeerDiscussion,
+        config.custom_peer_discussion_prompt.as_deref(),
+    );
     let peer_now = peer_input_digest(
         recording,
         folded.as_deref(),
@@ -460,6 +552,7 @@ fn compute_report(
         inputs.specialty.as_deref().unwrap_or(""),
         inputs.reason.as_deref().unwrap_or(""),
         config,
+        peer_pack_digest.as_deref(),
     );
     let peer_verdict = derived_verdict(
         Repo::get(conn, recording.id, "peer_discussion"),
@@ -535,8 +628,9 @@ pub(crate) fn compute_report_for_test(
     recording: &Recording,
     config: &AppConfig,
     inputs: &CurrentDocInputs,
+    data_dir: Option<&std::path::Path>,
 ) -> FreshnessReport {
-    compute_report(conn, recording, config, inputs)
+    compute_report(conn, recording, config, inputs, data_dir)
 }
 
 #[cfg(test)]
@@ -560,13 +654,13 @@ mod tests {
 
         let mut cfg = AppConfig::default();
         cfg.icd_version = IcdVersion::Icd9;
-        let digest_9 = soap_input_digest(&rec, &cfg, None, None, None);
+        let digest_9 = soap_input_digest(&rec, &cfg, None, None, None, None);
 
         cfg.icd_version = IcdVersion::Icd10;
-        let digest_10 = soap_input_digest(&rec, &cfg, None, None, None);
+        let digest_10 = soap_input_digest(&rec, &cfg, None, None, None, None);
 
         cfg.icd_version = IcdVersion::Icd11;
-        let digest_11 = soap_input_digest(&rec, &cfg, None, None, None);
+        let digest_11 = soap_input_digest(&rec, &cfg, None, None, None, None);
 
         assert_ne!(
             digest_9, digest_10,
@@ -595,16 +689,16 @@ mod tests {
 
         let inputs = CurrentDocInputs::default();
         cfg.icd_version = IcdVersion::Icd9;
-        let fresh = compute_report(&conn, &rec, &cfg, &inputs);
+        let fresh = compute_report(&conn, &rec, &cfg, &inputs, None);
         assert_eq!(fresh.soap.status, FreshnessStatus::Fresh);
 
         cfg.icd_version = IcdVersion::Icd10;
-        let stale_10 = compute_report(&conn, &rec, &cfg, &inputs);
+        let stale_10 = compute_report(&conn, &rec, &cfg, &inputs, None);
         assert_eq!(stale_10.soap.status, FreshnessStatus::Stale);
         assert!(stale_10.soap.reasons.contains(&"inputs_changed"));
 
         cfg.icd_version = IcdVersion::Icd11;
-        let stale_11 = compute_report(&conn, &rec, &cfg, &inputs);
+        let stale_11 = compute_report(&conn, &rec, &cfg, &inputs, None);
         assert_eq!(stale_11.soap.status, FreshnessStatus::Stale);
         assert!(stale_11.soap.reasons.contains(&"inputs_changed"));
     }
@@ -629,7 +723,7 @@ mod tests {
         let inputs = CurrentDocInputs::default();
         let soap_digest = text_digest(rec.soap_note.as_deref()).unwrap();
 
-        let ref_in = referral_input_digest(None, None, None, &cfg);
+        let ref_in = referral_input_digest(None, None, None, &cfg, None);
         GenerationProvenanceRepo::upsert(
             &conn,
             &ProvenanceInsert {
@@ -644,7 +738,7 @@ mod tests {
         )
         .unwrap();
 
-        let let_in = letter_input_digest(None, None, &LetterAudienceDigestInput::None, &cfg);
+        let let_in = letter_input_digest(None, None, &LetterAudienceDigestInput::None, &cfg, None);
         GenerationProvenanceRepo::upsert(
             &conn,
             &ProvenanceInsert {
@@ -659,7 +753,7 @@ mod tests {
         )
         .unwrap();
 
-        let peer_in = peer_input_digest(&rec, None, "", "", "", &cfg);
+        let peer_in = peer_input_digest(&rec, None, "", "", "", &cfg, None);
         GenerationProvenanceRepo::upsert(
             &conn,
             &ProvenanceInsert {
@@ -675,7 +769,7 @@ mod tests {
         .unwrap();
 
         // Baseline: all three are Fresh while SOAP note is intact.
-        let before = compute_report(&conn, &rec, &cfg, &inputs);
+        let before = compute_report(&conn, &rec, &cfg, &inputs, None);
         assert_eq!(before.referral.status, FreshnessStatus::Fresh);
         assert_eq!(before.letter.status, FreshnessStatus::Fresh);
         assert_eq!(before.peer_discussion.status, FreshnessStatus::Fresh);
@@ -683,7 +777,7 @@ mod tests {
         // Clear the SOAP note -> referral & letter must become Stale (`source_changed`),
         // while peer_discussion (transcript-bound) remains Fresh.
         rec.soap_note = None;
-        let after_none = compute_report(&conn, &rec, &cfg, &inputs);
+        let after_none = compute_report(&conn, &rec, &cfg, &inputs, None);
         assert_eq!(after_none.referral.status, FreshnessStatus::Stale);
         assert!(after_none.referral.reasons.contains(&"source_changed"));
         assert_eq!(after_none.letter.status, FreshnessStatus::Stale);
@@ -692,7 +786,7 @@ mod tests {
 
         // Whitespace-only SOAP note behaves identically.
         rec.soap_note = Some("   \n ".into());
-        let after_blank = compute_report(&conn, &rec, &cfg, &inputs);
+        let after_blank = compute_report(&conn, &rec, &cfg, &inputs, None);
         assert_eq!(after_blank.referral.status, FreshnessStatus::Stale);
         assert!(after_blank.referral.reasons.contains(&"source_changed"));
         assert_eq!(after_blank.letter.status, FreshnessStatus::Stale);
@@ -730,7 +824,7 @@ mod tests {
             system_prompt: &audience.system_prompt,
             user_template: audience.user_template.as_deref(),
         };
-        let let_in = letter_input_digest(None, Some("   "), &resolved, &cfg);
+        let let_in = letter_input_digest(None, Some("   "), &resolved, &cfg, None);
         GenerationProvenanceRepo::upsert(
             &conn,
             &ProvenanceInsert {
@@ -753,7 +847,9 @@ mod tests {
 
         // Baseline: Fresh
         assert_eq!(
-            compute_report(&conn, &rec, &cfg, &inputs).letter.status,
+            compute_report(&conn, &rec, &cfg, &inputs, None)
+                .letter
+                .status,
             FreshnessStatus::Fresh
         );
 
@@ -763,7 +859,9 @@ mod tests {
         cfg.specialty = Some("cardiology".into());
         cfg.custom_letter_prompt = Some("Different custom prompt".into());
         assert_eq!(
-            compute_report(&conn, &rec, &cfg, &inputs).letter.status,
+            compute_report(&conn, &rec, &cfg, &inputs, None)
+                .letter
+                .status,
             FreshnessStatus::Fresh,
             "icd_version, specialty, and custom_letter_prompt must not stale an audience letter"
         );
@@ -771,7 +869,7 @@ mod tests {
         // Editing the audience's system_prompt must mark the letter Stale!
         audience.system_prompt = "Updated return-to-work guidance.".into();
         medical_db::LetterAudiencesRepo::upsert(&conn, &audience).expect("update audience");
-        let after_edit = compute_report(&conn, &rec, &cfg, &inputs);
+        let after_edit = compute_report(&conn, &rec, &cfg, &inputs, None);
         assert_eq!(after_edit.letter.status, FreshnessStatus::Stale);
         assert!(after_edit.letter.reasons.contains(&"inputs_changed"));
 
@@ -779,13 +877,15 @@ mod tests {
         audience.system_prompt = "Write a brief return-to-work letter.".into();
         medical_db::LetterAudiencesRepo::upsert(&conn, &audience).expect("revert audience");
         assert_eq!(
-            compute_report(&conn, &rec, &cfg, &inputs).letter.status,
+            compute_report(&conn, &rec, &cfg, &inputs, None)
+                .letter
+                .status,
             FreshnessStatus::Fresh
         );
 
         // Deleting the selected audience must hash the missing sentinel -> Stale!
         medical_db::LetterAudiencesRepo::delete(&conn, &audience.id).expect("delete audience");
-        let after_delete = compute_report(&conn, &rec, &cfg, &inputs);
+        let after_delete = compute_report(&conn, &rec, &cfg, &inputs, None);
         assert_eq!(
             after_delete.letter.status,
             FreshnessStatus::Stale,
@@ -801,16 +901,18 @@ mod tests {
         cfg.specialty = Some("family-medicine".into());
         cfg.custom_letter_prompt = Some("Prompt A".into());
 
-        let base = letter_input_digest(None, None, &LetterAudienceDigestInput::None, &cfg);
+        let base = letter_input_digest(None, None, &LetterAudienceDigestInput::None, &cfg, None);
 
         // Changing ICD version does not change letter digest
         cfg.icd_version = IcdVersion::Icd11;
-        let after_icd = letter_input_digest(None, None, &LetterAudienceDigestInput::None, &cfg);
+        let after_icd =
+            letter_input_digest(None, None, &LetterAudienceDigestInput::None, &cfg, None);
         assert_eq!(base, after_icd, "icd_version must not affect letter digest");
 
         // Changing specialty DOES change letter digest when no audience is selected
         cfg.specialty = Some("pediatrics".into());
-        let after_spec = letter_input_digest(None, None, &LetterAudienceDigestInput::None, &cfg);
+        let after_spec =
+            letter_input_digest(None, None, &LetterAudienceDigestInput::None, &cfg, None);
         assert_ne!(
             base, after_spec,
             "specialty must invalidate default (no-audience) letter"
@@ -819,10 +921,81 @@ mod tests {
         // Changing custom_letter_prompt DOES change letter digest when no audience is selected
         cfg.specialty = Some("family-medicine".into());
         cfg.custom_letter_prompt = Some("Prompt B".into());
-        let after_custom = letter_input_digest(None, None, &LetterAudienceDigestInput::None, &cfg);
+        let after_custom =
+            letter_input_digest(None, None, &LetterAudienceDigestInput::None, &cfg, None);
         assert_ne!(
             base, after_custom,
             "custom_letter_prompt must invalidate default (no-audience) letter"
         );
+    }
+
+    #[test]
+    fn editing_or_removing_custom_specialty_pack_on_disk_invalidates_freshness() {
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let pack_dir = tmp.path().join("specialties").join("my-custom");
+        std::fs::create_dir_all(&pack_dir).expect("mkdir");
+        std::fs::write(
+            pack_dir.join("manifest.json"),
+            r#"{
+                "schema_version": 1,
+                "id": "my-custom",
+                "name": "My Custom",
+                "version": "1.0.0",
+                "description": "Custom pack",
+                "prompts": { "soap": "soap_prompt.md" }
+            }"#,
+        )
+        .expect("write manifest");
+        std::fs::write(pack_dir.join("soap_prompt.md"), "Custom SOAP body v1").expect("write v1");
+
+        let db = medical_db::Database::open_in_memory().expect("in-memory db");
+        let conn = db.conn().expect("conn");
+        let mut rec = Recording::new("Visit", "/tmp/visit.wav".into());
+        rec.transcript = Some("Patient with cough.".into());
+        rec.soap_note = Some("S: Cough\nA: URI\nP: Supportive care".into());
+        medical_db::recordings::RecordingsRepo::insert(&conn, &rec).expect("insert recording");
+
+        let mut cfg = AppConfig::default();
+        cfg.specialty = Some("my-custom".into());
+
+        let initial_pack_digest = specialty_prompt_digest(Some("Custom SOAP body v1"), None);
+        let input_digest =
+            soap_input_digest(&rec, &cfg, None, None, None, initial_pack_digest.as_deref());
+        GenerationProvenanceRepo::upsert(
+            &conn,
+            &ProvenanceInsert {
+                recording_id: rec.id,
+                doc_type: "soap",
+                ai_provider: "ollama".into(),
+                ai_model: "test-model".into(),
+                input_digest,
+                output_digest: text_digest(rec.soap_note.as_deref()).unwrap(),
+                source_digest: None,
+            },
+        )
+        .expect("upsert provenance");
+
+        let inputs = CurrentDocInputs::default();
+
+        // Unchanged pack on disk → Fresh.
+        let fresh = compute_report(&conn, &rec, &cfg, &inputs, Some(tmp.path()));
+        assert_eq!(fresh.soap.status, FreshnessStatus::Fresh);
+
+        // Editing soap_prompt.md on disk → immediately Stale!
+        std::fs::write(pack_dir.join("soap_prompt.md"), "Custom SOAP body v2").expect("write v2");
+        let edited = compute_report(&conn, &rec, &cfg, &inputs, Some(tmp.path()));
+        assert_eq!(edited.soap.status, FreshnessStatus::Stale);
+        assert!(edited.soap.reasons.contains(&"inputs_changed"));
+
+        // Reverting soap_prompt.md → Fresh again!
+        std::fs::write(pack_dir.join("soap_prompt.md"), "Custom SOAP body v1").expect("revert");
+        let reverted = compute_report(&conn, &rec, &cfg, &inputs, Some(tmp.path()));
+        assert_eq!(reverted.soap.status, FreshnessStatus::Fresh);
+
+        // Removing the custom pack from disk → immediately Stale!
+        std::fs::remove_dir_all(&pack_dir).expect("remove pack");
+        let removed = compute_report(&conn, &rec, &cfg, &inputs, Some(tmp.path()));
+        assert_eq!(removed.soap.status, FreshnessStatus::Stale);
+        assert!(removed.soap.reasons.contains(&"inputs_changed"));
     }
 }
