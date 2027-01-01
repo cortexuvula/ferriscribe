@@ -54,21 +54,25 @@ describe('translation api', () => {
     expect(offlineInvokeMock).not.toHaveBeenCalled();
   });
 
-  it('captureStop and captureCancel invoke raw invoke (NOT invokeWithOfflineHandling)', async () => {
-    await captureStop();
-    expect(invokeMock).toHaveBeenCalledWith('translation_capture_stop');
-
+  it('captureCancel invokes raw invoke (NOT invokeWithOfflineHandling)', async () => {
     await captureCancel();
     expect(invokeMock).toHaveBeenCalledWith('translation_capture_cancel');
 
     expect(offlineInvokeMock).not.toHaveBeenCalled();
   });
 
-  it('captureStart and textUtterance route through invokeWithOfflineHandling with recordingSaved: false', async () => {
+  it('captureStart, captureStop, and textUtterance route through invokeWithOfflineHandling with recordingSaved: false', async () => {
     await captureStart('patient');
     expect(offlineInvokeMock).toHaveBeenCalledWith(
       'translation_capture_start',
       { speaker: 'patient' },
+      { recordingSaved: false }
+    );
+
+    await captureStop();
+    expect(offlineInvokeMock).toHaveBeenCalledWith(
+      'translation_capture_stop',
+      {},
       { recordingSaved: false }
     );
 
@@ -93,7 +97,7 @@ describe('translation api', () => {
 
   it('propagates invoke and OfflineCancelled rejections verbatim', async () => {
     const err = { kind: 'Translation', message: 'no session' };
-    invokeMock.mockRejectedValueOnce(err);
+    offlineInvokeMock.mockRejectedValueOnce(err);
     await expect(captureStop()).rejects.toBe(err);
 
     const cancelled = new OfflineCancelled('cancel');

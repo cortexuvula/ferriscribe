@@ -246,7 +246,11 @@
   function handleGlobalKeydown(e: KeyboardEvent) {
     if (anyOverlayOpen()) return;
 
-    if (e.key === 'Escape' && translation.phase === 'recording' && !translation.busy) {
+    if (
+      e.key === 'Escape' &&
+      ((translation.phase === 'recording' && !translation.busy) ||
+        (translation.starting && !translation.cancelling))
+    ) {
       e.preventDefault();
       void translation.cancelCapture();
       return;
@@ -318,7 +322,9 @@
       ? `Listening — ${speakerLabel(translation.activeSpeaker ?? 'provider')} · tap again to stop`
       : translation.phase === 'transcribing'
         ? 'Transcribing…'
-        : 'Translating…'
+        : translation.phase === 'translating'
+          ? 'Translating…'
+          : ''
   );
 
   const nearCaptureCap = $derived(
@@ -569,12 +575,12 @@
           🎤 Physician{draftProviderLang ? ` (${languageName(draftProviderLang)})` : ''}
         {/if}
       </button>
-      {#if translation.phase === 'recording'}
+      {#if translation.phase === 'recording' || translation.starting}
         <button
           type="button"
           class="talk-btn cancel-capture"
           onclick={() => void translation.cancelCapture()}
-          disabled={translation.busy}
+          disabled={(translation.phase === 'recording' && translation.busy) || translation.cancelling}
           title="Discard this capture without transcribing (Esc)"
         >
           ✕ Cancel

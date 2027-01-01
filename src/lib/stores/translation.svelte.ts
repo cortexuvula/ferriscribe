@@ -39,6 +39,14 @@ export function decideLanguageChange(
   return { action: 'apply' };
 }
 
+function isCancelledError(e: unknown): boolean {
+  return (
+    typeof e === 'object' &&
+    e !== null &&
+    (e as { kind?: unknown }).kind === 'Cancelled'
+  );
+}
+
 /**
  * Singleton store for the Translate tab's conversation state.
  *
@@ -81,10 +89,14 @@ class TranslationStore {
   private captureStartedAt = 0;
   private noticeTimer: ReturnType<typeof setTimeout> | null = null;
   private _busy = $state(false);
+  private _starting = $state(false);
+  private _stopping = $state(false);
+  private _cancelling = $state(false);
   private _captureSlotActive = $state(false);
   private initPromise: Promise<void> | null = null;
   private initEpoch = 0;
   private waveformEpoch = 0;
+  private captureEpoch = 0;
   /** Whether the backend session exists (it dies with the app process).
    *  Non-reactive — only action paths consult it, via ensureSession(). */
   private sessionActive = false;
@@ -93,6 +105,18 @@ class TranslationStore {
    *  resolving (including the pre-recording gap before `phase` leaves `'idle'`). */
   get busy(): boolean {
     return this._busy;
+  }
+
+  /** True while `capture()` is starting the microphone / opening the capture
+   *  slot (before `phase` transitions to `'recording'`). Lets the UI enable
+   *  Cancel / Escape during startup without showing a processing status. */
+  get starting(): boolean {
+    return this._starting;
+  }
+
+  /** True while `cancelCapture()` is awaiting backend teardown. */
+  get cancelling(): boolean {
+    return this._cancelling;
   }
 
   /** True while the Translate tab is acquiring, holding, or releasing the
@@ -128,10 +152,12 @@ class TranslationStore {
         try {
           const unlisten = await listen<string>('translation-progress', (event) => {
             const stage = event.payload;
-            // Gate on `this.phase !== 'idle'` so late progress events after
-            // stopCapture() completes can never wedge the UI out of idle.
+            // Gate strictly on `this._stopping` (an active stopCapture()
+            // pipeline) so late or stray progress events while idle, starting,
+            // recording, or cancelled can never flip `phase` into a stuck
+            // processing status.
             if (
-              this.phase !== 'idle' &&
+              this._stopping &&
               (stage === 'transcribing' || stage === 'translating')
             ) {
               this.phase = stage;
@@ -176,6 +202,7 @@ class TranslationStore {
    *  back into view. */
   async rehydrate() {
     const epoch = this.initEpoch;
+    const captureEpoch = this.captureEpoch;
     try {
       const session = await translationApi.getSession();
       if (epoch !== this.initEpoch) return;
@@ -184,10 +211,34 @@ class TranslationStore {
         this.entries = session.history;
         this.providerLang = session.source_lang;
         this.patientLang = session.target_lang;
-        if (session.capture_active && this.phase === 'idle') {
+        if (
+          session.capture_active &&
+          captureEpoch === this.captureEpoch &&
+          this.phase === 'idle' &&
+          !this._busy &&
+          !this._starting &&
+          !this._cancelling
+        ) {
           const startedAt = session.capture_started_at_ms ?? Date.now();
           const subscribed = await this.subscribeWaveform();
-          if (!subscribed || epoch !== this.initEpoch) return;
+          if (
+            !subscribed ||
+            epoch !== this.initEpoch ||
+            captureEpoch !== this.captureEpoch ||
+            this.phase !== 'idle' ||
+            this._busy ||
+            this._starting ||
+            this._cancelling
+          ) {
+            if (
+              subscribed &&
+              epoch === this.initEpoch &&
+              captureEpoch === this.captureEpoch
+            ) {
+              this.teardownWaveform();
+            }
+            return;
+          }
           this.activeSpeaker = session.capture_speaker ?? null;
           this.phase = 'recording';
           this._captureSlotActive = true;
@@ -207,18 +258,32 @@ class TranslationStore {
   /** Ensure a backend session exists before an utterance. Sessions die with
    *  the app process, so after a restart the first capture/typed utterance
    *  starts one on demand instead of failing with "no session". */
-  private async ensureSession(): Promise<boolean> {
+  private async ensureSession(expectedCaptureEpoch?: number): Promise<boolean> {
     if (this.sessionActive) return true;
+    const initEpoch = this.initEpoch;
     if (!this.providerLang || !this.patientLang) {
-      this.error = 'Pick both languages before translating.';
+      if (
+        initEpoch === this.initEpoch &&
+        (expectedCaptureEpoch === undefined ||
+          expectedCaptureEpoch === this.captureEpoch)
+      ) {
+        this.error = 'Pick both languages before translating.';
+      }
       return false;
     }
     try {
       await translationApi.startSession(this.patientLang, this.providerLang);
+      if (initEpoch !== this.initEpoch) return false;
       this.sessionActive = true;
       return true;
     } catch (e) {
-      this.error = formatError(e) || 'Could not start the translation session';
+      if (
+        initEpoch === this.initEpoch &&
+        (expectedCaptureEpoch === undefined ||
+          expectedCaptureEpoch === this.captureEpoch)
+      ) {
+        this.error = formatError(e) || 'Could not start the translation session';
+      }
       return false;
     }
   }
@@ -319,21 +384,41 @@ class TranslationStore {
     // Language requirements live in ensureSession() so the user gets the
     // "Pick both languages" hint instead of a silent no-op.
     if (this.phase !== 'idle' || this._busy) return;
+    const myEpoch = ++this.captureEpoch;
     this._busy = true;
+    this._starting = true;
     this._captureSlotActive = true;
     try {
       // A session is required for the STT language hint and translation
       // direction — start one on demand (sessions die with the app).
-      if (!(await this.ensureSession())) {
-        this._captureSlotActive = false;
+      if (!(await this.ensureSession(myEpoch))) {
+        if (myEpoch === this.captureEpoch) {
+          this._captureSlotActive = false;
+        }
         return;
       }
+      if (myEpoch !== this.captureEpoch) return;
+
       const subscribed = await this.subscribeWaveform();
-      if (!subscribed) {
-        this._captureSlotActive = false;
+      if (!subscribed || myEpoch !== this.captureEpoch) {
+        if (myEpoch === this.captureEpoch) {
+          this._captureSlotActive = false;
+        }
         return;
       }
+
       await translationApi.captureStart(speaker);
+      if (myEpoch !== this.captureEpoch) {
+        // Cancelled or superseded while startup was in flight — never enter
+        // 'recording' or start the elapsed timer. If no newer capture owns the
+        // backend slot (e.g. out-of-order IPC where captureCancel ran before
+        // captureStart claimed Starting), defensively tear down on the backend
+        // so a hot mic, plaintext WAV, and recording_active can never leak.
+        if (this.phase === 'idle' && !this._starting && !this._stopping) {
+          await translationApi.captureCancel().catch(() => {});
+        }
+        return;
+      }
       this.activeSpeaker = speaker;
       this.phase = 'recording';
       this.elapsed = 0;
@@ -341,17 +426,27 @@ class TranslationStore {
       this.error = null;
       this.startTimer(Date.now());
     } catch (e) {
+      if (myEpoch !== this.captureEpoch) {
+        // Cancelled during startup — cancelCapture() owns teardown; never
+        // overwrite newer state or surface a stale cancellation/device error.
+        return;
+      }
       this._captureSlotActive = false;
       this.teardownWaveform();
       this.handleError(e, 'Could not start the microphone');
     } finally {
-      this._busy = false;
+      if (myEpoch === this.captureEpoch) {
+        this._starting = false;
+        this._busy = false;
+      }
     }
   }
 
   private async stopCapture() {
     if (this._busy) return;
+    const myEpoch = ++this.captureEpoch;
     this._busy = true;
+    this._stopping = true;
     this.clearTimer();
     this.teardownWaveform();
     // Optimistically advance the phase; the backend's progress events
@@ -360,6 +455,7 @@ class TranslationStore {
     this.waveform = [];
     try {
       const result = await translationApi.captureStop();
+      if (myEpoch !== this.captureEpoch) return;
       if (result.entry) {
         this.entries = [...this.entries, result.entry];
         this.error = null;
@@ -369,36 +465,64 @@ class TranslationStore {
         this.setNotice(result.note);
       }
     } catch (e) {
+      if (myEpoch !== this.captureEpoch) return;
+      // If captureStop failed after preserving the stopped WAV for retry
+      // (e.g. OfflineCancelled, retries exhausted, or model unconfigured),
+      // discard the retained WAV on the backend so PHI is shredded and
+      // recording_active is released before returning to idle.
+      await translationApi.captureCancel().catch(() => {});
+      if (myEpoch !== this.captureEpoch) return;
       this.handleError(e, 'Could not process that utterance');
     } finally {
-      this.phase = 'idle';
-      this.activeSpeaker = null;
-      this._captureSlotActive = false;
-      this._busy = false;
+      if (myEpoch === this.captureEpoch) {
+        this.phase = 'idle';
+        this.activeSpeaker = null;
+        this._stopping = false;
+        this._captureSlotActive = false;
+        this._busy = false;
+      }
     }
   }
 
-  /** Cancel an active capture without running STT or LLM (e.g. wrong speaker
-   *  button tapped). Returns true when cancellation succeeded. */
+  /** Cancel an active or starting capture without running STT or LLM (e.g.
+   *  wrong speaker button tapped, or Cancel/Escape during mic startup).
+   *  Returns true when cancellation succeeded. */
   async cancelCapture(): Promise<boolean> {
-    if (this.phase !== 'recording' || this._busy) return false;
+    const canCancelRecording = this.phase === 'recording' && !this._busy;
+    const canCancelStarting = this._starting && !this._cancelling;
+    if (!canCancelRecording && !canCancelStarting) return false;
+
+    const cancelEpoch = ++this.captureEpoch;
+    this._starting = false;
+    this._stopping = false;
+    this._cancelling = true;
     this._busy = true;
     this.clearTimer();
     this.teardownWaveform();
     this.waveform = [];
+    this.phase = 'idle';
+    this.activeSpeaker = null;
+    this.elapsed = 0;
     try {
       await translationApi.captureCancel();
+      if (cancelEpoch !== this.captureEpoch) return false;
       this.error = null;
       return true;
     } catch (e) {
+      if (cancelEpoch !== this.captureEpoch) return false;
       this.handleError(e, 'Could not cancel the capture');
       return false;
     } finally {
-      this.phase = 'idle';
-      this.activeSpeaker = null;
-      this.elapsed = 0;
-      this._captureSlotActive = false;
-      this._busy = false;
+      if (cancelEpoch === this.captureEpoch) {
+        this.phase = 'idle';
+        this.activeSpeaker = null;
+        this.elapsed = 0;
+        this._starting = false;
+        this._stopping = false;
+        this._cancelling = false;
+        this._captureSlotActive = false;
+        this._busy = false;
+      }
     }
   }
 
@@ -489,8 +613,9 @@ class TranslationStore {
   }
 
   private handleError(e: unknown, fallback: string) {
-    if (e instanceof OfflineCancelled) {
-      // The shared retry dialog already explained; don't double-report.
+    if (e instanceof OfflineCancelled || isCancelledError(e)) {
+      // The shared retry dialog or user cancel already explained; settle
+      // quietly without an error banner.
       this.phase = 'idle';
       this.activeSpeaker = null;
       return;
@@ -500,6 +625,7 @@ class TranslationStore {
 
   destroy() {
     ++this.initEpoch;
+    ++this.captureEpoch;
     this.initPromise = null;
     this.clearTimer();
     this.teardownWaveform();
@@ -517,10 +643,13 @@ class TranslationStore {
     this.providerLang = '';
     this.patientLang = '';
     this.speaking = false;
-    // Release the re-entrancy guard and session flag too — destroy()
+    // Release the re-entrancy guards and session flag too — destroy()
     // doubles as the test reset for this singleton, and a test that fails
     // mid-await would otherwise wedge _busy true for every later test.
     this._busy = false;
+    this._starting = false;
+    this._stopping = false;
+    this._cancelling = false;
     this._captureSlotActive = false;
     this.sessionActive = false;
   }

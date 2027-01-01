@@ -517,4 +517,56 @@ describe('TranslateTab', () => {
     await waitFor(() => expect(screen.queryByRole('alert')).toBeNull());
     expect(speakBtn.disabled).toBe(false);
   });
+
+  it('cancelling during capture startup via Cancel button or Escape returns cleanly to idle with no processing status', async () => {
+    let rejectStart!: (err: unknown) => void;
+    h.captureStart.mockImplementationOnce(
+      () => new Promise<void>((_, rej) => (rejectStart = rej))
+    );
+
+    render(TranslateTab);
+    await waitFor(() => expect(translation.languages.length).toBeGreaterThan(0));
+
+    const patientBtn = screen.getByRole('button', {
+      name: /Patient \(Spanish\)/i,
+    }) as HTMLButtonElement;
+    await fireEvent.click(patientBtn);
+    await waitFor(() => expect(rejectStart).toBeTypeOf('function'));
+
+    // Cancel button is visible and enabled while startup is pending.
+    const cancelBtn = screen.getByRole('button', { name: /Cancel/i }) as HTMLButtonElement;
+    expect(cancelBtn.disabled).toBe(false);
+
+    await fireEvent.click(cancelBtn);
+    rejectStart({ kind: 'Cancelled', message: 'Cancelled' });
+
+    await waitFor(() => expect(h.captureCancel).toHaveBeenCalledTimes(1));
+    await waitFor(() => expect(translation.busy).toBe(false));
+
+    expect(translation.phase).toBe('idle');
+    expect(translation.activeSpeaker).toBeNull();
+    expect(document.body.textContent).not.toContain('Processing');
+    expect(document.body.textContent).not.toContain('Transcribing…');
+    expect(document.body.textContent).not.toContain('Translating…');
+    expect(document.body.textContent).not.toContain('Listening —');
+    expect(screen.queryByRole('alert')).toBeNull();
+    expect(patientBtn.disabled).toBe(false);
+
+    // Also verify Escape cancels startup cleanly.
+    let rejectStart2!: (err: unknown) => void;
+    h.captureStart.mockImplementationOnce(
+      () => new Promise<void>((_, rej) => (rejectStart2 = rej))
+    );
+    await fireEvent.click(patientBtn);
+    await waitFor(() => expect(rejectStart2).toBeTypeOf('function'));
+
+    await fireEvent.keyDown(window, { key: 'Escape' });
+    rejectStart2({ kind: 'Cancelled', message: 'Cancelled' });
+
+    await waitFor(() => expect(h.captureCancel).toHaveBeenCalledTimes(2));
+    await waitFor(() => expect(translation.busy).toBe(false));
+    expect(translation.phase).toBe('idle');
+    expect(screen.queryByRole('alert')).toBeNull();
+    expect(patientBtn.disabled).toBe(false);
+  });
 });
