@@ -111,6 +111,7 @@
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::time::Duration;
 
+use medical_core::traits::TtsProvider;
 use tauri::{Emitter, Manager};
 
 use crate::state::AppState;
@@ -123,6 +124,17 @@ use super::restart;
 /// 8s: generous for a child kill (~2–3s) plus an edit flush, short
 /// enough that a wedged quit still looks like a quit.
 pub(crate) const QUIT_SETTLE_TIMEOUT: Duration = Duration::from_secs(8);
+
+/// Bounded timeout for stopping initialized local TTS during coordinated
+/// shutdown (`settle_recoverable`). Long enough for AVFoundation / WinRT /
+/// Linux `spd-say -C` / `espeak-ng` cancellation, short enough that a wedged
+/// OS speech engine cannot starve shutdown.
+pub(crate) const TTS_SHUTDOWN_STOP_TIMEOUT: Duration = Duration::from_secs(2);
+
+/// Bounded timeout for the synchronous best-effort TTS stop fired from
+/// Tauri's `RunEvent::Exit` callback (catches any exit path that bypassed
+/// `settle_recoverable` or any utterance started during the settle window).
+pub(crate) const TTS_EXIT_SYNC_STOP_TIMEOUT: Duration = Duration::from_secs(1);
 
 /// Menu id of the custom Quit item. The default (predefined) Quit item
 /// never surfaces an event to Rust — it drives NSApp `terminate:`
@@ -742,6 +754,13 @@ pub(crate) async fn settle_recoverable(state: &AppState) -> Result<(), QuitRefus
         super::screenshot_ocr::SCREENSHOT_OCR_SHUTDOWN_DRAIN_TIMEOUT,
     )
     .await;
+    // Stop any initialized local TTS read-aloud BEFORE `stop_sharing_inner` so
+    // confidential patient audio is silenced immediately (even if sharing stop
+    // blocks until `QUIT_SETTLE_TIMEOUT`). Keeps the singleton provider in
+    // `state.tts` so a subsequent post-settle refusal (e.g. unpersisted retry
+    // drafts) leaves TTS usable without re-registering macOS's single-use
+    // ObjC delegate class.
+    let tts_stopped = stop_tts_for_shutdown(state).await;
     if pipelines > 0
         || generations > 0
         || chat
@@ -749,6 +768,7 @@ pub(crate) async fn settle_recoverable(state: &AppState) -> Result<(), QuitRefus
         || screenshot_ocr.cancelled
         || model_downloads > 0
         || letter_writer
+        || tts_stopped
     {
         tracing::info!(
             pipelines_cancelled = pipelines,
@@ -759,6 +779,7 @@ pub(crate) async fn settle_recoverable(state: &AppState) -> Result<(), QuitRefus
             screenshot_ocr_drained = screenshot_ocr.drained,
             model_downloads_cancelled = model_downloads,
             letter_writer_cancelled = letter_writer,
+            tts_stopped = tts_stopped,
             "cancelled in-flight work before quit"
         );
     }
@@ -795,6 +816,78 @@ pub(crate) async fn settle_recoverable(state: &AppState) -> Result<(), QuitRefus
     }
 
     Ok(())
+}
+
+/// Best-effort bounded stop of any initialized local TTS playback during
+/// coordinated quit / close / restart. Never spawns the OS speech engine if
+/// `state.tts` is `None`, and bounds both mutex acquisition (in case
+/// `get_or_init_tts` is mid-init) and `tts.stop()` so a wedged OS speech
+/// engine cannot hang shutdown.
+async fn stop_tts_for_shutdown(state: &AppState) -> bool {
+    stop_tts_for_shutdown_with_timeout(state, TTS_SHUTDOWN_STOP_TIMEOUT).await
+}
+
+async fn stop_tts_for_shutdown_with_timeout(state: &AppState, timeout: Duration) -> bool {
+    let result = tokio::time::timeout(timeout, async {
+        let tts = state.tts.lock().await.clone();
+        let Some(tts) = tts else {
+            return Ok(false);
+        };
+        tts.stop().await.map(|()| true)
+    })
+    .await;
+
+    match result {
+        Ok(Ok(stopped)) => stopped,
+        Ok(Err(e)) => {
+            tracing::warn!(
+                error_kind = e.kind_str(),
+                "local TTS stop failed during quit — continuing"
+            );
+            false
+        }
+        Err(_) => {
+            tracing::warn!(
+                timeout_ms = timeout.as_millis() as u64,
+                "local TTS stop timed out during quit — continuing"
+            );
+            false
+        }
+    }
+}
+
+/// Best-effort synchronous local TTS stop for Tauri's `RunEvent::Exit`
+/// callback (cannot `.await`, and catches any exit path that bypassed
+/// `settle_recoverable` or any speech started during teardown). Uses
+/// `try_state` (safe on recovery/fatal/restore boots) and `try_lock` (never
+/// blocks if `get_or_init_tts` holds the mutex).
+pub(crate) fn stop_tts_sync_on_exit(app: &tauri::AppHandle) {
+    let Some(state) = app.try_state::<AppState>() else {
+        return;
+    };
+    stop_tts_sync_if_initialized(&state, TTS_EXIT_SYNC_STOP_TIMEOUT);
+}
+
+pub(crate) fn stop_tts_sync_if_initialized(state: &AppState, timeout: Duration) -> bool {
+    let Ok(guard) = state.tts.try_lock() else {
+        tracing::warn!(
+            contended = true,
+            "local TTS mutex contended at exit — skipping sync stop"
+        );
+        return false;
+    };
+    let Some(tts) = guard.clone() else {
+        return false;
+    };
+    drop(guard);
+    if let Err(e) = tts.stop_blocking(timeout) {
+        tracing::warn!(
+            error_kind = e.kind_str(),
+            "local TTS sync stop failed during exit — continuing"
+        );
+        return false;
+    }
+    true
 }
 
 /// Fire every registered pipeline cancel token; returns how many. Uses
@@ -1547,5 +1640,161 @@ mod tests {
             "EDIT_FRONTIER_REFUSED: edits retained; save/reconcile then retry".into(),
         );
         assert_eq!(map_exit_refusal(&save_err), QuitRefusal::SaveFailed);
+    }
+
+    #[test]
+    fn settle_stops_initialized_tts_and_preserves_singleton() {
+        use std::sync::Arc;
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
+        run_serialized_quit_test(|| async {
+            let state = quit_test_state().await;
+            let stop_calls = Arc::new(AtomicUsize::new(0));
+            let stop_calls_hook = Arc::clone(&stop_calls);
+            let tts = medical_tts_providers::local_tts::LocalTtsProvider::new_stop_hook_for_test(
+                move || {
+                    stop_calls_hook.fetch_add(1, Ordering::SeqCst);
+                    Ok(())
+                },
+            )
+            .expect("test hook TTS provider");
+            *state.tts.lock().await = Some(Arc::new(tts));
+
+            settle_for_quit(&state)
+                .await
+                .expect("settle_for_quit must stop initialized TTS cleanly");
+            assert_eq!(
+                stop_calls.load(Ordering::SeqCst),
+                1,
+                "settle_recoverable must stop initialized local TTS"
+            );
+            assert!(
+                state.tts.lock().await.is_some(),
+                "settle_recoverable must keep the TTS singleton intact in case a post-settle check refuses quit"
+            );
+        });
+    }
+
+    #[test]
+    fn settle_is_noop_when_tts_is_uninitialized() {
+        run_serialized_quit_test(|| async {
+            let state = quit_test_state().await;
+            assert!(state.tts.lock().await.is_none());
+
+            settle_for_quit(&state)
+                .await
+                .expect("settle_for_quit must succeed when TTS is uninitialized");
+            assert!(
+                state.tts.lock().await.is_none(),
+                "settle_recoverable must never initialize TTS during quit"
+            );
+        });
+    }
+
+    #[test]
+    fn stop_tts_for_shutdown_is_bounded_when_mutex_contended_or_engine_wedged() {
+        use std::sync::Arc;
+        use std::sync::mpsc;
+        use std::time::Instant;
+
+        run_serialized_quit_test(|| async {
+            // 1. Contended `state.tts` mutex (simulates slow `get_or_init_tts`).
+            let state = quit_test_state().await;
+            let tts_lock = Arc::clone(&state.tts);
+            let holder = tokio::spawn(async move {
+                let _guard = tts_lock.lock().await;
+                tokio::time::sleep(Duration::from_secs(60)).await;
+            });
+            tokio::time::sleep(Duration::from_millis(20)).await;
+
+            let start = Instant::now();
+            let stopped =
+                stop_tts_for_shutdown_with_timeout(&state, Duration::from_millis(80)).await;
+            assert!(!stopped, "contended TTS lock must time out cleanly");
+            assert!(
+                start.elapsed() < Duration::from_secs(1),
+                "shutdown TTS stop must be bounded when state.tts mutex is held"
+            );
+            holder.abort();
+            let _ = holder.await;
+
+            // 2. Wedged OS TTS engine (`stop()` blocks longer than timeout).
+            let (release_tx, release_rx) = mpsc::channel::<()>();
+            let wedged_tts =
+                medical_tts_providers::local_tts::LocalTtsProvider::new_stop_hook_for_test(
+                    move || {
+                        let _ = release_rx.recv_timeout(Duration::from_secs(5));
+                        Ok(())
+                    },
+                )
+                .expect("wedged test hook TTS provider");
+            *state.tts.lock().await = Some(Arc::new(wedged_tts));
+
+            let start2 = Instant::now();
+            let stopped2 =
+                stop_tts_for_shutdown_with_timeout(&state, Duration::from_millis(80)).await;
+            assert!(!stopped2, "wedged TTS stop must time out cleanly");
+            assert!(
+                start2.elapsed() < Duration::from_secs(1),
+                "shutdown TTS stop must be bounded when OS speech engine hangs"
+            );
+            let _ = release_tx.send(());
+        });
+    }
+
+    #[test]
+    fn stop_tts_sync_if_initialized_handles_none_contended_and_active() {
+        use std::sync::Arc;
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
+        run_serialized_quit_test(|| async {
+            let state = quit_test_state().await;
+
+            // Uninitialized -> false, no panic, stays None.
+            assert!(!stop_tts_sync_if_initialized(
+                &state,
+                Duration::from_millis(200)
+            ));
+
+            // Initialized -> stops synchronously and returns true.
+            let stop_calls = Arc::new(AtomicUsize::new(0));
+            let stop_calls_hook = Arc::clone(&stop_calls);
+            let tts = medical_tts_providers::local_tts::LocalTtsProvider::new_stop_hook_for_test(
+                move || {
+                    stop_calls_hook.fetch_add(1, Ordering::SeqCst);
+                    Ok(())
+                },
+            )
+            .expect("test hook TTS provider");
+            *state.tts.lock().await = Some(Arc::new(tts));
+
+            assert!(stop_tts_sync_if_initialized(&state, Duration::from_secs(1)));
+            assert_eq!(stop_calls.load(Ordering::SeqCst), 1);
+
+            // Contended mutex -> try_lock skips immediately without blocking.
+            let _held = state.tts.lock().await;
+            assert!(!stop_tts_sync_if_initialized(
+                &state,
+                Duration::from_secs(1)
+            ));
+            assert_eq!(stop_calls.load(Ordering::SeqCst), 1);
+        });
+    }
+
+    #[test]
+    fn lib_exit_event_wires_sync_tts_stop() {
+        let lib: String = include_str!("../lib.rs")
+            .lines()
+            .filter(|l| {
+                let t = l.trim_start();
+                !(t.starts_with("///") || t.starts_with("//!") || t.starts_with("//"))
+            })
+            .collect::<Vec<_>>()
+            .join("\n");
+        assert!(
+            lib.contains("tauri::RunEvent::Exit")
+                && lib.contains("crate::commands::quit::stop_tts_sync_on_exit("),
+            "lib.rs RunEvent::Exit must invoke stop_tts_sync_on_exit as a best-effort exit backstop"
+        );
     }
 }

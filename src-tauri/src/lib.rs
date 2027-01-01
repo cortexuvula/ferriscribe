@@ -978,8 +978,13 @@ pub fn run() {
             commands::content_sync::fetch_audio_from_server,
             commands::content_sync::upload_audio_to_server,
         ])
-        .run(app_context())
-        .expect("error while running tauri application");
+        .build(app_context())
+        .expect("error while running tauri application")
+        .run(|app_handle, event| {
+            if let tauri::RunEvent::Exit = event {
+                crate::commands::quit::stop_tts_sync_on_exit(app_handle);
+            }
+        });
 }
 
 // Keep the updater registration shared with the inert builder regression.

@@ -518,6 +518,11 @@ pub(crate) struct LinuxCliTtsBackend<R: CommandRunner> {
     rate: f32,
     volume: f32,
     active_children: Vec<Box<dyn RunningProcess>>,
+    /// Whether `speak()` has been invoked since the last `stop()`. Used by
+    /// `Drop` to cancel any speech still queued in the `speech-dispatcher`
+    /// daemon (`spd-say -C`) without redundantly spawning `spd-say -C` when
+    /// idle or already stopped.
+    spoke_since_stop: bool,
 }
 
 #[cfg_attr(not(all(feature = "local-tts", target_os = "linux")), allow(dead_code))]
@@ -551,6 +556,7 @@ impl<R: CommandRunner> LinuxCliTtsBackend<R> {
                             rate: 1.0,
                             volume: 1.0,
                             active_children: Vec::new(),
+                            spoke_since_stop: false,
                         });
                     }
                     debug!(
@@ -589,6 +595,11 @@ impl<R: CommandRunner> LinuxCliTtsBackend<R> {
             return Err(format!("{program} voice listing exited non-zero"));
         }
         self.voices = self.engine.parse_voices(&output.stdout);
+        if let Some(selected) = &self.selected_voice
+            && !self.voices.iter().any(|v| v.info.id == selected.info.id)
+        {
+            self.selected_voice = None;
+        }
         Ok(&self.voices)
     }
 
@@ -648,6 +659,10 @@ impl<R: CommandRunner> LinuxCliTtsBackend<R> {
 impl<R: CommandRunner> Drop for LinuxCliTtsBackend<R> {
     fn drop(&mut self) {
         self.kill_active_children();
+        if self.engine == LinuxTtsEngine::SpdSay && self.spoke_since_stop {
+            self.spoke_since_stop = false;
+            let _ = self.runner.run_null("spd-say", &["-C"]);
+        }
     }
 }
 
@@ -709,7 +724,10 @@ impl<R: CommandRunner> TtsBackend for LinuxCliTtsBackend<R> {
     }
 
     fn list_voices(&mut self) -> Result<Vec<VoiceInfo>, String> {
-        Ok(self.voices.iter().map(|v| v.info.clone()).collect())
+        // Re-query the CLI engine so newly installed or removed voice packages
+        // are visible immediately without restarting FerriScribe.
+        let voices = self.refresh_voices()?;
+        Ok(voices.iter().map(|v| v.info.clone()).collect())
     }
 
     fn select_voice(&mut self, voice_id: &str) -> Result<(), String> {
@@ -747,15 +765,20 @@ impl<R: CommandRunner> TtsBackend for LinuxCliTtsBackend<R> {
             LinuxTtsEngine::EspeakNg | LinuxTtsEngine::Espeak => text,
         };
 
+        if self.engine == LinuxTtsEngine::SpdSay {
+            self.spoke_since_stop = true;
+        }
         let child = self
             .runner
             .spawn_with_stdin(self.engine.program(), &args, stdin_payload)?;
+        self.spoke_since_stop = true;
         self.active_children.push(child);
         Ok(())
     }
 
     fn stop(&mut self) -> Result<(), String> {
         self.kill_active_children();
+        self.spoke_since_stop = false;
         if self.engine == LinuxTtsEngine::SpdSay {
             self.runner.run_null("spd-say", &["-C"])?;
         }
@@ -1251,6 +1274,159 @@ Chinese (Mandarin, latin as Pinyin) cmn-latn-pinyin            none
             backend.speak("hello", false).unwrap();
         }
         assert_eq!(runner.killed_count.load(Ordering::SeqCst), 1);
+    }
+
+    #[test]
+    fn spd_say_drop_cancels_daemon_when_spoken_without_explicit_stop() {
+        let runner = MockRunner::default();
+        runner.set_capture("spd-say", MockRunner::ok_output(REALISTIC_SPD_SAY_VOICES));
+        {
+            let mut backend = LinuxCliTtsBackend::probe_with_runner(runner.clone()).unwrap();
+            backend.select_voice("English (America)").unwrap();
+            backend.speak("Patient confidential note", false).unwrap();
+        }
+        assert_eq!(runner.killed_count.load(Ordering::SeqCst), 1);
+        let null_calls = runner.null_calls.lock().unwrap();
+        assert_eq!(
+            null_calls.as_slice(),
+            &[("spd-say".to_string(), vec!["-C".to_string()])],
+            "dropping a spoken spd-say backend must cancel speech queued in speech-dispatcher"
+        );
+    }
+
+    #[test]
+    fn spd_say_drop_does_not_cancel_when_idle_or_already_stopped() {
+        // 1. Idle backend dropped without ever speaking -> no spd-say -C spawned.
+        let idle_runner = MockRunner::default();
+        idle_runner.set_capture("spd-say", MockRunner::ok_output(REALISTIC_SPD_SAY_VOICES));
+        {
+            let _backend = LinuxCliTtsBackend::probe_with_runner(idle_runner.clone()).unwrap();
+        }
+        assert!(
+            idle_runner.null_calls.lock().unwrap().is_empty(),
+            "idle spd-say backend drop must not cancel other apps' speech"
+        );
+
+        // 2. Spoken backend explicitly stopped before drop -> exactly one -C call total.
+        let stopped_runner = MockRunner::default();
+        stopped_runner.set_capture("spd-say", MockRunner::ok_output(REALISTIC_SPD_SAY_VOICES));
+        {
+            let mut backend =
+                LinuxCliTtsBackend::probe_with_runner(stopped_runner.clone()).unwrap();
+            backend.select_voice("English (America)").unwrap();
+            backend.speak("hello", false).unwrap();
+            backend.stop().unwrap();
+        }
+        assert_eq!(
+            stopped_runner.null_calls.lock().unwrap().len(),
+            1,
+            "explicit stop + drop must not spawn a redundant second spd-say -C"
+        );
+    }
+
+    #[test]
+    fn list_voices_refreshes_newly_installed_and_removed_voices_without_restart() {
+        let initial_voices = "\
+Pty Language       Age/Gender VoiceName          File                 Other Languages
+ 2  en-us          --/M      English_(America)  gmw/en-US            (en 3)
+";
+        let updated_voices = "\
+Pty Language       Age/Gender VoiceName          File                 Other Languages
+ 2  en-us          --/M      English_(America)  gmw/en-US            (en 3)
+ 5  ar             --/M      Arabic             sem/ar
+";
+        let removed_en_voices = "\
+Pty Language       Age/Gender VoiceName          File                 Other Languages
+ 5  ar             --/M      Arabic             sem/ar
+";
+
+        let runner = MockRunner::default();
+        runner.set_capture("espeak-ng", MockRunner::ok_output(initial_voices));
+        let mut backend = LinuxCliTtsBackend::probe_with_runner(runner.clone()).unwrap();
+
+        let v1 = backend.list_voices().expect("initial list_voices");
+        assert_eq!(v1.len(), 1);
+        assert_eq!(v1[0].id, "gmw/en-US");
+
+        // User installs an Arabic voice package while FerriScribe is running.
+        runner.set_capture("espeak-ng", MockRunner::ok_output(updated_voices));
+        let v2 = backend.list_voices().expect("refreshed list_voices");
+        assert_eq!(v2.len(), 2);
+        assert!(v2.iter().any(|v| v.id == "sem/ar"));
+
+        // Selecting the newly discovered voice succeeds without restart.
+        backend
+            .select_voice("sem/ar")
+            .expect("select newly installed voice");
+        backend
+            .select_voice("gmw/en-US")
+            .expect("select existing voice");
+
+        // User removes the English voice -> disappears on next list_voices() and clears selection.
+        runner.set_capture("espeak-ng", MockRunner::ok_output(removed_en_voices));
+        let v3 = backend.list_voices().expect("post-uninstall list_voices");
+        assert_eq!(v3.len(), 1);
+        assert_eq!(v3[0].id, "sem/ar");
+        assert!(
+            backend.selected_voice.is_none(),
+            "selected_voice must be cleared if removed during voice refresh"
+        );
+    }
+
+    #[cfg(feature = "local-tts")]
+    #[tokio::test]
+    async fn local_tts_provider_drop_stops_linux_espeak_and_spd_say_without_explicit_stop() {
+        use crate::local_tts::LocalTtsProvider;
+        use medical_core::traits::TtsProvider;
+        use medical_core::types::tts::TtsConfig;
+
+        // 1. espeak-ng child is killed+reaped when LocalTtsProvider drops.
+        let espeak_runner = MockRunner::default();
+        espeak_runner.set_capture(
+            "espeak-ng",
+            MockRunner::ok_output(REALISTIC_ESPEAK_NG_VOICES),
+        );
+        let espeak_backend = LinuxCliTtsBackend::probe_with_runner(espeak_runner.clone()).unwrap();
+        let espeak_provider = LocalTtsProvider::from_backend(espeak_backend).unwrap();
+        espeak_provider
+            .synthesize(
+                "Confidential text",
+                TtsConfig {
+                    voice: Some("gmw/en-US".into()),
+                    ..TtsConfig::default()
+                },
+            )
+            .await
+            .expect("espeak synthesize");
+        drop(espeak_provider);
+        assert_eq!(
+            espeak_runner.killed_count.load(Ordering::SeqCst),
+            1,
+            "dropping LocalTtsProvider must kill and reap active espeak-ng child"
+        );
+
+        // 2. spd-say child is killed+reaped AND daemon cancelled (`spd-say -C`) on drop.
+        let spd_runner = MockRunner::default();
+        spd_runner.set_capture("spd-say", MockRunner::ok_output(REALISTIC_SPD_SAY_VOICES));
+        let spd_backend = LinuxCliTtsBackend::probe_with_runner(spd_runner.clone()).unwrap();
+        let spd_provider = LocalTtsProvider::from_backend(spd_backend).unwrap();
+        spd_provider
+            .synthesize(
+                "Confidential text",
+                TtsConfig {
+                    voice: Some("English (America)".into()),
+                    ..TtsConfig::default()
+                },
+            )
+            .await
+            .expect("spd-say synthesize");
+        drop(spd_provider);
+        assert_eq!(spd_runner.killed_count.load(Ordering::SeqCst), 1);
+        assert_eq!(
+            spd_runner.null_calls.lock().unwrap().as_slice(),
+            &[("spd-say".to_string(), vec!["-C".to_string()])],
+            "dropping LocalTtsProvider must cancel spd-say speech in speech-dispatcher"
+        );
     }
 
     #[cfg(feature = "local-tts")]
