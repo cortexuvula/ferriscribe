@@ -37,6 +37,11 @@ export interface TranslationSessionInfo {
   capture_speaker?: TranslationSpeaker | null;
   /** Epoch-ms timestamp when the active capture began, for elapsed recovery. */
   capture_started_at_ms?: number | null;
+  /** True when a stopped utterance WAV is retained on the backend waiting for
+   *  explicit Retry or Discard (after an offline/open-settings or missing-model error). */
+  pending_retry?: boolean;
+  /** Speaker of the retained pending-retry utterance, when `pending_retry` is true. */
+  pending_retry_speaker?: TranslationSpeaker | null;
 }
 
 /** Result of stopping an utterance capture (mirrors `CaptureStopResult` in

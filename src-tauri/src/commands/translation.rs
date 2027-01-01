@@ -52,7 +52,8 @@ use crate::commands::transcription::helpers::{
     load_wav_to_audio_data,
 };
 use crate::state::{
-    AppState, SendCaptureHandle, TranslationCapture, TranslationCaptureSlot, TranslationState,
+    AppState, SendCaptureHandle, StoppedTranslationCapture, TranslationCapture,
+    TranslationCaptureSlot, TranslationState,
 };
 
 /// Maximum characters accepted for a single translation utterance (typed or
@@ -70,7 +71,7 @@ pub const MAX_SESSION_HISTORY_ENTRIES: usize = 500;
 
 /// Snapshot returned by [`translation_get_session`]: the active session
 /// flattened with additive capture-lifecycle fields so the frontend can
-/// recover a live capture after a webview reload.
+/// recover a live capture or a retained retry utterance after a webview reload.
 #[derive(Debug, Clone, serde::Serialize)]
 pub struct TranslationSessionSnapshot {
     #[serde(flatten)]
@@ -81,6 +82,10 @@ pub struct TranslationSessionSnapshot {
     pub capture_speaker: Option<Speaker>,
     #[serde(default)]
     pub capture_started_at_ms: Option<i64>,
+    #[serde(default)]
+    pub pending_retry: bool,
+    #[serde(default)]
+    pub pending_retry_speaker: Option<Speaker>,
 }
 
 /// RAII guard for [`TranslationState::in_flight`]. Decrements on EVERY exit
@@ -205,25 +210,42 @@ pub async fn translation_start_session_inner(
 
     let session =
         TranslationSession::new(provider_lang, patient_lang, TranslationMode::Bidirectional);
-    let mut translation = state.translation.lock().await;
-    if !translation.capture.is_idle() {
-        return Err(AppError::translation(
-            "An utterance capture is in progress — stop it before restarting the session"
-                .to_string(),
-        ));
+    let pending_wav_to_shred = {
+        let mut translation = state.translation.lock().await;
+        match &translation.capture {
+            TranslationCaptureSlot::Idle => {}
+            TranslationCaptureSlot::StoppedPendingRetry(_) => {}
+            TranslationCaptureSlot::Starting { .. }
+            | TranslationCaptureSlot::Active(_)
+            | TranslationCaptureSlot::Processing { .. } => {
+                return Err(AppError::translation(
+                    "An utterance capture is in progress — stop it before restarting the session"
+                        .to_string(),
+                ));
+            }
+        }
+        if translation.in_flight_count() > 0 {
+            return Err(AppError::translation(
+                "An utterance is still being translated — wait for it before changing languages"
+                    .to_string(),
+            ));
+        }
+        let pending_wav =
+            match std::mem::replace(&mut translation.capture, TranslationCaptureSlot::Idle) {
+                TranslationCaptureSlot::StoppedPendingRetry(stopped) => Some(stopped.wav_path),
+                _ => None,
+            };
+        info!(
+            provider_lang = %session.source_lang,
+            patient_lang = %session.target_lang,
+            "Translation session started"
+        );
+        translation.session = Some(session.clone());
+        pending_wav
+    };
+    if let Some(wav_path) = pending_wav_to_shred {
+        shred_stopped_wav_and_clear_marker(state, wav_path).await;
     }
-    if translation.in_flight_count() > 0 {
-        return Err(AppError::translation(
-            "An utterance is still being translated — wait for it before changing languages"
-                .to_string(),
-        ));
-    }
-    info!(
-        provider_lang = %session.source_lang,
-        patient_lang = %session.target_lang,
-        "Translation session started"
-    );
-    translation.session = Some(session.clone());
     Ok(session)
 }
 
@@ -244,18 +266,20 @@ pub async fn translation_get_session_inner(
     let Some(session) = translation.session.clone() else {
         return Ok(None);
     };
-    let (capture_active, capture_speaker, capture_started_at_ms) =
-        translation.capture.ui_snapshot();
+    let snap = translation.capture.ui_snapshot();
     Ok(Some(TranslationSessionSnapshot {
         session,
-        capture_active,
-        capture_speaker,
-        capture_started_at_ms,
+        capture_active: snap.capture_active,
+        capture_speaker: snap.capture_speaker,
+        capture_started_at_ms: snap.capture_started_at_ms,
+        pending_retry: snap.pending_retry,
+        pending_retry_speaker: snap.pending_retry_speaker,
     }))
 }
 
 /// Clear the session history (rejects while a capture or a translation is
-/// mid-flight). Stops any active read-aloud TTS playback.
+/// mid-flight). Cleanly shreds any retained pending-retry WAV and stops any
+/// active read-aloud TTS playback.
 #[tauri::command]
 #[instrument(skip(state), name = "translation::clear_session")]
 pub async fn translation_clear_session(state: tauri::State<'_, AppState>) -> AppResult<()> {
@@ -264,13 +288,18 @@ pub async fn translation_clear_session(state: tauri::State<'_, AppState>) -> App
 
 /// Testable core of [`translation_clear_session`].
 pub async fn translation_clear_session_inner(state: &AppState) -> AppResult<()> {
-    {
+    let pending_wav_to_shred = {
         let mut translation = state.translation.lock().await;
-        if !translation.capture.is_idle() {
-            return Err(AppError::translation(
-                "An utterance capture is in progress — stop it before clearing the session"
-                    .to_string(),
-            ));
+        match &translation.capture {
+            TranslationCaptureSlot::Idle | TranslationCaptureSlot::StoppedPendingRetry(_) => {}
+            TranslationCaptureSlot::Starting { .. }
+            | TranslationCaptureSlot::Active(_)
+            | TranslationCaptureSlot::Processing { .. } => {
+                return Err(AppError::translation(
+                    "An utterance capture is in progress — stop it before clearing the session"
+                        .to_string(),
+                ));
+            }
         }
         if translation.in_flight_count() > 0 {
             return Err(AppError::translation(
@@ -278,7 +307,16 @@ pub async fn translation_clear_session_inner(state: &AppState) -> AppResult<()> 
                     .to_string(),
             ));
         }
+        let pending_wav =
+            match std::mem::replace(&mut translation.capture, TranslationCaptureSlot::Idle) {
+                TranslationCaptureSlot::StoppedPendingRetry(stopped) => Some(stopped.wav_path),
+                _ => None,
+            };
         translation.session = None;
+        pending_wav
+    };
+    if let Some(wav_path) = pending_wav_to_shred {
+        shred_stopped_wav_and_clear_marker(state, wav_path).await;
     }
     stop_tts_if_initialized(state).await;
     info!("Translation session cleared");
@@ -690,16 +728,116 @@ fn shred_utterance_wav(path: &Path) {
     }
 }
 
-/// RAII guard for a stopped utterance's throwaway plaintext WAV.
+/// Clear `active_translation_wav` ONLY when it still points at `expected_path`,
+/// preventing late teardown/cleanup from ever unmasking a newer capture's WAV.
+fn clear_active_translation_wav_if_matches(
+    active_translation_wav: &std::sync::Mutex<Option<std::path::PathBuf>>,
+    expected_path: &Path,
+) {
+    let mut active_wav = active_translation_wav
+        .lock()
+        .unwrap_or_else(|e| e.into_inner());
+    if active_wav.as_deref() == Some(expected_path) {
+        *active_wav = None;
+    }
+}
+
+/// Cancel-safe shred of a stopped utterance WAV + conditional clear of
+/// `active_translation_wav`. Runs inside `tokio::spawn` so dropping the caller
+/// future detaches cleanup to completion.
+async fn shred_stopped_wav_and_clear_marker(state: &AppState, wav_path: std::path::PathBuf) {
+    let active_translation_wav = Arc::clone(&state.active_translation_wav);
+    let _ = tokio::spawn(async move {
+        let wav_for_shred = wav_path.clone();
+        let _ = tokio::task::spawn_blocking(move || shred_utterance_wav(&wav_for_shred)).await;
+        clear_active_translation_wav_if_matches(&active_translation_wav, &wav_path);
+    })
+    .await;
+}
+
+/// Shutdown hook invoked by `quit::settle_recoverable`:
+/// - Shreds any retained `StoppedPendingRetry` plaintext WAV and clears its
+///   `active_translation_wav` marker.
+/// - Arms `cancel_requested = true` on any in-flight `Processing` utterance so
+///   it shreds on exit instead of restoring to `StoppedPendingRetry`.
+///
+/// Returns `true` if a pending retry WAV was shredded or a `Processing` slot
+/// was marked for cancellation.
+pub(crate) async fn shred_pending_retry_for_shutdown(state: &AppState) -> bool {
+    let mut wav_to_shred = None;
+    let mut acted = false;
+    {
+        let mut translation = state.translation.lock().await;
+        match &mut translation.capture {
+            TranslationCaptureSlot::StoppedPendingRetry(_) => {
+                if let TranslationCaptureSlot::StoppedPendingRetry(stopped) =
+                    std::mem::replace(&mut translation.capture, TranslationCaptureSlot::Idle)
+                {
+                    wav_to_shred = Some(stopped.wav_path);
+                    acted = true;
+                }
+            }
+            TranslationCaptureSlot::Processing {
+                cancel_requested, ..
+            } => {
+                *cancel_requested = true;
+                acted = true;
+            }
+            TranslationCaptureSlot::Idle
+            | TranslationCaptureSlot::Starting { .. }
+            | TranslationCaptureSlot::Active(_) => {}
+        }
+    }
+    if let Some(wav_path) = wav_to_shred {
+        shred_stopped_wav_and_clear_marker(state, wav_path).await;
+    }
+    acted
+}
+
+/// Shared cancel-safe cleanup body for [`PendingUtteranceWavGuard`].
+///
+/// Shreds `path` on a blocking worker, clears `active_translation_wav` ONLY if
+/// it still matches `path`, and resets a matching `Processing` slot to `Idle`
+/// (releasing `recording_active` ONLY if `mic_stopping` was still `true`, so a
+/// concurrent medical recording started after the mic closed is never clobbered).
+async fn cleanup_utterance_wav(
+    path: std::path::PathBuf,
+    active_translation_wav: Arc<std::sync::Mutex<Option<std::path::PathBuf>>>,
+    translation: Arc<tokio::sync::Mutex<TranslationState>>,
+    recording_active: Arc<tokio::sync::Mutex<bool>>,
+) {
+    let wav_for_shred = path.clone();
+    let _ = tokio::task::spawn_blocking(move || shred_utterance_wav(&wav_for_shred)).await;
+    clear_active_translation_wav_if_matches(&active_translation_wav, &path);
+    let mut active = recording_active.lock().await;
+    let mut tr = translation.lock().await;
+    if let TranslationCaptureSlot::Processing {
+        wav_path: slot_wav,
+        mic_stopping,
+        ..
+    } = &tr.capture
+        && slot_wav == &path
+    {
+        let release_mic = *mic_stopping;
+        tr.capture = TranslationCaptureSlot::Idle;
+        if release_mic {
+            *active = false;
+        }
+    }
+}
+
+/// RAII guard for a stopped utterance's throwaway plaintext WAV during
+/// `Processing`.
 ///
 /// Guarantees that the WAV is shredded (`shred_and_unlink`),
-/// `active_translation_wav` is cleared, and `recording_active` is released on
-/// EVERY terminal exit path (including panics and dropped futures) unless
-/// explicitly disarmed via [`Self::disarm_for_retry`] right when restoring the
-/// stopped capture back into `TranslationState::capture`.
+/// `active_translation_wav` is conditionally cleared, and the matching
+/// `Processing` slot is reset to `Idle` on EVERY terminal exit path (including
+/// panics and dropped/cancelled futures) unless explicitly disarmed via
+/// [`Self::disarm_for_retry`] right when transitioning to `StoppedPendingRetry`.
 struct PendingUtteranceWavGuard {
     wav_path: Option<std::path::PathBuf>,
     active_translation_wav: Arc<std::sync::Mutex<Option<std::path::PathBuf>>>,
+    translation: Arc<tokio::sync::Mutex<TranslationState>>,
     recording_active: Arc<tokio::sync::Mutex<bool>>,
 }
 
@@ -708,6 +846,7 @@ impl PendingUtteranceWavGuard {
         Self {
             wav_path: Some(wav_path),
             active_translation_wav: Arc::clone(&state.active_translation_wav),
+            translation: Arc::clone(&state.translation),
             recording_active: Arc::clone(&state.recording_active),
         }
     }
@@ -718,17 +857,23 @@ impl PendingUtteranceWavGuard {
             .expect("PendingUtteranceWavGuard already consumed")
     }
 
+    /// Cancel-safe shred + conditional cleanup: spawns the cleanup task via
+    /// `tokio::spawn` BEFORE awaiting its `JoinHandle` (taking `self.wav_path`
+    /// only as ownership transfers into the spawned task). Dropping the caller
+    /// future mid-await detaches cleanup to completion without leaking
+    /// `active_translation_wav` or leaving `Processing` wedged.
     async fn shred_and_release(mut self) {
         if let Some(path) = self.wav_path.take() {
-            let _ = tokio::task::spawn_blocking(move || shred_utterance_wav(&path)).await;
-            {
-                let mut active_wav = self
-                    .active_translation_wav
-                    .lock()
-                    .unwrap_or_else(|e| e.into_inner());
-                *active_wav = None;
-            }
-            *self.recording_active.lock().await = false;
+            let active_translation_wav = Arc::clone(&self.active_translation_wav);
+            let translation = Arc::clone(&self.translation);
+            let recording_active = Arc::clone(&self.recording_active);
+            let handle = tokio::spawn(cleanup_utterance_wav(
+                path,
+                active_translation_wav,
+                translation,
+                recording_active,
+            ));
+            let _ = handle.await;
         }
     }
 }
@@ -739,38 +884,186 @@ impl Drop for PendingUtteranceWavGuard {
             return;
         };
         let active_translation_wav = Arc::clone(&self.active_translation_wav);
+        let translation = Arc::clone(&self.translation);
         let recording_active = Arc::clone(&self.recording_active);
         if let Ok(handle) = tokio::runtime::Handle::try_current() {
-            handle.spawn(async move {
-                let _ = tokio::task::spawn_blocking(move || shred_utterance_wav(&path)).await;
-                {
-                    let mut active_wav = active_translation_wav
-                        .lock()
-                        .unwrap_or_else(|e| e.into_inner());
-                    *active_wav = None;
-                }
-                *recording_active.lock().await = false;
-            });
+            handle.spawn(cleanup_utterance_wav(
+                path,
+                active_translation_wav,
+                translation,
+                recording_active,
+            ));
         } else {
             shred_utterance_wav(&path);
+            clear_active_translation_wav_if_matches(&active_translation_wav, &path);
+            if let (Ok(mut active), Ok(mut tr)) =
+                (recording_active.try_lock(), translation.try_lock())
+                && let TranslationCaptureSlot::Processing {
+                    wav_path: slot_wav,
+                    mic_stopping,
+                    ..
+                } = &tr.capture
+                && slot_wav == &path
             {
-                let mut active_wav = active_translation_wav
-                    .lock()
-                    .unwrap_or_else(|e| e.into_inner());
-                *active_wav = None;
+                let release_mic = *mic_stopping;
+                tr.capture = TranslationCaptureSlot::Idle;
+                if release_mic {
+                    *active = false;
+                }
             }
-            if let Ok(mut active) = recording_active.try_lock() {
+        }
+    }
+}
+
+/// RAII drop guard for `translation_capture_start` after claiming
+/// `recording_active = true` and `TranslationCaptureSlot::Starting`.
+///
+/// Disarmed ONLY upon `publish_or_cancel_started_capture` or
+/// `abort_starting_if_cancelled` so any early return, panic, or dropped/cancelled
+/// future across `.await` points always shreds any created WAV, conditionally
+/// clears `active_translation_wav`, resets `Starting -> Idle`, and releases
+/// `recording_active`.
+struct StartingCaptureGuard {
+    armed: bool,
+    wav_path: Option<std::path::PathBuf>,
+    recording_active: Arc<tokio::sync::Mutex<bool>>,
+    translation: Arc<tokio::sync::Mutex<TranslationState>>,
+    active_translation_wav: Arc<std::sync::Mutex<Option<std::path::PathBuf>>>,
+}
+
+impl StartingCaptureGuard {
+    fn new(state: &AppState) -> Self {
+        Self {
+            armed: true,
+            wav_path: None,
+            recording_active: Arc::clone(&state.recording_active),
+            translation: Arc::clone(&state.translation),
+            active_translation_wav: Arc::clone(&state.active_translation_wav),
+        }
+    }
+
+    fn set_wav_path(&mut self, path: std::path::PathBuf) {
+        self.wav_path = Some(path);
+    }
+
+    fn disarm(&mut self) {
+        self.armed = false;
+        self.wav_path = None;
+    }
+
+    /// Cancel-safe rollback used on startup errors before publishing the
+    /// capture. Returns `true` if `cancel_requested` had been armed on
+    /// `Starting` before rollback cleared it.
+    async fn rollback_and_check_cancelled(mut self) -> bool {
+        self.armed = false;
+        let wav_path = self.wav_path.take();
+        let recording_active = Arc::clone(&self.recording_active);
+        let translation = Arc::clone(&self.translation);
+        let active_translation_wav = Arc::clone(&self.active_translation_wav);
+        tokio::spawn(async move {
+            if let Some(ref path) = wav_path {
+                let path_clone = path.clone();
+                let _ = tokio::task::spawn_blocking(move || shred_utterance_wav(&path_clone)).await;
+                clear_active_translation_wav_if_matches(&active_translation_wav, path);
+            }
+            let mut active = recording_active.lock().await;
+            let mut tr = translation.lock().await;
+            let was_cancelled = matches!(
+                tr.capture,
+                TranslationCaptureSlot::Starting {
+                    cancel_requested: true,
+                    ..
+                }
+            );
+            if matches!(tr.capture, TranslationCaptureSlot::Starting { .. }) {
+                tr.capture = TranslationCaptureSlot::Idle;
+                *active = false;
+            }
+            was_cancelled
+        })
+        .await
+        .unwrap_or(false)
+    }
+}
+
+impl Drop for StartingCaptureGuard {
+    fn drop(&mut self) {
+        if !self.armed {
+            return;
+        }
+        self.armed = false;
+        let wav_path = self.wav_path.take();
+        let recording_active = Arc::clone(&self.recording_active);
+        let translation = Arc::clone(&self.translation);
+        let active_translation_wav = Arc::clone(&self.active_translation_wav);
+        if let Ok(handle) = tokio::runtime::Handle::try_current() {
+            handle.spawn(async move {
+                if let Some(ref path) = wav_path {
+                    let path_clone = path.clone();
+                    let _ =
+                        tokio::task::spawn_blocking(move || shred_utterance_wav(&path_clone)).await;
+                    clear_active_translation_wav_if_matches(&active_translation_wav, path);
+                }
+                let mut active = recording_active.lock().await;
+                let mut tr = translation.lock().await;
+                if matches!(tr.capture, TranslationCaptureSlot::Starting { .. }) {
+                    tr.capture = TranslationCaptureSlot::Idle;
+                    *active = false;
+                }
+            });
+        } else {
+            if let Some(ref path) = wav_path {
+                shred_utterance_wav(path);
+                clear_active_translation_wav_if_matches(&active_translation_wav, path);
+            }
+            if let (Ok(mut active), Ok(mut tr)) =
+                (recording_active.try_lock(), translation.try_lock())
+                && matches!(tr.capture, TranslationCaptureSlot::Starting { .. })
+            {
+                tr.capture = TranslationCaptureSlot::Idle;
                 *active = false;
             }
         }
     }
 }
 
+/// Atomically release `recording_active = false` and clear `mic_stopping` on
+/// the matching `Processing` slot immediately after `stop_capture_stream_keep_wav`
+/// drops the live cpal handle.
+async fn release_mic_after_stop(state: &AppState, expected_wav: &Path) {
+    let mut active = state.recording_active.lock().await;
+    let mut tr = state.translation.lock().await;
+    if let TranslationCaptureSlot::Processing {
+        wav_path: slot_wav,
+        mic_stopping,
+        ..
+    } = &mut tr.capture
+        && slot_wav == expected_wav
+        && *mic_stopping
+    {
+        *mic_stopping = false;
+        *active = false;
+    }
+}
+
+/// Check whether `translation_capture_cancel` or shutdown armed
+/// `cancel_requested = true` on the active `Processing` slot for `expected_wav`.
+async fn is_processing_cancelled(state: &AppState, expected_wav: &Path) -> bool {
+    let tr = state.translation.lock().await;
+    matches!(
+        &tr.capture,
+        TranslationCaptureSlot::Processing {
+            wav_path: slot_wav,
+            cancel_requested: true,
+            ..
+        } if slot_wav == expected_wav
+    )
+}
+
 /// Stop the live audio stream (if still running) on `spawn_blocking` and
 /// return the final `CaptureHealthSnapshot`, leaving the throwaway WAV intact
-/// on disk (protected by `active_translation_wav` and `recording_active`) until
-/// preflight, STT, and translation decide whether to shred it or retain it for
-/// retry.
+/// on disk (protected by `active_translation_wav`) until preflight, STT, and
+/// translation decide whether to shred it or retain it in `StoppedPendingRetry`.
 async fn stop_capture_stream_keep_wav(
     capture: &mut TranslationCapture,
 ) -> AppResult<Option<CaptureHealthSnapshot>> {
@@ -793,65 +1086,83 @@ async fn stop_capture_stream_keep_wav(
     Ok(health_snap)
 }
 
-/// Restore a stopped capture (with its WAV still intact on disk) back into
-/// `state.translation.capture` so a subsequent retry of
+/// Transition a `Processing` capture whose WAV is still intact on disk into
+/// `TranslationCaptureSlot::StoppedPendingRetry` so a subsequent retry of
 /// `translation_capture_stop` (e.g. after bringing the AI/STT server online or
 /// selecting a model) can process the spoken utterance, or
-/// `translation_capture_cancel` can shred it.
+/// `translation_capture_cancel` / shutdown can shred it.
 ///
 /// Must be called while the caller's [`InFlightGuard`] is still alive so
-/// session clear/restart cannot race the restoration. If the slot is no longer
-/// idle or the session vanished, falls back to shredding the WAV immediately.
+/// session clear/restart cannot race the transition. If `cancel_requested` was
+/// armed while processing, the slot no longer matches, or the session vanished,
+/// shreds the WAV immediately instead of restoring.
 async fn restore_stopped_capture_for_retry(
     state: &AppState,
-    capture: TranslationCapture,
+    stopped: StoppedTranslationCapture,
     wav_guard: PendingUtteranceWavGuard,
 ) {
     let mut translation = state.translation.lock().await;
-    if translation.capture.is_idle() && translation.session.is_some() {
+    let can_retain = translation.session.is_some()
+        && matches!(
+            &translation.capture,
+            TranslationCaptureSlot::Processing {
+                wav_path: slot_wav,
+                cancel_requested: false,
+                ..
+            } if slot_wav == &stopped.wav_path
+        );
+    if can_retain {
         let _retained_wav = wav_guard.disarm_for_retry();
-        translation.capture = TranslationCaptureSlot::Active(capture);
+        translation.capture = TranslationCaptureSlot::StoppedPendingRetry(stopped);
     } else {
         drop(translation);
         wav_guard.shred_and_release().await;
     }
 }
 
-/// Drop `capture`'s audio handle, shred its throwaway WAV, clear
+/// Drop `capture`'s audio handle, shred its throwaway WAV, conditionally clear
 /// `active_translation_wav`, and atomically reset `translation.capture` to
-/// `Idle` + release `recording_active`. Used when `translation_capture_start`
-/// aborts on `cancel_requested` or vanished session so
-/// `translation_capture_cancel` cannot observe `Idle` before WAV shredding and
-/// `recording_active` release finish.
+/// `Idle` + release `recording_active`. Runs inside `tokio::spawn` so it is
+/// cancel-safe even if the caller future is dropped mid-teardown.
 async fn teardown_starting_capture_and_release(state: &AppState, capture: TranslationCapture) {
-    let TranslationCapture {
-        handle: mut wrapper,
-        wav_path,
-        ..
-    } = capture;
-    let drop_only = SendCaptureHandle(wrapper.0.take(), None);
-    let _ = tokio::task::spawn_blocking(move || drop(drop_only)).await;
-    let _ = tokio::task::spawn_blocking(move || shred_utterance_wav(&wav_path)).await;
-    set_active_translation_wav(state, None);
-    // Lock order: `recording_active` then `translation` (nothing holds
-    // `translation` while locking `recording_active`). Setting `Idle` and
-    // `*active = false` together guarantees a waiting `capture_cancel` never
-    // returns while `recording_active` is still true.
-    let mut active = state.recording_active.lock().await;
-    let mut translation = state.translation.lock().await;
-    translation.capture = TranslationCaptureSlot::Idle;
-    *active = false;
+    let active_translation_wav = Arc::clone(&state.active_translation_wav);
+    let recording_active = Arc::clone(&state.recording_active);
+    let translation = Arc::clone(&state.translation);
+    let _ = tokio::spawn(async move {
+        let TranslationCapture {
+            handle: mut wrapper,
+            wav_path,
+            ..
+        } = capture;
+        let drop_only = SendCaptureHandle(wrapper.0.take(), None);
+        let _ = tokio::task::spawn_blocking(move || drop(drop_only)).await;
+        let wav_for_shred = wav_path.clone();
+        let _ = tokio::task::spawn_blocking(move || shred_utterance_wav(&wav_for_shred)).await;
+        clear_active_translation_wav_if_matches(&active_translation_wav, &wav_path);
+        // Lock order: `recording_active` then `translation` (nothing holds
+        // `translation` while locking `recording_active`). Setting `Idle` and
+        // `*active = false` together guarantees a waiting `capture_cancel` never
+        // returns while `recording_active` is still true.
+        let mut active = recording_active.lock().await;
+        let mut tr = translation.lock().await;
+        if matches!(tr.capture, TranslationCaptureSlot::Starting { .. }) {
+            tr.capture = TranslationCaptureSlot::Idle;
+            *active = false;
+        }
+    })
+    .await;
 }
 
 /// Atomically publish a newly opened capture or honor a `cancel_requested`
 /// flag / vanished session that arrived while in `Starting`.
 ///
-/// Returns `Err(AppError::Cancelled)` when cancelled during startup (never
-/// `Ok(())`, which would trick callers into transitioning to `recording` over
-/// an idle backend).
+/// Disarms `start_guard` inside the state transition so there is no gap where
+/// neither `start_guard` nor teardown owns cleanup. Returns
+/// `Err(AppError::Cancelled)` when cancelled during startup (never `Ok(())`).
 async fn publish_or_cancel_started_capture(
     state: &AppState,
     prepared: TranslationCapture,
+    start_guard: &mut StartingCaptureGuard,
 ) -> AppResult<()> {
     enum PublishOutcome {
         Published,
@@ -867,8 +1178,7 @@ async fn publish_or_cancel_started_capture(
             } => {
                 // Keep `Starting { cancel_requested: true }` armed until
                 // `teardown_starting_capture_and_release` finishes shredding
-                // and releasing `recording_active`. Note `ui_snapshot()`
-                // already reports `(false, None, None)` for this state.
+                // and releasing `recording_active`.
                 PublishOutcome::Cancelled(Box::new(prepared))
             }
             TranslationCaptureSlot::Starting {
@@ -876,6 +1186,7 @@ async fn publish_or_cancel_started_capture(
                 ..
             } if translation.session.is_some() => {
                 translation.capture = TranslationCaptureSlot::Active(prepared);
+                start_guard.disarm();
                 PublishOutcome::Published
             }
             _ => PublishOutcome::NoSession(Box::new(prepared)),
@@ -884,11 +1195,13 @@ async fn publish_or_cancel_started_capture(
     match outcome {
         PublishOutcome::Published => Ok(()),
         PublishOutcome::Cancelled(leftover) => {
+            start_guard.disarm();
             teardown_starting_capture_and_release(state, *leftover).await;
             info!("Translation utterance capture cancelled during startup");
             Err(AppError::Cancelled)
         }
         PublishOutcome::NoSession(leftover) => {
+            start_guard.disarm();
             teardown_starting_capture_and_release(state, *leftover).await;
             Err(AppError::translation(
                 "No translation session is active — pick both languages first".to_string(),
@@ -943,7 +1256,8 @@ async fn ensure_private_translation_dir(data_dir: &Path) -> AppResult<std::path:
 
 /// Stop an active [`TranslationCapture`], optionally read its WAV samples,
 /// unconditionally shred the plaintext WAV inside `spawn_blocking`, clear the
-/// live-WAV exclusion slot, and ONLY THEN release `AppState::recording_active`.
+/// live-WAV exclusion slot (if matching), and ONLY THEN reset `Processing` to
+/// `Idle` and release `AppState::recording_active`.
 ///
 /// Even if dropping `CaptureHandle` panics (causing a `JoinError`), the WAV is
 /// still shredded on a blocking worker and `recording_active` is still
@@ -986,10 +1300,21 @@ async fn finalize_and_shred_capture(
     .map_err(crate::commands::join_err)
     .and_then(|r| r);
 
-    // Clear the live-WAV marker and release the shared capture slot ONLY AFTER
-    // the audio stream has closed and the plaintext WAV has been shredded.
-    set_active_translation_wav(state, None);
-    *state.recording_active.lock().await = false;
+    // Clear the live-WAV marker (only if matching), reset Processing -> Idle,
+    // and release the shared capture slot ONLY AFTER the audio stream has
+    // closed and the plaintext WAV has been shredded.
+    clear_active_translation_wav_if_matches(&state.active_translation_wav, &wav_path);
+    {
+        let mut active = state.recording_active.lock().await;
+        let mut tr = state.translation.lock().await;
+        if matches!(
+            &tr.capture,
+            TranslationCaptureSlot::Processing { wav_path: p, .. } if p == &wav_path
+        ) {
+            tr.capture = TranslationCaptureSlot::Idle;
+        }
+        *active = false;
+    }
 
     drop_res?;
     if let Some(ref snap) = health_snap
@@ -1003,7 +1328,8 @@ async fn finalize_and_shred_capture(
 
 /// Begin capturing an utterance from the configured input device for the
 /// given speaker. Fails if a medical recording (or another translation
-/// capture) is already in progress — audio capture is single-slot app-wide.
+/// capture / pending retry utterance) is already in progress — audio capture
+/// is single-slot app-wide.
 #[tauri::command]
 #[instrument(skip(app, state), name = "translation::capture_start", fields(speaker = ?speaker))]
 pub async fn translation_capture_start(
@@ -1044,10 +1370,26 @@ pub async fn translation_capture_start(
             ));
         }
         let mut translation = state.translation.lock().await;
-        if translation.session.is_none() || !translation.capture.is_idle() {
+        if translation.session.is_none() {
             return Err(AppError::translation(
                 "No translation session is active — pick both languages first".to_string(),
             ));
+        }
+        match &translation.capture {
+            TranslationCaptureSlot::Idle => {}
+            TranslationCaptureSlot::StoppedPendingRetry(_) => {
+                return Err(AppError::translation(
+                    "A recorded utterance is waiting to be retried or discarded — retry or discard it before starting a new capture"
+                        .to_string(),
+                ));
+            }
+            TranslationCaptureSlot::Starting { .. }
+            | TranslationCaptureSlot::Active(_)
+            | TranslationCaptureSlot::Processing { .. } => {
+                return Err(AppError::audio(
+                    "Audio capture is already in progress".to_string(),
+                ));
+            }
         }
         *active = true;
         translation.capture = TranslationCaptureSlot::Starting {
@@ -1057,42 +1399,29 @@ pub async fn translation_capture_start(
         };
     }
 
+    // RAII guard ensures any panic, cancellation, or early error across the
+    // awaits below rolls back `Starting -> Idle`, shreds any created WAV,
+    // clears `active_translation_wav`, and releases `recording_active`.
+    let mut start_guard = StartingCaptureGuard::new(&state);
+
     // Stop any playing read-aloud TTS before opening the mic so acoustic
     // feedback cannot contaminate the new utterance. Immediately check if a
     // cancel arrived while TTS was stopping.
     stop_tts_if_initialized(&state).await;
     if abort_starting_if_cancelled(&state).await {
+        start_guard.disarm();
         return Err(AppError::Cancelled);
     }
 
-    // Reset Starting -> Idle, shred any partially created WAV, clear active
-    // WAV marker, and release `recording_active` atomically on any error before
-    // the capture is published. If cancel arrived concurrently, surface
-    // `AppError::Cancelled` instead of a spurious device error.
+    // Roll back `Starting` via `start_guard` on any error before the capture is
+    // published. If cancel arrived concurrently, surface `AppError::Cancelled`
+    // instead of a spurious device error.
     macro_rules! try_or_release {
-        ($state:expr, $wav:expr, $expr:expr) => {
+        ($guard:expr, $expr:expr) => {
             match $expr {
                 Ok(v) => v,
                 Err(e) => {
-                    if let Some(path) = $wav {
-                        let _ =
-                            tokio::task::spawn_blocking(move || shred_utterance_wav(&path)).await;
-                    }
-                    set_active_translation_wav(&$state, None);
-                    let was_cancelled = {
-                        let mut active = $state.recording_active.lock().await;
-                        let mut translation = $state.translation.lock().await;
-                        let cancelled = matches!(
-                            translation.capture,
-                            TranslationCaptureSlot::Starting {
-                                cancel_requested: true,
-                                ..
-                            }
-                        );
-                        translation.capture = TranslationCaptureSlot::Idle;
-                        *active = false;
-                        cancelled
-                    };
+                    let was_cancelled = $guard.rollback_and_check_cancelled().await;
                     return Err(if was_cancelled {
                         AppError::Cancelled
                     } else {
@@ -1104,26 +1433,23 @@ pub async fn translation_capture_start(
     }
 
     // Load AppConfig ONCE for both capture device/rate AND prewarm model.
-    let config = try_or_release!(
-        state,
-        None::<std::path::PathBuf>,
-        load_app_config(&state.db, "translation").await
-    );
+    let config = try_or_release!(start_guard, load_app_config(&state.db, "translation").await);
     let input_device_name = config.input_device.clone().filter(|s| !s.is_empty());
     let sample_rate = config.sample_rate;
 
     // Private 0700 directory under app data dir (never /tmp, never recordings
     // dir — rejects symlinks and runs off the async worker).
     let wav_dir = try_or_release!(
-        state,
-        None::<std::path::PathBuf>,
+        start_guard,
         ensure_private_translation_dir(&state.data_dir).await
     );
     if abort_starting_if_cancelled(&state).await {
+        start_guard.disarm();
         return Err(AppError::Cancelled);
     }
     let wav_path = wav_dir.join(format!("utterance-{}.wav", Uuid::new_v4()));
     set_active_translation_wav(&state, Some(wav_path.clone()));
+    start_guard.set_wav_path(wav_path.clone());
 
     // Start capture on a dedicated std::thread so the !Send CaptureHandle
     // never crosses a thread boundary (same pattern as `start_recording`).
@@ -1153,15 +1479,15 @@ pub async fn translation_capture_start(
     });
 
     let (send_handle, waveform_rx) = try_or_release!(
-        state,
-        Some(wav_path.clone()),
+        start_guard,
         tokio::task::spawn_blocking(move || {
             rx.recv()
                 .map_err(|_| AppError::audio("Audio capture thread panicked".to_string()))
                 .and_then(|r| r)
         })
         .await
-        .map_err(|e| AppError::audio(format!("capture join: {e}")))?
+        .map_err(|e| AppError::audio(format!("capture join: {e}")))
+        .and_then(|r| r)
     );
 
     // Publish the capture atomically under the session lock, honoring any
@@ -1173,7 +1499,7 @@ pub async fn translation_capture_start(
         started_at: Instant::now(),
         started_at_ms,
     };
-    publish_or_cancel_started_capture(&state, prepared).await?;
+    publish_or_cancel_started_capture(&state, prepared, &mut start_guard).await?;
 
     info!(
         speaker = ?speaker,
@@ -1236,13 +1562,16 @@ pub async fn translation_capture_cancel_inner(state: &AppState) -> AppResult<()>
     let mut tts_stopped = false;
 
     loop {
-        // Arm `cancel_requested = true` (or take `Active`) BEFORE awaiting
-        // `stop_tts_if_initialized` so cancellation takes effect immediately
-        // without racing an OS TTS stop against `translation_capture_start`.
+        // Arm `cancel_requested = true` (or take `Active` / `StoppedPendingRetry`)
+        // BEFORE awaiting `stop_tts_if_initialized` so cancellation takes effect
+        // immediately without racing an OS TTS stop against capture_start or
+        // capture_stop.
         enum CancelStep {
             Idle,
-            StartingArmed,
-            Taken(Box<TranslationCapture>),
+            WaitTeardown,
+            ProcessingArmed,
+            TakenLive(Box<TranslationCapture>),
+            TakenPendingRetry(std::path::PathBuf),
         }
         let step = {
             let mut translation = state.translation.lock().await;
@@ -1252,13 +1581,42 @@ pub async fn translation_capture_cancel_inner(state: &AppState) -> AppResult<()>
                     cancel_requested, ..
                 } => {
                     *cancel_requested = true;
-                    CancelStep::StartingArmed
+                    CancelStep::WaitTeardown
                 }
                 TranslationCaptureSlot::Active(_) => {
+                    let placeholder = match &translation.capture {
+                        TranslationCaptureSlot::Active(c) => TranslationCaptureSlot::Processing {
+                            speaker: c.speaker.clone(),
+                            wav_path: c.wav_path.clone(),
+                            cancel_requested: true,
+                            mic_stopping: true,
+                        },
+                        _ => unreachable!(),
+                    };
+                    match std::mem::replace(&mut translation.capture, placeholder) {
+                        TranslationCaptureSlot::Active(capture) => {
+                            CancelStep::TakenLive(Box::new(capture))
+                        }
+                        _ => unreachable!(),
+                    }
+                }
+                TranslationCaptureSlot::Processing {
+                    cancel_requested,
+                    mic_stopping,
+                    ..
+                } => {
+                    *cancel_requested = true;
+                    if *mic_stopping {
+                        CancelStep::WaitTeardown
+                    } else {
+                        CancelStep::ProcessingArmed
+                    }
+                }
+                TranslationCaptureSlot::StoppedPendingRetry(_) => {
                     match std::mem::replace(&mut translation.capture, TranslationCaptureSlot::Idle)
                     {
-                        TranslationCaptureSlot::Active(capture) => {
-                            CancelStep::Taken(Box::new(capture))
+                        TranslationCaptureSlot::StoppedPendingRetry(stopped) => {
+                            CancelStep::TakenPendingRetry(stopped.wav_path)
                         }
                         _ => unreachable!(),
                     }
@@ -1273,18 +1631,26 @@ pub async fn translation_capture_cancel_inner(state: &AppState) -> AppResult<()>
 
         match step {
             CancelStep::Idle => return Ok(()),
-            CancelStep::Taken(capture) => {
+            CancelStep::ProcessingArmed => {
+                info!("Translation utterance processing marked for cancellation");
+                return Ok(());
+            }
+            CancelStep::TakenLive(capture) => {
                 let _ = finalize_and_shred_capture(state, *capture, false).await;
                 info!("Translation utterance capture cancelled");
                 return Ok(());
             }
-            CancelStep::StartingArmed => {
+            CancelStep::TakenPendingRetry(wav_path) => {
+                shred_stopped_wav_and_clear_marker(state, wav_path).await;
+                info!("Pending retry translation utterance discarded");
+                return Ok(());
+            }
+            CancelStep::WaitTeardown => {
                 if Instant::now() >= deadline {
-                    // `translation_capture_start` still owns
-                    // `cancel_requested = true` and will tear down as soon as
-                    // its device open thread returns.
+                    // `translation_capture_start` or mic-stop teardown still
+                    // owns `cancel_requested = true` and will finish cleaning up.
                     warn!(
-                        "translation_capture_cancel: capture startup still pending; cancel flag remains armed"
+                        "translation_capture_cancel: capture teardown still pending; cancel flag remains armed"
                     );
                     return Ok(());
                 }
@@ -1397,20 +1763,25 @@ async fn transcribe_utterance(
         return Ok(Utterance::Refused(COHERE_LANGUAGE_ERROR.to_string()));
     }
 
-    if let Err(AppError::SttProvider { message, .. }) =
-        language_guard(&mut dispatch, &config, Some(speaker_language)).await
-    {
-        return Ok(Utterance::Refused(message));
-    }
-
-    // Fail fast (3 s) when remote STT is offline instead of waiting out the
-    // full upload connect timeout.
+    // Fail fast (3 s) when remote STT is offline BEFORE `language_guard`:
+    // when paired with `stt_remote_engine: None` and speaking a Cohere-refused
+    // language (e.g. Hindi/Russian), `language_guard` probes
+    // `/v1/stt/capabilities` and wraps connectivity errors into
+    // `AppError::SttProvider`, which would otherwise turn into
+    // `Utterance::Refused` and shred the WAV instead of returning
+    // `EndpointOffline` and preserving it for retry.
     crate::commands::providers::preflight_for_command(
         state,
         medical_core::preflight::CommandKind::Transcribe,
         &config,
     )
     .await?;
+
+    if let Err(AppError::SttProvider { message, .. }) =
+        language_guard(&mut dispatch, &config, Some(speaker_language)).await
+    {
+        return Ok(Utterance::Refused(message));
+    }
 
     let stt_config = SttConfig {
         language: Some(speaker_language.to_owned()),
@@ -1440,23 +1811,25 @@ async fn transcribe_utterance(
     )))
 }
 
-/// Wait out an in-flight `Starting` capture, then atomically take the `Active`
-/// capture, acquire an [`InFlightGuard`], and snapshot the session's
-/// `(source_lang, target_lang)` under a single `state.translation.lock()`.
+enum TakenStopCapture {
+    Live(Box<TranslationCapture>),
+    Retry(StoppedTranslationCapture),
+}
+
+/// Wait out an in-flight `Starting` capture, then atomically transition an
+/// `Active` or `StoppedPendingRetry` capture into `Processing`, acquire an
+/// [`InFlightGuard`], and snapshot the session's `(source_lang, target_lang)`
+/// under a single `state.translation.lock()`.
 async fn take_capture_for_stop(
     state: &AppState,
-) -> AppResult<(TranslationCapture, String, String, InFlightGuard)> {
+) -> AppResult<(TakenStopCapture, String, String, InFlightGuard)> {
     const POLL_MS: u64 = 25;
     const MAX_WAIT_SECS: u64 = 15;
     let deadline = Instant::now() + Duration::from_secs(MAX_WAIT_SECS);
 
     loop {
         enum WaitAction {
-            Ready(
-                Box<TranslationCapture>,
-                Option<(String, String)>,
-                InFlightGuard,
-            ),
+            Ready(TakenStopCapture, Option<(String, String)>, InFlightGuard),
             WaitStarting,
             NotRunning,
         }
@@ -1464,8 +1837,9 @@ async fn take_capture_for_stop(
         let action = {
             let mut translation = state.translation.lock().await;
             match &translation.capture {
-                TranslationCaptureSlot::Idle => WaitAction::NotRunning,
-                TranslationCaptureSlot::Starting {
+                TranslationCaptureSlot::Idle
+                | TranslationCaptureSlot::Processing { .. }
+                | TranslationCaptureSlot::Starting {
                     cancel_requested: true,
                     ..
                 } => WaitAction::NotRunning,
@@ -1474,10 +1848,16 @@ async fn take_capture_for_stop(
                     ..
                 } => WaitAction::WaitStarting,
                 TranslationCaptureSlot::Active(_) => {
-                    let capture = match std::mem::replace(
-                        &mut translation.capture,
-                        TranslationCaptureSlot::Idle,
-                    ) {
+                    let placeholder = match &translation.capture {
+                        TranslationCaptureSlot::Active(c) => TranslationCaptureSlot::Processing {
+                            speaker: c.speaker.clone(),
+                            wav_path: c.wav_path.clone(),
+                            cancel_requested: false,
+                            mic_stopping: true,
+                        },
+                        _ => unreachable!(),
+                    };
+                    let capture = match std::mem::replace(&mut translation.capture, placeholder) {
                         TranslationCaptureSlot::Active(c) => c,
                         _ => unreachable!(),
                     };
@@ -1486,17 +1866,47 @@ async fn take_capture_for_stop(
                         Speaker::Patient => (s.target_lang.clone(), s.source_lang.clone()),
                     });
                     let guard = InFlightGuard::acquire(&translation.in_flight);
-                    WaitAction::Ready(Box::new(capture), pair, guard)
+                    WaitAction::Ready(TakenStopCapture::Live(Box::new(capture)), pair, guard)
+                }
+                TranslationCaptureSlot::StoppedPendingRetry(_) => {
+                    let placeholder = match &translation.capture {
+                        TranslationCaptureSlot::StoppedPendingRetry(s) => {
+                            TranslationCaptureSlot::Processing {
+                                speaker: s.speaker.clone(),
+                                wav_path: s.wav_path.clone(),
+                                cancel_requested: false,
+                                mic_stopping: false,
+                            }
+                        }
+                        _ => unreachable!(),
+                    };
+                    let stopped = match std::mem::replace(&mut translation.capture, placeholder) {
+                        TranslationCaptureSlot::StoppedPendingRetry(s) => s,
+                        _ => unreachable!(),
+                    };
+                    let pair = translation.session.as_ref().map(|s| match stopped.speaker {
+                        Speaker::Provider => (s.source_lang.clone(), s.target_lang.clone()),
+                        Speaker::Patient => (s.target_lang.clone(), s.source_lang.clone()),
+                    });
+                    let guard = InFlightGuard::acquire(&translation.in_flight);
+                    WaitAction::Ready(TakenStopCapture::Retry(stopped), pair, guard)
                 }
             }
         };
 
         match action {
-            WaitAction::Ready(capture, Some((source, target)), guard) => {
-                return Ok((*capture, source, target, guard));
+            WaitAction::Ready(taken, Some((source, target)), guard) => {
+                return Ok((taken, source, target, guard));
             }
-            WaitAction::Ready(capture, None, _guard) => {
+            WaitAction::Ready(TakenStopCapture::Live(capture), None, _guard) => {
                 let _ = finalize_and_shred_capture(state, *capture, false).await;
+                return Err(AppError::translation(
+                    "No translation session is active".to_string(),
+                ));
+            }
+            WaitAction::Ready(TakenStopCapture::Retry(stopped), None, _guard) => {
+                let wav_guard = PendingUtteranceWavGuard::new(state, stopped.wav_path);
+                wav_guard.shred_and_release().await;
                 return Err(AppError::translation(
                     "No translation session is active".to_string(),
                 ));
@@ -1575,58 +1985,120 @@ pub async fn translation_capture_stop(
     translation_capture_stop_inner(&state, Some(&app)).await
 }
 
+/// Whether an error from `validate_translation_ai_ready` is retryable and
+/// should retain the stopped utterance WAV in `StoppedPendingRetry` (ONLY
+/// `EndpointOffline`, missing AI model, or missing AI provider — NOT
+/// `Database`/`Config` or non-retryable errors).
+fn is_retryable_ai_readiness_error(err: &AppError) -> bool {
+    matches!(
+        err,
+        AppError::EndpointOffline { .. } | AppError::AiProvider { .. }
+    )
+}
+
 /// Testable core of [`translation_capture_stop`].
 pub(crate) async fn translation_capture_stop_inner(
     state: &AppState,
     app: Option<&tauri::AppHandle>,
 ) -> AppResult<CaptureStopResult> {
-    let (mut capture, source_lang, target_lang, in_flight) = take_capture_for_stop(state).await?;
-    let wav_guard = PendingUtteranceWavGuard::new(state, capture.wav_path.clone());
-    let capture_secs = capture.started_at.elapsed().as_secs_f64();
-    let speaker = capture.speaker.clone();
-    let captured_at =
-        DateTime::from_timestamp_millis(capture.started_at_ms).unwrap_or_else(Utc::now);
+    let (taken, source_lang, target_lang, in_flight) = take_capture_for_stop(state).await?;
 
-    info!(
-        speaker = ?speaker,
-        capture_secs,
-        "Translation utterance capture stopped"
-    );
+    let (stopped, wav_guard) = match taken {
+        TakenStopCapture::Live(mut capture) => {
+            let wav_guard = PendingUtteranceWavGuard::new(state, capture.wav_path.clone());
+            let capture_secs = capture.started_at.elapsed().as_secs_f64();
+            let speaker = capture.speaker.clone();
+            let started_at_ms = capture.started_at_ms;
+            let wav_path = capture.wav_path.clone();
 
-    // Always stop the live mic stream immediately so we never keep recording
-    // room audio during preflight, STT, or an offline-retry dialog.
-    let health_snap = match stop_capture_stream_keep_wav(&mut capture).await {
-        Ok(snap) => snap,
-        Err(e) => {
-            wav_guard.shred_and_release().await;
-            return Err(e);
+            info!(
+                speaker = ?speaker,
+                capture_secs,
+                "Translation utterance capture stopped"
+            );
+
+            // Always stop the live mic stream immediately and release
+            // `recording_active = false` as soon as the cpal handle drops,
+            // so the tray indicator clears, quit/close/restart are never
+            // falsely blocked, and `audio.rs` can never race STT/LLM.
+            let stop_res = stop_capture_stream_keep_wav(&mut capture).await;
+            release_mic_after_stop(state, &wav_path).await;
+            let health_snap = match stop_res {
+                Ok(snap) => snap,
+                Err(e) => {
+                    wav_guard.shred_and_release().await;
+                    return Err(e);
+                }
+            };
+            let no_speech_signal = health_snap
+                .as_ref()
+                .is_some_and(|h| h.total_samples > 0 && !h.has_signal);
+            let stream_error = health_snap.and_then(|h| h.stream_error);
+            (
+                StoppedTranslationCapture {
+                    wav_path,
+                    speaker,
+                    capture_secs,
+                    started_at_ms,
+                    no_speech_signal,
+                    stream_error,
+                },
+                wav_guard,
+            )
+        }
+        TakenStopCapture::Retry(stopped) => {
+            let wav_guard = PendingUtteranceWavGuard::new(state, stopped.wav_path.clone());
+            info!(
+                speaker = ?stopped.speaker,
+                capture_secs = stopped.capture_secs,
+                "Retrying retained translation utterance"
+            );
+            (stopped, wav_guard)
         }
     };
 
+    let speaker = stopped.speaker.clone();
+    let captured_at =
+        DateTime::from_timestamp_millis(stopped.started_at_ms).unwrap_or_else(Utc::now);
+
     // Short-tap guard: a sub-second capture is a mistimed tap, not speech —
     // skip preflight and STT entirely, and shred the throwaway WAV immediately.
-    if capture_secs < 0.5 {
+    if stopped.capture_secs < 0.5 {
         wav_guard.shred_and_release().await;
         return Ok(CaptureStopResult::note(
             "That tap was too short — tap to speak and tap again to stop",
         ));
     }
 
+    if is_processing_cancelled(state, &stopped.wav_path).await {
+        wav_guard.shred_and_release().await;
+        return Err(AppError::Cancelled);
+    }
+
     // Validate AI provider, model configuration, and remote endpoint
     // reachability BEFORE reading/shredding the WAV or spending STT compute.
-    // On failure, preserve the stopped WAV so retry succeeds once configured
-    // or brought back online.
+    // Retain ONLY on retryable errors (`EndpointOffline`, missing model, or
+    // missing provider) — shred on `Database`/`Config`/non-retryable errors.
     let validated_ai = match validate_translation_ai_ready(state).await {
         Ok(v) => v,
+        Err(e) if is_retryable_ai_readiness_error(&e) => {
+            restore_stopped_capture_for_retry(state, stopped, wav_guard).await;
+            return Err(e);
+        }
         Err(e) => {
-            restore_stopped_capture_for_retry(state, capture, wav_guard).await;
+            wav_guard.shred_and_release().await;
             return Err(e);
         }
     };
 
+    if is_processing_cancelled(state, &stopped.wav_path).await {
+        wav_guard.shred_and_release().await;
+        return Err(AppError::Cancelled);
+    }
+
     // Load WAV samples into memory WITHOUT shredding yet — local AI/STT
     // offline errors can still surface during the STT or LLM call below.
-    let wav_for_read = capture.wav_path.clone();
+    let wav_for_read = stopped.wav_path.clone();
     let audio = match tokio::task::spawn_blocking(move || load_wav_to_audio_data(&wav_for_read))
         .await
         .map_err(crate::commands::join_err)
@@ -1641,7 +2113,7 @@ pub(crate) async fn translation_capture_stop_inner(
 
     if audio.samples.is_empty() {
         wav_guard.shred_and_release().await;
-        if let Some(err) = health_snap.as_ref().and_then(|h| h.stream_error.as_deref()) {
+        if let Some(err) = stopped.stream_error.as_deref() {
             return Err(AppError::audio(format!("Microphone stream error: {err}")));
         }
         return Ok(CaptureStopResult::note(
@@ -1653,12 +2125,9 @@ pub(crate) async fn translation_capture_stop_inner(
     // plausible text on near-silence or steady room hum. Check both whole-clip
     // RMS and the watchdog's `has_signal` speech-chunk flag.
     let rms = compute_audio_rms(&audio.samples);
-    let no_speech_signal = health_snap
-        .as_ref()
-        .is_some_and(|h| h.total_samples > 0 && !h.has_signal);
-    if !rms.is_finite() || rms < 0.001 || no_speech_signal {
+    if !rms.is_finite() || rms < 0.001 || stopped.no_speech_signal {
         wav_guard.shred_and_release().await;
-        if let Some(err) = health_snap.as_ref().and_then(|h| h.stream_error.as_deref()) {
+        if let Some(err) = stopped.stream_error.as_deref() {
             return Err(AppError::audio(format!("Microphone stream error: {err}")));
         }
         return Ok(CaptureStopResult::note(
@@ -1678,7 +2147,7 @@ pub(crate) async fn translation_capture_stop_inner(
             return Ok(CaptureStopResult::note(&note));
         }
         Err(e) if matches!(e, AppError::EndpointOffline { .. }) => {
-            restore_stopped_capture_for_retry(state, capture, wav_guard).await;
+            restore_stopped_capture_for_retry(state, stopped, wav_guard).await;
             return Err(e);
         }
         Err(e) => {
@@ -1693,6 +2162,11 @@ pub(crate) async fn translation_capture_stop_inner(
         return Ok(CaptureStopResult::note(
             "No speech was detected in that utterance — try speaking again",
         ));
+    }
+
+    if is_processing_cancelled(state, &stopped.wav_path).await {
+        wav_guard.shred_and_release().await;
+        return Err(AppError::Cancelled);
     }
 
     // ── translate ──
@@ -1716,7 +2190,7 @@ pub(crate) async fn translation_capture_stop_inner(
             Ok(CaptureStopResult::with_entry(entry))
         }
         Err(e) if matches!(e, AppError::EndpointOffline { .. }) => {
-            restore_stopped_capture_for_retry(state, capture, wav_guard).await;
+            restore_stopped_capture_for_retry(state, stopped, wav_guard).await;
             Err(e)
         }
         Err(e) => {
@@ -1793,10 +2267,16 @@ fn pick_voice_for_language<'a>(
 /// Lazily initialize [`LocalTtsProvider`] via `spawn_blocking(try_new)` under
 /// `state.tts` (tokio Mutex), caching ONLY on `Ok` so transient OS init
 /// failures never poison the slot permanently and async workers never block.
+/// Refuses to initialize or return TTS once `restart::exit_committed()` is set.
 async fn get_or_init_tts(
     state: &AppState,
 ) -> AppResult<Arc<medical_tts_providers::local_tts::LocalTtsProvider>> {
     let mut guard = state.tts.lock().await;
+    if crate::commands::restart::exit_committed() {
+        return Err(AppError::tts_provider(
+            "The app is restarting or quitting — speech playback is unavailable".to_string(),
+        ));
+    }
     if let Some(existing) = guard.as_ref() {
         return Ok(Arc::clone(existing));
     }
@@ -1804,6 +2284,12 @@ async fn get_or_init_tts(
         tokio::task::spawn_blocking(medical_tts_providers::local_tts::LocalTtsProvider::try_new)
             .await
             .map_err(crate::commands::join_err)??;
+    if crate::commands::restart::exit_committed() {
+        let _ = tokio::task::spawn_blocking(move || drop(provider)).await;
+        return Err(AppError::tts_provider(
+            "The app is restarting or quitting — speech playback is unavailable".to_string(),
+        ));
+    }
     let arc = Arc::new(provider);
     *guard = Some(Arc::clone(&arc));
     Ok(arc)
@@ -1845,8 +2331,25 @@ pub async fn translation_speak(
     text: String,
     language: String,
 ) -> AppResult<()> {
+    translation_speak_inner(&state, &text, &language).await
+}
+
+/// Testable core of [`translation_speak`]. Gates on `restart::exit_committed()`
+/// at entry, inside `get_or_init_tts`, and again immediately before
+/// `tts.synthesize(...)` so PHI speech can never start during/after shutdown.
+pub(crate) async fn translation_speak_inner(
+    state: &AppState,
+    text: &str,
+    language: &str,
+) -> AppResult<()> {
+    if crate::commands::restart::exit_committed() {
+        return Err(AppError::tts_provider(
+            "The app is restarting or quitting — speech playback is unavailable".to_string(),
+        ));
+    }
+
     let text = validate_utterance_text(
-        &text,
+        text,
         MAX_TRANSLATION_SPEAK_CHARS,
         "Nothing to speak — text is empty",
     )?
@@ -1858,7 +2361,7 @@ pub async fn translation_speak(
         ));
     }
 
-    let tts = get_or_init_tts(&state).await?;
+    let tts = get_or_init_tts(state).await?;
 
     // Pick an OS voice that speaks the requested language (the local
     // provider ignores TtsConfig::language, so the voice id is what steers
@@ -1868,7 +2371,7 @@ pub async fn translation_speak(
     let voices = match tts.available_voices().await {
         Ok(v) => v,
         Err(e) => {
-            evict_tts_if_dead(&state, &e).await;
+            evict_tts_if_dead(state, &e).await;
             return Err(e);
         }
     };
@@ -1886,6 +2389,13 @@ pub async fn translation_speak(
     // overlapping speech.
     let _ = tts.stop().await;
 
+    // Final exit TOCTOU gate immediately before enqueueing OS speech.
+    if crate::commands::restart::exit_committed() {
+        return Err(AppError::tts_provider(
+            "The app is restarting or quitting — speech playback is unavailable".to_string(),
+        ));
+    }
+
     let config = TtsConfig {
         voice: Some(voice_id),
         language: None,
@@ -1895,7 +2405,7 @@ pub async fn translation_speak(
     };
     if let Err(e) = tts.synthesize(&text, config).await {
         warn!(error = %e, text_len = text.len(), "Local TTS speak failed");
-        evict_tts_if_dead(&state, &e).await;
+        evict_tts_if_dead(state, &e).await;
         return Err(e);
     }
     Ok(())
@@ -2430,8 +2940,11 @@ mod tests {
                 started_at_ms: Utc::now().timestamp_millis() - 2_000,
             });
 
-        let (capture, source_lang, target_lang, guard) =
+        let (taken, source_lang, target_lang, guard) =
             take_capture_for_stop(&state).await.expect("take capture");
+        let TakenStopCapture::Live(capture) = taken else {
+            panic!("expected TakenStopCapture::Live");
+        };
         assert_eq!(source_lang, "es");
         assert_eq!(target_lang, "en");
         assert_eq!(state.translation.lock().await.in_flight_count(), 1);
@@ -2450,7 +2963,7 @@ mod tests {
         );
 
         // Finalize + shred releases `recording_active` and destroys the WAV.
-        finalize_and_shred_capture(&state, capture, false)
+        finalize_and_shred_capture(&state, *capture, false)
             .await
             .expect("finalize");
         assert!(!wav_path.exists(), "utterance WAV must be shredded");
@@ -3233,11 +3746,27 @@ mod tests {
             "utterance WAV must NOT be deleted before confirming a model is configured"
         );
         assert!(
-            !state.translation.lock().await.capture.is_idle(),
-            "stopped capture must remain retained for retry or cancel"
+            matches!(
+                state.translation.lock().await.capture,
+                TranslationCaptureSlot::StoppedPendingRetry(_)
+            ),
+            "stopped capture must transition to StoppedPendingRetry for retry or cancel"
         );
         assert_eq!(state.translation.lock().await.in_flight_count(), 0);
-        assert!(*state.recording_active.lock().await);
+        assert!(
+            !*state.recording_active.lock().await,
+            "recording_active must be released immediately once the live mic closes"
+        );
+        let snap = translation_get_session_inner(&state)
+            .await
+            .expect("get_session")
+            .expect("session");
+        assert!(
+            !snap.capture_active,
+            "StoppedPendingRetry must NOT report capture_active = true"
+        );
+        assert!(snap.pending_retry);
+        assert_eq!(snap.pending_retry_speaker, Some(Speaker::Provider));
 
         // Configure a translation model in the DB and retry capture_stop.
         let updated = AppConfig {
@@ -3467,16 +3996,25 @@ mod tests {
         );
         assert!(!*state.recording_active.lock().await);
 
-        // 4. Dropped `PendingUtteranceWavGuard` (future cancel / panic) -> shreds WAV & releases lock.
+        // 4. Dropped `PendingUtteranceWavGuard` while mic_stopping=true -> shreds WAV, resets Processing->Idle, releases recording_active.
         let wav_drop = tmp.path().join("utterance-drop.wav");
         write_test_wav(&wav_drop, 8_000, 0.25);
         set_active_translation_wav(&state, Some(wav_drop.clone()));
         *state.recording_active.lock().await = true;
+        state.translation.lock().await.capture = TranslationCaptureSlot::Processing {
+            speaker: Speaker::Provider,
+            wav_path: wav_drop.clone(),
+            cancel_requested: false,
+            mic_stopping: true,
+        };
         {
             let _guard = PendingUtteranceWavGuard::new(&state, wav_drop.clone());
         }
         for _ in 0..200 {
-            if !wav_drop.exists() && !*state.recording_active.lock().await {
+            if !wav_drop.exists()
+                && !*state.recording_active.lock().await
+                && state.translation.lock().await.capture.is_idle()
+            {
                 break;
             }
             tokio::time::sleep(Duration::from_millis(5)).await;
@@ -3484,9 +4022,45 @@ mod tests {
         assert!(!wav_drop.exists(), "dropped guard must shred WAV");
         assert!(
             !*state.recording_active.lock().await,
-            "dropped guard must release recording_active"
+            "dropped guard must release recording_active when mic_stopping was true"
         );
+        assert!(state.translation.lock().await.capture.is_idle());
         assert!(state.active_translation_wav.lock().unwrap().is_none());
+
+        // 5. Dropped `PendingUtteranceWavGuard` when mic_stopping=false must NOT
+        //    clobber a concurrent medical recording's `recording_active` or a newer `active_translation_wav`.
+        let wav_old = tmp.path().join("utterance-drop-old.wav");
+        let wav_newer = tmp.path().join("utterance-drop-newer.wav");
+        write_test_wav(&wav_old, 8_000, 0.25);
+        set_active_translation_wav(&state, Some(wav_newer.clone()));
+        *state.recording_active.lock().await = true;
+        state.translation.lock().await.capture = TranslationCaptureSlot::Processing {
+            speaker: Speaker::Provider,
+            wav_path: wav_old.clone(),
+            cancel_requested: false,
+            mic_stopping: false,
+        };
+        {
+            let _guard = PendingUtteranceWavGuard::new(&state, wav_old.clone());
+        }
+        for _ in 0..200 {
+            if !wav_old.exists() && state.translation.lock().await.capture.is_idle() {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+        assert!(!wav_old.exists(), "old WAV must be shredded");
+        assert!(
+            *state.recording_active.lock().await,
+            "post-mic cleanup must never clobber concurrent medical recording_active"
+        );
+        assert_eq!(
+            state.active_translation_wav.lock().unwrap().as_deref(),
+            Some(wav_newer.as_path()),
+            "cleanup must not clear a newer capture's active_translation_wav"
+        );
+        *state.recording_active.lock().await = false;
+        set_active_translation_wav(&state, None);
     }
 
     /// Issue #4 regression: cancelling during `TranslationCaptureSlot::Starting`
@@ -3550,6 +4124,8 @@ mod tests {
         assert_eq!(state.translation.lock().await.in_flight_count(), 0);
 
         // Now startup finishes opening the device and tries to publish.
+        let mut start_guard = StartingCaptureGuard::new(&state);
+        start_guard.set_wav_path(wav_path.clone());
         let prepared = TranslationCapture {
             handle: SendCaptureHandle(None, None),
             wav_path: wav_path.clone(),
@@ -3557,7 +4133,8 @@ mod tests {
             started_at: Instant::now(),
             started_at_ms: Utc::now().timestamp_millis(),
         };
-        let publish_res = publish_or_cancel_started_capture(&state, prepared).await;
+        let publish_res =
+            publish_or_cancel_started_capture(&state, prepared, &mut start_guard).await;
         assert!(
             matches!(publish_res, Err(AppError::Cancelled)),
             "cancelled startup must return Err(AppError::Cancelled), got {publish_res:?}"
@@ -3707,5 +4284,409 @@ mod tests {
         assert!(state.translation.lock().await.capture.is_idle());
         assert!(!*state.recording_active.lock().await);
         assert_eq!(state.translation.lock().await.in_flight_count(), 0);
+    }
+
+    /// Audit #62.1 regression: `StartingCaptureGuard` cleans up `Starting`,
+    /// `recording_active`, `active_translation_wav`, and created WAV when
+    /// dropped (future cancellation / panic), and `translation_capture_start`
+    /// never uses `?` inside `try_or_release!` around `spawn_blocking`.
+    #[tokio::test]
+    async fn starting_capture_guard_cleans_up_on_drop_and_no_question_mark_in_try_or_release() {
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let wav_path = tmp.path().join("utterance-guard-drop.wav");
+        write_test_wav(&wav_path, 4_000, 0.25);
+
+        let state = state_with_session("Hola").await;
+        *state.recording_active.lock().await = true;
+        state.translation.lock().await.capture = TranslationCaptureSlot::Starting {
+            speaker: Speaker::Patient,
+            started_at_ms: Utc::now().timestamp_millis(),
+            cancel_requested: false,
+        };
+        set_active_translation_wav(&state, Some(wav_path.clone()));
+
+        {
+            let mut guard = StartingCaptureGuard::new(&state);
+            guard.set_wav_path(wav_path.clone());
+            // Dropped without disarming (simulates future cancellation or panic).
+        }
+
+        for _ in 0..200 {
+            if !wav_path.exists()
+                && !*state.recording_active.lock().await
+                && state.translation.lock().await.capture.is_idle()
+            {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+        assert!(
+            !wav_path.exists(),
+            "StartingCaptureGuard drop must shred WAV"
+        );
+        assert!(
+            !*state.recording_active.lock().await,
+            "StartingCaptureGuard drop must release recording_active"
+        );
+        assert!(state.translation.lock().await.capture.is_idle());
+        assert!(state.active_translation_wav.lock().unwrap().is_none());
+
+        // Structural pin: no `?` immediately before closing `)` of the
+        // `try_or_release!(..., tokio::task::spawn_blocking(...))` call.
+        let src = include_str!("translation.rs");
+        let start_fn = src
+            .split("pub async fn translation_capture_start(")
+            .nth(1)
+            .expect("translation_capture_start")
+            .split("pub async fn translation_capture_cancel(")
+            .next()
+            .expect("end");
+        assert!(
+            !start_fn.contains("format!(\"capture join: {e}\")))?"),
+            "spawn_blocking inside try_or_release! must use .and_then(|r| r), never trailing `?`"
+        );
+    }
+
+    /// Audit #62.4 regression: dropping `PendingUtteranceWavGuard::shred_and_release()`
+    /// immediately after polling once (future cancellation mid-cleanup) must
+    /// still finish shredding the WAV, clearing `active_translation_wav`, and
+    /// resetting `Processing -> Idle` via its detached `tokio::spawn` task.
+    #[tokio::test]
+    async fn pending_utterance_wav_guard_shred_and_release_is_cancel_safe() {
+        use std::future::Future;
+        use std::pin::Pin;
+        use std::task::{Context, Poll, RawWaker, RawWakerVTable, Waker};
+
+        fn noop_waker() -> Waker {
+            unsafe fn clone(_: *const ()) -> RawWaker {
+                RawWaker::new(std::ptr::null(), &VTABLE)
+            }
+            unsafe fn wake(_: *const ()) {}
+            unsafe fn wake_by_ref(_: *const ()) {}
+            unsafe fn drop_waker(_: *const ()) {}
+            static VTABLE: RawWakerVTable =
+                RawWakerVTable::new(clone, wake, wake_by_ref, drop_waker);
+            unsafe { Waker::from_raw(RawWaker::new(std::ptr::null(), &VTABLE)) }
+        }
+
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let wav_path = tmp.path().join("utterance-cancel-safe.wav");
+        write_test_wav(&wav_path, 16_000, 0.25);
+
+        let state = state_with_session("Hola").await;
+        set_active_translation_wav(&state, Some(wav_path.clone()));
+        state.translation.lock().await.capture = TranslationCaptureSlot::Processing {
+            speaker: Speaker::Patient,
+            wav_path: wav_path.clone(),
+            cancel_requested: false,
+            mic_stopping: false,
+        };
+
+        {
+            let guard = PendingUtteranceWavGuard::new(&state, wav_path.clone());
+            let mut fut = Box::pin(guard.shred_and_release());
+            let waker = noop_waker();
+            let mut cx = Context::from_waker(&waker);
+            // Poll once to enter `shred_and_release` and spawn cleanup, then
+            // immediately drop the future before it completes.
+            let _poll: Poll<()> = Pin::as_mut(&mut fut).poll(&mut cx);
+        }
+
+        for _ in 0..200 {
+            if !wav_path.exists()
+                && state.translation.lock().await.capture.is_idle()
+                && state.active_translation_wav.lock().unwrap().is_none()
+            {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+        assert!(!wav_path.exists(), "detached cleanup must still shred WAV");
+        assert!(state.translation.lock().await.capture.is_idle());
+        assert!(state.active_translation_wav.lock().unwrap().is_none());
+    }
+
+    /// Audit #62.6 regression: `translation_capture_cancel_inner` arriving
+    /// during `Processing` arms `cancel_requested = true` so a subsequent
+    /// `restore_stopped_capture_for_retry` shreds the WAV instead of restoring
+    /// it to `StoppedPendingRetry`.
+    #[tokio::test]
+    async fn processing_slot_cancel_arms_flag_and_shreds_instead_of_restoring() {
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let wav_path = tmp.path().join("utterance-processing-cancel.wav");
+        write_test_wav(&wav_path, 16_000, 0.25);
+
+        let state = state_with_session("Hola").await;
+        set_active_translation_wav(&state, Some(wav_path.clone()));
+        state.translation.lock().await.capture = TranslationCaptureSlot::Processing {
+            speaker: Speaker::Provider,
+            wav_path: wav_path.clone(),
+            cancel_requested: false,
+            mic_stopping: false,
+        };
+        let wav_guard = PendingUtteranceWavGuard::new(&state, wav_path.clone());
+
+        // Cancel arrives mid-STT/LLM -> must arm cancel_requested and return Ok.
+        translation_capture_cancel_inner(&state)
+            .await
+            .expect("cancel during Processing returns Ok");
+        assert!(
+            is_processing_cancelled(&state, &wav_path).await,
+            "cancel_requested must be armed on Processing"
+        );
+
+        // Now stop hits a retryable error and tries to restore -> must shred instead!
+        let stopped = StoppedTranslationCapture {
+            wav_path: wav_path.clone(),
+            speaker: Speaker::Provider,
+            capture_secs: 2.0,
+            started_at_ms: Utc::now().timestamp_millis(),
+            no_speech_signal: false,
+            stream_error: None,
+        };
+        restore_stopped_capture_for_retry(&state, stopped, wav_guard).await;
+
+        assert!(
+            !wav_path.exists(),
+            "cancelled Processing utterance must be shredded instead of restored"
+        );
+        assert!(state.translation.lock().await.capture.is_idle());
+        assert!(state.active_translation_wav.lock().unwrap().is_none());
+    }
+
+    /// Audit #62.3 regression: `StoppedPendingRetry` is retained ONLY for
+    /// retryable errors (`EndpointOffline`, missing AI model / provider), NOT
+    /// `Database`/`Config`; `clear_session` and `start_session` cleanly shred a
+    /// retained `StoppedPendingRetry` WAV.
+    #[tokio::test]
+    async fn retry_retention_policy_and_session_reset_shreds_pending_retry_wav() {
+        assert!(is_retryable_ai_readiness_error(&AppError::ai_provider(
+            "No AI model configured"
+        )));
+        assert!(is_retryable_ai_readiness_error(
+            &AppError::EndpointOffline {
+                service: medical_core::error::ServiceKind::AiProvider,
+                endpoint: "http://127.0.0.1:11434".into(),
+                reason: medical_core::error::OfflineReason::ConnectionRefused,
+                provider_name: "Ollama".into(),
+            }
+        ));
+        assert!(!is_retryable_ai_readiness_error(&AppError::Config(
+            "broken config".into()
+        )));
+        assert!(!is_retryable_ai_readiness_error(&AppError::database(
+            "db locked"
+        )));
+
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let state = state_with_session("Hola").await;
+
+        // 1. `translation_clear_session_inner` shreds StoppedPendingRetry WAV cleanly.
+        let wav_clear = tmp.path().join("utterance-pending-clear.wav");
+        write_test_wav(&wav_clear, 8_000, 0.25);
+        set_active_translation_wav(&state, Some(wav_clear.clone()));
+        state.translation.lock().await.capture =
+            TranslationCaptureSlot::StoppedPendingRetry(StoppedTranslationCapture {
+                wav_path: wav_clear.clone(),
+                speaker: Speaker::Patient,
+                capture_secs: 2.0,
+                started_at_ms: Utc::now().timestamp_millis(),
+                no_speech_signal: false,
+                stream_error: None,
+            });
+        assert!(
+            !state
+                .translation
+                .lock()
+                .await
+                .capture
+                .holds_recording_slot()
+        );
+        translation_clear_session_inner(&state)
+            .await
+            .expect("clear_session must succeed over StoppedPendingRetry");
+        assert!(
+            !wav_clear.exists(),
+            "clear_session must shred pending retry WAV"
+        );
+        assert!(state.translation.lock().await.capture.is_idle());
+        assert!(state.active_translation_wav.lock().unwrap().is_none());
+
+        // 2. `translation_start_session_inner` shreds StoppedPendingRetry WAV cleanly.
+        translation_start_session_inner(&state, "es", "en")
+            .await
+            .expect("start session");
+        let wav_restart = tmp.path().join("utterance-pending-restart.wav");
+        write_test_wav(&wav_restart, 8_000, 0.25);
+        set_active_translation_wav(&state, Some(wav_restart.clone()));
+        state.translation.lock().await.capture =
+            TranslationCaptureSlot::StoppedPendingRetry(StoppedTranslationCapture {
+                wav_path: wav_restart.clone(),
+                speaker: Speaker::Provider,
+                capture_secs: 2.0,
+                started_at_ms: Utc::now().timestamp_millis(),
+                no_speech_signal: false,
+                stream_error: None,
+            });
+        translation_start_session_inner(&state, "fr", "en")
+            .await
+            .expect("start_session must succeed over StoppedPendingRetry");
+        assert!(
+            !wav_restart.exists(),
+            "start_session must shred pending retry WAV"
+        );
+        assert!(state.translation.lock().await.capture.is_idle());
+        assert!(state.active_translation_wav.lock().unwrap().is_none());
+    }
+
+    /// Audit #62.5 / #63.1 regression: `translation_speak` and `get_or_init_tts`
+    /// must refuse immediately when `restart::exit_committed()` is set without
+    /// initializing `state.tts`, and `translation_speak_inner` must re-check
+    /// `exit_committed()` right before `tts.synthesize(...)`.
+    #[test]
+    fn translation_speak_rejected_when_exit_committed() {
+        let _serial = medical_security::keychain::serial_test_lock();
+        struct ClearQuittingGuard;
+        impl Drop for ClearQuittingGuard {
+            fn drop(&mut self) {
+                crate::commands::restart::clear_quitting();
+            }
+        }
+        let _clear = ClearQuittingGuard;
+        crate::commands::restart::clear_quitting();
+
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .expect("tokio runtime");
+        rt.block_on(async {
+            let state = state_with_session("Hola").await;
+            assert!(crate::commands::restart::try_mark_quitting());
+            assert!(crate::commands::restart::exit_committed());
+
+            let err = translation_speak_inner(&state, "Hola", "es")
+                .await
+                .expect_err("translation_speak must fail once exit is committed");
+            assert!(matches!(err, AppError::TtsProvider { .. }), "got {err:?}");
+            assert!(
+                state.tts.lock().await.is_none(),
+                "translation_speak must never initialize TTS once exit is committed"
+            );
+
+            let err2 = get_or_init_tts(&state)
+                .await
+                .err()
+                .expect("get_or_init_tts must fail once exit is committed");
+            assert!(matches!(err2, AppError::TtsProvider { .. }), "got {err2:?}");
+            assert!(state.tts.lock().await.is_none());
+        });
+
+        // Structural pin: `exit_committed()` is checked before `tts.synthesize(`.
+        let code: String = include_str!("translation.rs")
+            .lines()
+            .filter(|l| {
+                let t = l.trim_start();
+                !(t.starts_with("///") || t.starts_with("//!") || t.starts_with("//"))
+            })
+            .collect::<Vec<_>>()
+            .join("\n");
+        let speak_fn = code
+            .split("pub(crate) async fn translation_speak_inner(")
+            .nth(1)
+            .expect("translation_speak_inner")
+            .split("#[cfg(test)]")
+            .next()
+            .expect("end");
+        let after_stop = speak_fn
+            .split("let _ = tts.stop().await;")
+            .nth(1)
+            .expect("tts.stop() call");
+        let gate_before_synth = after_stop
+            .find("crate::commands::restart::exit_committed()")
+            .expect("final exit_committed() check before synthesize");
+        let synth_pos = after_stop
+            .find("tts.synthesize(")
+            .expect("tts.synthesize call");
+        assert!(
+            gate_before_synth < synth_pos,
+            "exit_committed() must be checked immediately before tts.synthesize"
+        );
+    }
+
+    /// Audit #62.7 regression: when paired with a remote STT server that is
+    /// offline (`stt_remote_engine: None`) and the speaker uses a Cohere-refused
+    /// language (Hindi), `translation_capture_stop_inner` must fail with
+    /// `AppError::EndpointOffline` and preserve the WAV in `StoppedPendingRetry`
+    /// instead of turning `/v1/stt/capabilities` failure into `Utterance::Refused`
+    /// and shredding the WAV.
+    #[tokio::test]
+    async fn paired_remote_stt_offline_with_cohere_refused_language_preserves_wav() {
+        let closed_listener = std::net::TcpListener::bind("127.0.0.1:0").expect("bind");
+        let closed_port = closed_listener.local_addr().unwrap().port();
+        drop(closed_listener);
+
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let wav_path = tmp.path().join("utterance-hindi-offline-stt.wav");
+        write_test_wav(&wav_path, 16_000, 0.25);
+
+        let cfg = AppConfig {
+            ai_provider: "mock".into(),
+            ai_model: "mock-model".into(),
+            stt_mode: SttMode::Remote,
+            stt_remote_host: "localhost.".into(),
+            stt_remote_port: closed_port,
+            stt_remote_engine: None,
+            ..Default::default()
+        };
+        let provider = Arc::new(MockCompletionProvider::new("mock", "Translated", 10));
+        let (mut state, _) = build_test_state_with_provider(cfg.clone(), "", provider).await;
+        state.data_dir = tmp.path().to_path_buf();
+
+        let endpoint = Some(medical_core::types::RemoteEndpoint {
+            lan: Some("localhost.".into()),
+            tailscale: None,
+            port: closed_port,
+            bearer: None,
+            tls_fingerprint: None,
+        });
+        let handles = crate::state::init_stt_providers_with_config(tmp.path(), &cfg, endpoint);
+        let mutation =
+            std::sync::Arc::new(medical_stt_providers::models::cohere_settings_lock().await);
+        crate::commands::providers::publish_stt_locked(&state, handles, &mutation).await;
+        drop(mutation);
+
+        translation_start_session_inner(&state, "hi", "en")
+            .await
+            .expect("start en<->hi session");
+        seed_active_capture(&state, &wav_path, Speaker::Patient, Duration::from_secs(2)).await;
+
+        let err = translation_capture_stop_inner(&state, None)
+            .await
+            .expect_err("offline remote STT must return EndpointOffline, not Utterance::Refused");
+        assert!(
+            matches!(
+                err,
+                AppError::EndpointOffline {
+                    service: medical_core::error::ServiceKind::RemoteStt,
+                    ..
+                }
+            ),
+            "expected RemoteStt EndpointOffline, got {err:?}"
+        );
+        assert!(
+            wav_path.exists(),
+            "WAV must be preserved for retry when remote STT is offline"
+        );
+        assert!(
+            matches!(
+                state.translation.lock().await.capture,
+                TranslationCaptureSlot::StoppedPendingRetry(_)
+            ),
+            "slot must transition to StoppedPendingRetry"
+        );
+        assert!(
+            !*state.recording_active.lock().await,
+            "recording_active must be released once mic stopped"
+        );
     }
 }

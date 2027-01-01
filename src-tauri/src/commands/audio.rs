@@ -633,7 +633,12 @@ pub async fn start_recording(
 /// translation capture has claimed the slot after a >15 s startup timeout.
 async fn release_pre_init_slot_if_unclaimed(state: &AppState, mut slot_guard: RecordingSlotGuard) {
     let mut active = state.recording_active.lock().await;
-    let translation_idle = state.translation.lock().await.capture.is_idle();
+    let translation_holds_slot = state
+        .translation
+        .lock()
+        .await
+        .capture
+        .holds_recording_slot();
     let medical_unclaimed = {
         let handle_empty = state
             .capture_handle
@@ -647,7 +652,7 @@ async fn release_pre_init_slot_if_unclaimed(state: &AppState, mut slot_guard: Re
             .unwrap_or(true);
         handle_empty && rec_empty
     };
-    if translation_idle && medical_unclaimed && !is_probe_active(state) {
+    if !translation_holds_slot && medical_unclaimed && !is_probe_active(state) {
         *active = false;
     }
     slot_guard.disarm();
@@ -667,14 +672,19 @@ async fn register_starting_recording(
     slot_guard: &mut RecordingSlotGuard,
 ) -> AppResult<()> {
     let mut active = state.recording_active.lock().await;
-    let translation_idle = state.translation.lock().await.capture.is_idle();
+    let translation_holds_slot = state
+        .translation
+        .lock()
+        .await
+        .capture
+        .holds_recording_slot();
     let exiting = crate::commands::restart::exit_committed();
 
     // Lock order: `recording_active` -> `translation` -> `capture_handle` -> `current_recording`.
     // Both std::sync locks are released before returning.
     let res = match (state.capture_handle.lock(), state.current_recording.lock()) {
         (Ok(handle_lock), Ok(mut rec_lock)) => {
-            let slot_occupied = !translation_idle
+            let slot_occupied = translation_holds_slot
                 || is_probe_active(state)
                 || handle_lock.0.is_some()
                 || rec_lock.is_some();
@@ -908,12 +918,18 @@ async fn take_capture_handle_for_stop(state: &AppState) -> AppResult<Option<Send
         if wrapper.0.is_some() {
             return Ok(Some(wrapper));
         }
-        // A Translate-tab capture shares `recording_active` but stores its
-        // lifecycle in `state.translation.capture` (`Starting` or `Active`),
-        // not `state.capture_handle`. Return `Ok(None)` immediately without
-        // waiting out the startup window or clearing the shared flag while a
-        // translation capture is starting or live (P2-19).
-        if !state.translation.lock().await.capture.is_idle() {
+        // A Translate-tab capture shares `recording_active` ONLY while its mic
+        // slot is live (`Starting`, `Active`, or brief `Processing { mic_stopping: true }`),
+        // not while post-mic `Processing` or `StoppedPendingRetry` runs.
+        // Return `Ok(None)` immediately without waiting out the startup window
+        // or clearing the shared flag while a translation capture holds the mic (P2-19).
+        if state
+            .translation
+            .lock()
+            .await
+            .capture
+            .holds_recording_slot()
+        {
             return Ok(None);
         }
         // A microphone probe also shares `recording_active` without populating
@@ -938,7 +954,14 @@ async fn take_capture_handle_for_stop(state: &AppState) -> AppResult<Option<Send
             // flag so any late `start_recording` aborts on its post-init check.
             let late_wrapper = {
                 let _active = state.recording_active.lock().await;
-                if !state.translation.lock().await.capture.is_idle() || is_probe_active(state) {
+                if state
+                    .translation
+                    .lock()
+                    .await
+                    .capture
+                    .holds_recording_slot()
+                    || is_probe_active(state)
+                {
                     return Ok(None);
                 }
                 let wrapper = {

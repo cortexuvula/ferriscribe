@@ -761,6 +761,11 @@ pub(crate) async fn settle_recoverable(state: &AppState) -> Result<(), QuitRefus
     // drafts) leaves TTS usable without re-registering macOS's single-use
     // ObjC delegate class.
     let tts_stopped = stop_tts_for_shutdown(state).await;
+    // Shred any retained Translate-tab `StoppedPendingRetry` plaintext WAV and
+    // arm cancellation on an in-flight `Processing` utterance so no unencrypted
+    // utterance audio survives quit/close/restart.
+    let translation_retry_cleaned =
+        super::translation::shred_pending_retry_for_shutdown(state).await;
     if pipelines > 0
         || generations > 0
         || chat
@@ -769,6 +774,7 @@ pub(crate) async fn settle_recoverable(state: &AppState) -> Result<(), QuitRefus
         || model_downloads > 0
         || letter_writer
         || tts_stopped
+        || translation_retry_cleaned
     {
         tracing::info!(
             pipelines_cancelled = pipelines,
@@ -780,6 +786,7 @@ pub(crate) async fn settle_recoverable(state: &AppState) -> Result<(), QuitRefus
             model_downloads_cancelled = model_downloads,
             letter_writer_cancelled = letter_writer,
             tts_stopped = tts_stopped,
+            translation_retry_cleaned = translation_retry_cleaned,
             "cancelled in-flight work before quit"
         );
     }
@@ -1796,5 +1803,61 @@ mod tests {
                 && lib.contains("crate::commands::quit::stop_tts_sync_on_exit("),
             "lib.rs RunEvent::Exit must invoke stop_tts_sync_on_exit as a best-effort exit backstop"
         );
+    }
+
+    #[test]
+    fn settle_does_not_refuse_stopped_pending_retry_and_shreds_wav_on_shutdown() {
+        run_serialized_quit_test(|| async {
+            let tmp = tempfile::tempdir().expect("tempdir");
+            let wav_path = tmp.path().join("utterance-quit-retry.wav");
+            std::fs::write(&wav_path, b"RIFF0000WAVEfake-phi-audio").expect("write wav");
+
+            let state = quit_test_state().await;
+            *state.active_translation_wav.lock().unwrap() = Some(wav_path.clone());
+            state.translation.lock().await.capture =
+                crate::state::TranslationCaptureSlot::StoppedPendingRetry(
+                    crate::state::StoppedTranslationCapture {
+                        wav_path: wav_path.clone(),
+                        speaker: medical_translation::session::Speaker::Patient,
+                        capture_secs: 3.0,
+                        started_at_ms: 1_700_000_000_000,
+                        no_speech_signal: false,
+                        stream_error: None,
+                    },
+                );
+
+            // `recording_active` is false for StoppedPendingRetry, so quit MUST
+            // NOT refuse with RecordingActive and MUST shred the plaintext WAV.
+            settle_for_quit(&state)
+                .await
+                .expect("StoppedPendingRetry must not block quit");
+            assert!(
+                !wav_path.exists(),
+                "settle_recoverable must shred StoppedPendingRetry WAV on shutdown"
+            );
+            assert!(state.translation.lock().await.capture.is_idle());
+            assert!(state.active_translation_wav.lock().unwrap().is_none());
+
+            // Also verify in-flight Processing gets `cancel_requested = true`
+            // during settle_for_quit (and does not block quit).
+            let proc_wav = tmp.path().join("utterance-quit-processing.wav");
+            state.translation.lock().await.capture =
+                crate::state::TranslationCaptureSlot::Processing {
+                    speaker: medical_translation::session::Speaker::Provider,
+                    wav_path: proc_wav,
+                    cancel_requested: false,
+                    mic_stopping: false,
+                };
+            settle_for_quit(&state)
+                .await
+                .expect("post-mic Processing must not block quit");
+            assert!(matches!(
+                state.translation.lock().await.capture,
+                crate::state::TranslationCaptureSlot::Processing {
+                    cancel_requested: true,
+                    ..
+                }
+            ));
+        });
     }
 }
