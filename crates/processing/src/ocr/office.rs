@@ -405,6 +405,9 @@ const EXCEL_MAX_SERIAL_1900_LAST_DAY: f64 = 2_958_465.0;
 /// Upper exclusive Excel serial date bound for the 1904 date system (`9999-12-31` = `2_957_003`).
 const EXCEL_MAX_SERIAL_1904_EXCLUSIVE: f64 = 2_957_004.0;
 
+/// Last valid whole-day serial in the 1904 date system (`9999-12-31`).
+const EXCEL_MAX_SERIAL_1904_LAST_DAY: f64 = 2_957_003.0;
+
 /// Seconds per Excel serial day.
 const EXCEL_SECONDS_PER_DAY: f64 = 86_400.0;
 
@@ -445,6 +448,7 @@ fn classify_number_format(nf: &calamine::NumberFormat) -> NumberFormatKind {
     let mut skip: u8 = 0;
     let mut has_date = false;
     let mut has_time = false;
+    let mut has_m = false;
 
     for (i, ch) in format.char_indices() {
         if skip > 0 {
@@ -499,6 +503,13 @@ fn classify_number_format(nf: &calamine::NumberFormat) -> NumberFormatKind {
                 has_time = true;
                 ap = false;
             }
+            'm' | 'M' => {
+                // Standalone month token (`m`/`mm`/`mmm`/`mmmm`/`mmmmm`);
+                // minutes when paired with `h`/`s` (`has_time` takes precedence
+                // below when no explicit date token is present).
+                has_m = true;
+                ap = false;
+            }
             'y' | 'Y' | 'd' | 'D' | 'b' | 'B' => {
                 has_date = true;
                 ap = false;
@@ -533,6 +544,8 @@ fn classify_number_format(nf: &calamine::NumberFormat) -> NumberFormatKind {
         NumberFormatKind::HasDate
     } else if has_time {
         NumberFormatKind::TimeOnly
+    } else if has_m {
+        NumberFormatKind::HasDate
     } else {
         NumberFormatKind::Unknown
     }
@@ -601,6 +614,25 @@ fn format_excel_datetime(
         && (EXCEL_MAX_SERIAL_1904_EXCLUSIVE..EXCEL_MAX_SERIAL_1900_LAST_DAY).contains(&val)
         && (year, month, day) == (9999, 12, 31)
     {
+        let _ = write!(dst, "{val}");
+        return;
+    }
+
+    // Sub-millisecond rollover at `9999-12-31 23:59:59.9996+` rounds up to day
+    // `last_day + 1`, which calamine clamps back to `9999-12-31 00:00:00`
+    // (a silent 24h backward jump). Degrade gracefully to the raw serial.
+    let last_day = match is_1904 {
+        Some(true) => EXCEL_MAX_SERIAL_1904_LAST_DAY,
+        Some(false) => EXCEL_MAX_SERIAL_1900_LAST_DAY,
+        None => {
+            if (year, month, day) == (9999, 12, 31) && val < EXCEL_MAX_SERIAL_1904_EXCLUSIVE {
+                EXCEL_MAX_SERIAL_1904_LAST_DAY
+            } else {
+                EXCEL_MAX_SERIAL_1900_LAST_DAY
+            }
+        }
+    };
+    if val >= last_day && val.fract() > 0.5 && (hour, min, sec) == (0, 0, 0) {
         let _ = write!(dst, "{val}");
         return;
     }
@@ -1453,6 +1485,174 @@ mod tests {
         assert_eq!(
             classify_number_format(&nf("General", Some(14))),
             NumberFormatKind::HasDate
+        );
+
+        // Standalone month tokens (`m`..`mmmmm`) classify as HasDate, while
+        // minutes paired with `h`/`s` or AM/PM stay TimeOnly and quoted/escaped/
+        // bracketed `m` stays Unknown.
+        for code in ["m", "mm", "mmm", "mmmm", "mmmmm", "MMMM"] {
+            assert_eq!(
+                classify_number_format(&nf(code, Some(164))),
+                NumberFormatKind::HasDate,
+                "standalone month token {code:?} must classify as HasDate"
+            );
+        }
+        assert_eq!(
+            classify_number_format(&nf("h:mm", Some(164))),
+            NumberFormatKind::TimeOnly
+        );
+        assert_eq!(
+            classify_number_format(&nf("mm:ss", Some(164))),
+            NumberFormatKind::TimeOnly
+        );
+        assert_eq!(
+            classify_number_format(&nf("AM/PM", Some(164))),
+            NumberFormatKind::TimeOnly
+        );
+        assert_eq!(
+            classify_number_format(&nf("\"m\"", Some(164))),
+            NumberFormatKind::Unknown
+        );
+        assert_eq!(
+            classify_number_format(&nf("\\m", Some(164))),
+            NumberFormatKind::Unknown
+        );
+        assert_eq!(
+            classify_number_format(&nf("[magenta]0.00", Some(164))),
+            NumberFormatKind::Unknown
+        );
+    }
+
+    #[test]
+    fn standalone_month_formats_in_1904_epoch_format_fractional_day_zero_as_datetime() {
+        let dt = ExcelDateTime::new(0.5, ExcelDateTimeType::DateTime, true);
+        for code in ["m", "mm", "mmm", "mmmm", "mmmmm"] {
+            let mut nf = calamine::NumberFormat::default();
+            nf.format_code = code.to_string();
+            nf.format_id = Some(164);
+            let mut out = String::new();
+            format_excel_datetime(&dt, Some(&nf), Some(true), &mut out);
+            assert_eq!(
+                out, "1904-01-01 12:00:00",
+                "1904 serial 0.5 with format {code:?} must preserve date"
+            );
+        }
+
+        // Minutes paired with h/s still format as time-only.
+        for code in ["h:mm", "mm:ss"] {
+            let mut nf = calamine::NumberFormat::default();
+            nf.format_code = code.to_string();
+            nf.format_id = Some(164);
+            let mut out = String::new();
+            format_excel_datetime(&dt, Some(&nf), Some(true), &mut out);
+            assert_eq!(
+                out, "12:00:00",
+                "1904 serial 0.5 with time-only format {code:?} must format as time"
+            );
+        }
+
+        // End-to-end 1904 .xlsx with standalone month formats.
+        let dir = tempfile::tempdir().unwrap();
+        let xlsx = dir.path().join("months_1904.xlsx");
+        let styles = r#"<?xml version="1.0" encoding="UTF-8"?>
+<styleSheet xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main">
+  <numFmts count="7">
+    <numFmt numFmtId="164" formatCode="m"/>
+    <numFmt numFmtId="165" formatCode="mm"/>
+    <numFmt numFmtId="166" formatCode="mmm"/>
+    <numFmt numFmtId="167" formatCode="mmmm"/>
+    <numFmt numFmtId="168" formatCode="mmmmm"/>
+    <numFmt numFmtId="169" formatCode="h:mm"/>
+    <numFmt numFmtId="170" formatCode="mm:ss"/>
+  </numFmts>
+  <cellXfs count="8">
+    <xf numFmtId="0"/>
+    <xf numFmtId="164"/>
+    <xf numFmtId="165"/>
+    <xf numFmtId="166"/>
+    <xf numFmtId="167"/>
+    <xf numFmtId="168"/>
+    <xf numFmtId="169"/>
+    <xf numFmtId="170"/>
+  </cellXfs>
+</styleSheet>"#;
+        let rows = r#"
+<row r="1"><c r="A1" t="inlineStr"><is><t>M1</t></is></c><c r="B1" s="1"><v>0.5</v></c></row>
+<row r="2"><c r="A2" t="inlineStr"><is><t>M2</t></is></c><c r="B2" s="2"><v>0.5</v></c></row>
+<row r="3"><c r="A3" t="inlineStr"><is><t>M3</t></is></c><c r="B3" s="3"><v>0.5</v></c></row>
+<row r="4"><c r="A4" t="inlineStr"><is><t>M4</t></is></c><c r="B4" s="4"><v>0.5</v></c></row>
+<row r="5"><c r="A5" t="inlineStr"><is><t>M5</t></is></c><c r="B5" s="5"><v>0.5</v></c></row>
+<row r="6"><c r="A6" t="inlineStr"><is><t>HM</t></is></c><c r="B6" s="6"><v>0.5</v></c></row>
+<row r="7"><c r="A7" t="inlineStr"><is><t>MS</t></is></c><c r="B7" s="7"><v>0.5</v></c></row>"#;
+        write_styled_xlsx(&xlsx, true, styles, rows);
+        let text = extract_xlsx_text(&xlsx).expect("extract 1904 month formats xlsx");
+        for label in ["M1", "M2", "M3", "M4", "M5"] {
+            assert!(
+                text.contains(&format!("{label}\t1904-01-01 12:00:00\n")),
+                "missing 1904 datetime for {label}; got:\n{text}"
+            );
+        }
+        assert!(text.contains("HM\t12:00:00\n"), "got:\n{text}");
+        assert!(text.contains("MS\t12:00:00"), "got:\n{text}");
+    }
+
+    #[test]
+    fn sub_millisecond_rollover_at_max_date_degrades_gracefully() {
+        // 1900 epoch: 9999-12-31 23:59:59.9999+ must degrade to raw serial rather
+        // than silently jumping backward 24h to "9999-12-31".
+        let rollover_1900 = 2_958_465.999999999_f64;
+        assert_eq!(
+            fmt_dt(rollover_1900, ExcelDateTimeType::DateTime, false),
+            format!("{rollover_1900}")
+        );
+        assert_eq!(
+            fmt_cell(&DataRef::DateTime(ExcelDateTime::new(
+                rollover_1900,
+                ExcelDateTimeType::DateTime,
+                false
+            ))),
+            format!("{rollover_1900}")
+        );
+        // Valid 9999-12-31 timestamps before sub-millisecond rollover stay formatted.
+        assert_eq!(
+            fmt_dt(
+                2_958_465.0 + 86_399.0 / 86_400.0,
+                ExcelDateTimeType::DateTime,
+                false
+            ),
+            "9999-12-31 23:59:59"
+        );
+        // Valid rollover from 9999-12-30 23:59:59.9999+ -> 9999-12-31 00:00:00.
+        assert_eq!(
+            fmt_dt(2_958_464.999999999, ExcelDateTimeType::DateTime, false),
+            "9999-12-31"
+        );
+
+        // 1904 epoch: 9999-12-31 23:59:59.9999+ must also degrade to raw serial.
+        let rollover_1904 = 2_957_003.999999999_f64;
+        assert_eq!(
+            fmt_dt(rollover_1904, ExcelDateTimeType::DateTime, true),
+            format!("{rollover_1904}")
+        );
+        assert_eq!(
+            fmt_cell(&DataRef::DateTime(ExcelDateTime::new(
+                rollover_1904,
+                ExcelDateTimeType::DateTime,
+                true
+            ))),
+            format!("{rollover_1904}")
+        );
+        assert_eq!(
+            fmt_dt(
+                2_957_003.0 + 86_399.0 / 86_400.0,
+                ExcelDateTimeType::DateTime,
+                true
+            ),
+            "9999-12-31 23:59:59"
+        );
+        assert_eq!(
+            fmt_dt(2_957_002.999999999, ExcelDateTimeType::DateTime, true),
+            "9999-12-31"
         );
     }
 }

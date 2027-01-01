@@ -361,6 +361,7 @@ pub(super) struct NativePdfExtraction {
     pub(super) real_total_pages: usize,
     pub(super) truncated_pages: bool,
     pub(super) truncated_bytes: bool,
+    pub(super) partial_last_page: bool,
 }
 
 /// Extract native text per page from already-read in-memory PDF bytes.
@@ -395,6 +396,7 @@ pub(super) fn extract_native_pdf_pages_from_bytes(
             real_total_pages: 0,
             truncated_pages: false,
             truncated_bytes: false,
+            partial_last_page: false,
         });
     }
 
@@ -406,6 +408,7 @@ pub(super) fn extract_native_pdf_pages_from_bytes(
             real_total_pages,
             truncated_pages,
             truncated_bytes: false,
+            partial_last_page: false,
         });
     }
 
@@ -421,6 +424,7 @@ pub(super) fn extract_native_pdf_pages_from_bytes(
     let mut pages: Vec<String> = Vec::with_capacity(capped_pages);
     let mut failed_pages = 0usize;
     let mut truncated_bytes = false;
+    let mut partial_last_page = false;
     let mut next_start_idx = 0usize;
 
     // Fast O(N) path: single `output_doc` walk when every capped page passed
@@ -440,6 +444,7 @@ pub(super) fn extract_native_pdf_pages_from_bytes(
             let trimmed = partial.trim().to_string();
             if !trimmed.is_empty() && pages.len() < capped_pages {
                 pages.push(trimmed);
+                partial_last_page = true;
             }
             next_start_idx = capped_pages;
         } else if hit_page_cap {
@@ -496,6 +501,7 @@ pub(super) fn extract_native_pdf_pages_from_bytes(
                 let trimmed = partial.trim().to_string();
                 if !trimmed.is_empty() {
                     pages.push(trimmed);
+                    partial_last_page = true;
                 }
                 break;
             }
@@ -526,6 +532,7 @@ pub(super) fn extract_native_pdf_pages_from_bytes(
         real_total_pages,
         truncated_pages,
         truncated_bytes,
+        partial_last_page,
     })
 }
 
@@ -684,7 +691,9 @@ pub(super) async fn process_pdf_file_with_limits(
 
     // Case 1: pdf-extract yielded 0 pages (e.g. empty/unextractable page tree) —
     // lazily initialize pdfium and fall back to page-by-page rasterization.
-    if native_pages.is_empty() {
+    // Never enter Case 1 when native extraction intentionally stopped at a
+    // byte or page budget (e.g. page-1 whitespace bomb or `max_native_pages == 0`).
+    if native_pages.is_empty() && !native.truncated_bytes && !native.truncated_pages {
         if max_ocr_pages == 0 {
             return Ok(OcrPageResult::err(
                 filename,
@@ -840,8 +849,45 @@ pub(super) async fn process_pdf_file_with_limits(
         return Ok(OcrPageResult::ok(filename, path_str, text, ocr_done));
     }
 
+    // Native extraction hit a byte or page limit before yielding any page
+    // (e.g. page-1 whitespace bomb or `max_native_pages == 0`). Surface the
+    // native truncation notice directly without initializing pdfium or running
+    // vision OCR.
+    if native_pages.is_empty() {
+        let notice = format_native_truncation_notice(
+            native.truncated_bytes,
+            native.truncated_pages,
+            0,
+            native.real_total_pages,
+        )
+        .unwrap_or_default();
+        tracing::info!(
+            file_ext = %file_ext,
+            pages = 0usize,
+            total_pages = native.real_total_pages,
+            truncated_bytes = native.truncated_bytes,
+            truncated_pages = native.truncated_pages,
+            chars = notice.len(),
+            "OCR: PDF native extraction hit limit before yielding any pages"
+        );
+        return Ok(OcrPageResult::ok(filename, path_str, notice, 0));
+    }
+
     let total_pages = native_pages.len();
-    let page_is_sparse: Vec<bool> = native_pages.iter().map(|t| page_needs_ocr(t)).collect();
+    let page_is_sparse: Vec<bool> = native_pages
+        .iter()
+        .enumerate()
+        .map(|(idx, t)| {
+            // A trailing digital page cut off mid-page by `max_native_bytes`
+            // may hold fewer than `MIN_NATIVE_PDF_PAGE_CHARS` non-whitespace
+            // chars; never misclassify it as sparse/scanned.
+            if native.partial_last_page && idx + 1 == total_pages {
+                false
+            } else {
+                page_needs_ocr(t)
+            }
+        })
+        .collect();
     let total_sparse = page_is_sparse.iter().filter(|&&s| s).count();
 
     // Case 2: Every page has rich native digital text — fast path, never
@@ -1244,14 +1290,18 @@ pub(super) async fn process_pdf_file_with_limits(
     let inspected_total = total_pages.saturating_add(eligible_extra);
     let effective_total_sparse = total_sparse.saturating_add(eligible_extra);
     let effective_truncated_sparse = truncated_sparse.saturating_add(cap_skipped_extra);
+    let all_inspected_scanned = effective_total_sparse == inspected_total;
+    let doc_total_pages = native.real_total_pages.max(rendered_total_pages);
+    let native_truncated_pages = native.truncated_pages || extra_truncated_by_native_cap > 0;
+    let emit_ocr_truncation =
+        effective_truncated_sparse > 0 || (all_inspected_scanned && native_truncated_pages);
 
-    if effective_truncated_sparse > 0 {
-        let all_inspected_scanned = effective_total_sparse == inspected_total;
+    if emit_ocr_truncation {
         output_pages.push(format_ocr_truncation_notice(
             ocr_done,
             ocr_attempted,
             if all_inspected_scanned {
-                inspected_total
+                doc_total_pages
             } else {
                 effective_total_sparse
             },
@@ -1259,11 +1309,12 @@ pub(super) async fn process_pdf_file_with_limits(
         ));
     }
 
-    let doc_total_pages = native.real_total_pages.max(rendered_total_pages);
-    let native_truncated_pages = native.truncated_pages || extra_truncated_by_native_cap > 0;
+    // For all-scanned PDFs (zero digital pages), the OCR notice above already
+    // reports the true `doc_total_pages`; suppress the redundant native
+    // page-cap line ("only the first 500 of 600 pages were extracted").
     if let Some(notice) = format_native_truncation_notice(
         native.truncated_bytes,
-        native_truncated_pages,
+        native_truncated_pages && !all_inspected_scanned,
         inspected_total,
         doc_total_pages,
     ) {
@@ -2209,5 +2260,362 @@ mod tests {
         let i3 = res_hybrid.text.find("--- Page 3 ---\nHybrid P3:").unwrap();
         let i4 = res_hybrid.text.find("--- Page 4 ---\nOCR text #2").unwrap();
         assert!(i1 < i2 && i2 < i3 && i3 < i4);
+    }
+
+    #[tokio::test]
+    async fn byte_truncated_trailing_digital_page_is_not_misclassified_as_sparse() {
+        let dir = tempfile::tempdir().unwrap();
+
+        // 1. Hybrid PDF (page 1 sparse, pages 2..=20 digital) with `max_native_bytes = 420`:
+        // cuts off digital page 5 mid-page with 1..49 non-whitespace chars.
+        let hybrid_path = dir.path().join("hybrid-partial-page5.pdf");
+        let mut page_texts = Vec::with_capacity(20);
+        page_texts.push(String::new());
+        for p in 2..=20 {
+            page_texts.push(format!("Digital Page {p}: {RICH_NATIVE_BODY}"));
+        }
+        write_synthetic_pdf(&hybrid_path, &page_texts, &[]);
+
+        let raw = std::fs::read(&hybrid_path).unwrap();
+        let native =
+            extract_native_pdf_pages_from_bytes(&raw, "pdf", MAX_NATIVE_PDF_PAGES, 420).unwrap();
+        assert!(native.truncated_bytes);
+        assert!(native.partial_last_page);
+        assert_eq!(native.pages.len(), 5);
+        let partial_chars = non_whitespace_char_count(native.pages.last().unwrap());
+        assert!(
+            (1..MIN_NATIVE_PDF_PAGE_CHARS).contains(&partial_chars),
+            "expected partial trailing fragment with 1..49 non-whitespace chars, got {partial_chars}"
+        );
+
+        let png = tiny_png_bytes();
+        let renderer = GuardedMockRenderer::with_guard(20, move |page_num| {
+            assert_eq!(
+                page_num, 1,
+                "byte-truncated digital page 5 must NOT be rendered/OCR'd; got page {page_num}"
+            );
+            Ok(Some(png.clone()))
+        });
+        let vision = CountingVisionProvider::new();
+        let provider: Arc<dyn AiProvider> = vision.clone();
+
+        let res = process_pdf_file_with_limits(
+            &hybrid_path,
+            "hybrid-partial-page5.pdf".into(),
+            hybrid_path.to_string_lossy().into_owned(),
+            "glm-ocr",
+            &provider,
+            MAX_PDF_OCR_PAGES,
+            MAX_NATIVE_PDF_PAGES,
+            420,
+            renderer.clone(),
+            None,
+        )
+        .await
+        .expect("byte-truncated hybrid PDF should succeed");
+
+        assert!(res.error.is_none());
+        assert_eq!(renderer.rendered(), vec![1]);
+        assert_eq!(vision.call_count(), 1);
+        assert_eq!(res.page_count, 5);
+        assert!(res.text.contains("--- Page 5 ---\nDigital Page 5"));
+        assert!(
+            res.text
+                .contains("[Truncated: native PDF text exceeded the extraction limit.]")
+        );
+
+        // 2. All-digital PDF cut off mid-page on page 4 must stay on Case 2 fast path
+        // (never initializes pdfium, never calls OCR, never appends PDFIUM_UNAVAILABLE_MSG).
+        let digital_path = dir.path().join("digital-partial-page4.pdf");
+        let digital_pages: Vec<String> = (1..=10)
+            .map(|p| format!("Digital Page {p}: {RICH_NATIVE_BODY}"))
+            .collect();
+        write_synthetic_pdf(&digital_path, &digital_pages, &[]);
+
+        let raw_dig = std::fs::read(&digital_path).unwrap();
+        let native_dig =
+            extract_native_pdf_pages_from_bytes(&raw_dig, "pdf", MAX_NATIVE_PDF_PAGES, 420)
+                .unwrap();
+        assert!(native_dig.truncated_bytes);
+        assert!(native_dig.partial_last_page);
+        let dig_partial_chars = non_whitespace_char_count(native_dig.pages.last().unwrap());
+        assert!(
+            (1..MIN_NATIVE_PDF_PAGE_CHARS).contains(&dig_partial_chars),
+            "expected partial trailing fragment with 1..49 non-whitespace chars, got {dig_partial_chars}"
+        );
+
+        let unavailable_renderer = GuardedMockRenderer::unavailable();
+        let dig_vision = CountingVisionProvider::new();
+        let dig_res = process_pdf_file_with_limits(
+            &digital_path,
+            "digital-partial-page4.pdf".into(),
+            digital_path.to_string_lossy().into_owned(),
+            "glm-ocr",
+            &(dig_vision.clone() as Arc<dyn AiProvider>),
+            MAX_PDF_OCR_PAGES,
+            MAX_NATIVE_PDF_PAGES,
+            420,
+            unavailable_renderer.clone(),
+            None,
+        )
+        .await
+        .expect("all-digital byte-truncated PDF must stay on digital fast path");
+
+        assert!(dig_res.error.is_none());
+        assert_eq!(unavailable_renderer.ensure_ready_count(), 0);
+        assert_eq!(dig_vision.call_count(), 0);
+        assert!(!dig_res.text.contains(PDFIUM_UNAVAILABLE_MSG));
+        assert!(
+            dig_res
+                .text
+                .contains("[Truncated: native PDF text exceeded the extraction limit.]")
+        );
+
+        // 3. Isolated per-page fallback path (malformed page 1 forces per-page extraction):
+        // byte cutoff mid-page 5 must still mark `partial_last_page` and not OCR page 5.
+        let malformed_path = dir.path().join("hybrid-malformed-partial-page5.pdf");
+        write_synthetic_pdf(&malformed_path, &page_texts, &[1]);
+
+        let raw_mal = std::fs::read(&malformed_path).unwrap();
+        let native_mal =
+            extract_native_pdf_pages_from_bytes(&raw_mal, "pdf", MAX_NATIVE_PDF_PAGES, 420)
+                .unwrap();
+        assert!(native_mal.truncated_bytes);
+        assert!(native_mal.partial_last_page);
+        assert_eq!(native_mal.pages.len(), 5);
+
+        let png_mal = tiny_png_bytes();
+        let mal_renderer = GuardedMockRenderer::with_guard(20, move |page_num| {
+            assert_eq!(
+                page_num, 1,
+                "isolated per-page byte cutoff on page 5 must not render page {page_num}"
+            );
+            Ok(Some(png_mal.clone()))
+        });
+        let mal_vision = CountingVisionProvider::new();
+        let mal_res = process_pdf_file_with_limits(
+            &malformed_path,
+            "hybrid-malformed-partial-page5.pdf".into(),
+            malformed_path.to_string_lossy().into_owned(),
+            "glm-ocr",
+            &(mal_vision.clone() as Arc<dyn AiProvider>),
+            MAX_PDF_OCR_PAGES,
+            MAX_NATIVE_PDF_PAGES,
+            420,
+            mal_renderer.clone(),
+            None,
+        )
+        .await
+        .expect("isolated per-page byte-truncated PDF should succeed");
+
+        assert!(mal_res.error.is_none());
+        assert_eq!(mal_renderer.rendered(), vec![1]);
+        assert_eq!(mal_vision.call_count(), 1);
+    }
+
+    #[tokio::test]
+    async fn all_scanned_pdf_over_500_pages_emits_single_accurate_ocr_truncation_notice() {
+        let dir = tempfile::tempdir().unwrap();
+
+        // Case A: 600-page all-scanned PDF where pdf-extract sees all 600 sparse pages
+        // (native caps at 500 -> truncated_pages = true, real_total_pages = 600).
+        let path_600 = dir.path().join("scanned-600.pdf");
+        let pages_600: Vec<String> = (1..=600).map(|i| format!("FAX {i}/600")).collect();
+        write_synthetic_pdf(&path_600, &pages_600, &[]);
+
+        let png = tiny_png_bytes();
+        let renderer_600 = GuardedMockRenderer::with_guard(600, move |page_num| {
+            assert!(
+                page_num <= MAX_PDF_OCR_PAGES,
+                "must stop rendering at page 50; got page {page_num}"
+            );
+            Ok(Some(png.clone()))
+        });
+        let vision_600 = CountingVisionProvider::new();
+        let provider_600: Arc<dyn AiProvider> = vision_600.clone();
+
+        let res_600 = process_pdf_file(
+            &path_600,
+            "scanned-600.pdf".into(),
+            path_600.to_string_lossy().into_owned(),
+            "glm-ocr",
+            &provider_600,
+            MAX_PDF_OCR_PAGES,
+            renderer_600.clone(),
+        )
+        .await
+        .expect("600-page all-scanned PDF should succeed with a single accurate notice");
+
+        assert!(res_600.error.is_none());
+        assert_eq!(res_600.page_count, MAX_PDF_OCR_PAGES);
+        assert_eq!(vision_600.call_count(), MAX_PDF_OCR_PAGES);
+        assert_eq!(
+            renderer_600.rendered(),
+            (1..=MAX_PDF_OCR_PAGES).collect::<Vec<_>>()
+        );
+        assert!(
+            res_600
+                .text
+                .contains("[Truncated: only the first 50 of 600 pages were OCR'd.]"),
+            "expected single accurate 50-of-600 notice, got tail: {}",
+            &res_600.text[res_600.text.len().saturating_sub(250)..]
+        );
+        assert!(
+            !res_600.text.contains("of 500 pages were OCR'd"),
+            "must not under-count total as 500"
+        );
+        assert!(
+            !res_600.text.contains("were extracted"),
+            "must not emit contradictory native 500-of-600 extraction notice"
+        );
+
+        // Case B: Native sees 50 sparse pages (untruncated natively) while pdfium
+        // reports 600 pages (`extra_truncated_by_native_cap = 100`).
+        let path_50_of_600 = dir.path().join("scanned-50-native-600-pdfium.pdf");
+        let pages_50: Vec<String> = (1..=50).map(|i| format!("FAX {i}")).collect();
+        write_synthetic_pdf(&path_50_of_600, &pages_50, &[]);
+
+        let png_b = tiny_png_bytes();
+        let renderer_b = GuardedMockRenderer::with_guard(600, move |page_num| {
+            assert!(
+                page_num <= MAX_PDF_OCR_PAGES,
+                "must stop rendering at page 50; got page {page_num}"
+            );
+            Ok(Some(png_b.clone()))
+        });
+        let vision_b = CountingVisionProvider::new();
+        let provider_b: Arc<dyn AiProvider> = vision_b.clone();
+
+        let res_b = process_pdf_file(
+            &path_50_of_600,
+            "scanned-50-native-600-pdfium.pdf".into(),
+            path_50_of_600.to_string_lossy().into_owned(),
+            "glm-ocr",
+            &provider_b,
+            MAX_PDF_OCR_PAGES,
+            renderer_b.clone(),
+        )
+        .await
+        .expect("trailing-truncated 600-page all-scanned PDF should emit single accurate notice");
+
+        assert!(res_b.error.is_none());
+        assert_eq!(res_b.page_count, MAX_PDF_OCR_PAGES);
+        assert_eq!(vision_b.call_count(), MAX_PDF_OCR_PAGES);
+        assert_eq!(
+            renderer_b.rendered(),
+            (1..=MAX_PDF_OCR_PAGES).collect::<Vec<_>>()
+        );
+        assert!(
+            res_b
+                .text
+                .contains("[Truncated: only the first 50 of 600 pages were OCR'd.]"),
+            "expected single accurate 50-of-600 notice, got tail: {}",
+            &res_b.text[res_b.text.len().saturating_sub(250)..]
+        );
+        assert!(
+            !res_b.text.contains("of 500 pages were OCR'd"),
+            "must not under-count total as 500"
+        );
+        assert!(
+            !res_b.text.contains("were extracted"),
+            "must not emit contradictory native extraction notice"
+        );
+    }
+
+    #[tokio::test]
+    async fn empty_native_pages_due_to_truncation_never_falls_into_case_1_ocr() {
+        let dir = tempfile::tempdir().unwrap();
+
+        // Case A: Page-1 whitespace bomb exceeding `max_native_bytes` before any
+        // non-whitespace character -> `native.pages` is empty with `truncated_bytes = true`.
+        let ws_path = dir.path().join("page1-whitespace-bomb.pdf");
+        let whitespace_bomb = " ".repeat(2048);
+        write_synthetic_pdf(
+            &ws_path,
+            &[
+                whitespace_bomb,
+                format!("Page 2: {RICH_NATIVE_BODY}"),
+                format!("Page 3: {RICH_NATIVE_BODY}"),
+            ],
+            &[],
+        );
+
+        let raw_ws = std::fs::read(&ws_path).unwrap();
+        let native_ws =
+            extract_native_pdf_pages_from_bytes(&raw_ws, "pdf", MAX_NATIVE_PDF_PAGES, 128).unwrap();
+        assert!(native_ws.pages.is_empty());
+        assert!(native_ws.truncated_bytes);
+        assert!(!native_ws.partial_last_page);
+
+        let ws_renderer = GuardedMockRenderer::with_guard(3, |_| {
+            panic!("pdfium must NEVER be invoked when native extraction hit max_native_bytes")
+        });
+        let ws_vision = CountingVisionProvider::new();
+        let ws_res = process_pdf_file_with_limits(
+            &ws_path,
+            "page1-whitespace-bomb.pdf".into(),
+            ws_path.to_string_lossy().into_owned(),
+            "glm-ocr",
+            &(ws_vision.clone() as Arc<dyn AiProvider>),
+            MAX_PDF_OCR_PAGES,
+            MAX_NATIVE_PDF_PAGES,
+            128,
+            ws_renderer.clone(),
+            None,
+        )
+        .await
+        .expect("page-1 whitespace bomb should return byte truncation notice cleanly");
+
+        assert!(ws_res.error.is_none());
+        assert_eq!(ws_res.page_count, 0);
+        assert_eq!(ws_renderer.ensure_ready_count(), 0);
+        assert!(ws_renderer.rendered().is_empty());
+        assert_eq!(ws_vision.call_count(), 0);
+        assert_eq!(
+            ws_res.text,
+            "[Truncated: native PDF text exceeded the extraction limit.]"
+        );
+
+        // Case B: `max_native_pages == 0` on a 3-page PDF -> `native.pages` is empty
+        // with `truncated_pages = true`, must NOT fall into Case 1 OCR.
+        let zero_pages_path = dir.path().join("max-native-pages-zero.pdf");
+        write_synthetic_pdf(
+            &zero_pages_path,
+            &[
+                format!("Page 1: {RICH_NATIVE_BODY}"),
+                format!("Page 2: {RICH_NATIVE_BODY}"),
+                format!("Page 3: {RICH_NATIVE_BODY}"),
+            ],
+            &[],
+        );
+
+        let zp_renderer = GuardedMockRenderer::with_guard(3, |_| {
+            panic!("pdfium must NEVER be invoked when max_native_pages == 0")
+        });
+        let zp_vision = CountingVisionProvider::new();
+        let zp_res = process_pdf_file_with_limits(
+            &zero_pages_path,
+            "max-native-pages-zero.pdf".into(),
+            zero_pages_path.to_string_lossy().into_owned(),
+            "glm-ocr",
+            &(zp_vision.clone() as Arc<dyn AiProvider>),
+            MAX_PDF_OCR_PAGES,
+            0,
+            MAX_NATIVE_PDF_TEXT_BYTES,
+            zp_renderer.clone(),
+            None,
+        )
+        .await
+        .expect("max_native_pages == 0 should return page truncation notice cleanly");
+
+        assert!(zp_res.error.is_none());
+        assert_eq!(zp_res.page_count, 0);
+        assert_eq!(zp_renderer.ensure_ready_count(), 0);
+        assert!(zp_renderer.rendered().is_empty());
+        assert_eq!(zp_vision.call_count(), 0);
+        assert_eq!(
+            zp_res.text,
+            "[Truncated: only the first 0 of 3 pages were extracted.]"
+        );
     }
 }
