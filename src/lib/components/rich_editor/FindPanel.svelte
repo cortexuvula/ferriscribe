@@ -26,25 +26,29 @@
 
   let hasAppliedSearch = false;
 
-  // When the panel is closed, suppress collapse of replace row so the next
-  // open starts from a clean state. Also clear the search term to remove
-  // highlight decorations (skipping redundant mount-time dispatches when
-  // the panel starts closed with no active search).
+  // When the panel is closed, clear search/replace terms and reset the match
+  // index to remove highlight decorations (skipping redundant mount-time
+  // dispatches when the panel starts closed with no active search).
+  // Reset the match index whenever the query or case-sensitivity changes so
+  // a new search starts at match 0 instead of inheriting a prior resultIndex.
   $effect(() => {
     if (!editor) return;
     if (!open) {
       if (hasAppliedSearch) {
         hasAppliedSearch = false;
-        editor.commands.setSearchTerm('');
-        editor.commands.setReplaceTerm('');
+        editor.chain().resetIndex().setSearchTerm('').setReplaceTerm('').run();
       }
       return;
     }
     hasAppliedSearch = true;
-    // Push current search term into the extension on change.
-    editor.commands.setSearchTerm(findText);
+    editor.chain().resetIndex().setSearchTerm(findText).setCaseSensitive(caseSensitive).run();
+  });
+
+  // Keep replaceTerm synced independently so editing the Replace input does
+  // not reset the currently selected match index.
+  $effect(() => {
+    if (!editor || !open) return;
     editor.commands.setReplaceTerm(replaceText);
-    editor.commands.setCaseSensitive(caseSensitive);
   });
 
   // If we're in readonly, never show the Replace row.
