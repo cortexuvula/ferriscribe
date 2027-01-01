@@ -14,10 +14,13 @@
 //! (cancelled selection, empty extraction) come back as typed outcomes, not
 //! errors — matching the translate capture pattern.
 
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{LazyLock, Mutex};
+use std::time::Duration;
 
 use medical_core::error::{AppError, AppResult};
 use medical_core::types::settings::AppConfig;
+use tokio::sync::watch;
+use tokio_util::sync::CancellationToken;
 
 use crate::state::AppState;
 
@@ -28,36 +31,248 @@ pub const DEFAULT_HOTKEY: &str = "CmdOrCtrl+Alt+O";
 /// command result). Payload carries counts only — never extracted text.
 pub const OCR_EVENT: &str = "screenshot-ocr";
 
-/// Serializes captures app-wide: one region selection at a time. A second
-/// trigger while the picker is open is rejected instead of stacking overlays.
-static IN_FLIGHT: AtomicBool = AtomicBool::new(false);
+/// Bounded drain wait for cancelling and cleaning up an active screenshot OCR
+/// run during coordinated shutdown (`commands/quit.rs`). Sized well inside
+/// `QUIT_SETTLE_TIMEOUT` (8s) so a wedged capture/OCR never starves sharing
+/// shutdown or blocks app exit.
+pub(crate) const SCREENSHOT_OCR_SHUTDOWN_DRAIN_TIMEOUT: Duration = Duration::from_secs(2);
 
-/// RAII twin of the `IN_FLIGHT` compare-exchange: resets the flag on EVERY
-/// exit path from `run_capture_ocr` — success, error, or panic unwind. The
-/// old manual `store(false)` after the inner call left the flag set forever
-/// if the inner future panicked, wedging the feature until app restart
-/// (same discipline as `GenerationLockGuard`).
-struct InFlightGuard;
+/// Outcome of attempting to acquire the single-flight screenshot OCR slot.
+pub(crate) enum AcquireOutcome<'a> {
+    /// Slot claimed; hold the guard until every capture/OCR/cleanup step ends.
+    Acquired(CaptureSlotGuard<'a>),
+    /// Another screenshot OCR run is already active.
+    InProgress,
+    /// Coordinated shutdown has started; new screenshot OCR runs are refused.
+    ShuttingDown,
+}
 
-impl InFlightGuard {
-    /// Claim the single-flight slot; `None` when a capture is already
-    /// running (the caller surfaces the typed `in_progress` outcome).
-    fn acquire() -> Option<Self> {
-        if IN_FLIGHT
-            .compare_exchange(false, true, Ordering::SeqCst, Ordering::SeqCst)
-            .is_err()
-        {
-            None
-        } else {
-            Some(Self)
+/// Summary returned by [`ScreenshotOcrTracker::cancel_and_drain`].
+/// Booleans only — safe to log in coordinated shutdown.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct ScreenshotOcrShutdownReport {
+    /// True if an active screenshot OCR run was signalled to cancel.
+    pub cancelled: bool,
+    /// True if the cancelled run finished tearing down within the drain
+    /// timeout (always `true` when `cancelled` is `false`).
+    pub drained: bool,
+}
+
+struct ActiveCapture {
+    id: u64,
+    cancel: CancellationToken,
+    done_rx: watch::Receiver<bool>,
+}
+
+#[derive(Default)]
+struct TrackerInner {
+    active: Option<ActiveCapture>,
+    next_id: u64,
+    /// Active shutdown-drain holds: while > 0, new acquires are rejected even
+    /// if the global exit gate wasn't toggled (e.g. direct settle calls).
+    shutdown_holds: usize,
+    /// Sticky explicit shutdown flag (primarily for isolated tests).
+    #[cfg(test)]
+    shutting_down: bool,
+}
+
+/// Single-flight + shutdown-tracked registry for screenshot OCR runs.
+///
+/// Replaces the bare `AtomicBool` in-flight guard so coordinated shutdown
+/// (`commands/quit.rs`) can:
+/// - reject new triggers (hotkey, CLI `--capture-ocr`, or IPC command) once
+///   shutdown begins (`restart::exit_committed()` or an active drain hold),
+/// - signal cancellation into every phase of an active capture (config/preflight,
+///   platform capture subprocess/overlay, `ocr_image_bytes_cancellable`, progress
+///   pill, clipboard write), and
+/// - await cleanup completion (subprocess kill+reap, macOS temp PNG shred,
+///   overlay/pill dismissal, slot release) within a bounded timeout.
+pub(crate) struct ScreenshotOcrTracker {
+    inner: Mutex<TrackerInner>,
+    /// Consult `crate::commands::restart::exit_committed()` on the production
+    /// singleton; `false` on isolated unit-test instances so parallel tests do
+    /// not contend with `restart::QUITTING`.
+    consult_global_exit_gate: bool,
+}
+
+impl ScreenshotOcrTracker {
+    fn new_with_global_exit_gate() -> Self {
+        Self {
+            inner: Mutex::new(TrackerInner::default()),
+            consult_global_exit_gate: true,
         }
+    }
+
+    #[cfg(test)]
+    pub(crate) fn new_isolated() -> Self {
+        Self {
+            inner: Mutex::new(TrackerInner::default()),
+            consult_global_exit_gate: false,
+        }
+    }
+
+    fn lock_inner(&self) -> std::sync::MutexGuard<'_, TrackerInner> {
+        self.inner.lock().unwrap_or_else(|poisoned| {
+            tracing::warn!(
+                poisoned = true,
+                "screenshot OCR tracker mutex poisoned; recovering"
+            );
+            poisoned.into_inner()
+        })
+    }
+
+    fn is_shutting_down_locked(&self, inner: &TrackerInner) -> bool {
+        #[cfg(test)]
+        if inner.shutting_down {
+            return true;
+        }
+        inner.shutdown_holds > 0
+            || (self.consult_global_exit_gate && crate::commands::restart::exit_committed())
+    }
+
+    /// Claim the single-flight screenshot OCR slot, rejecting triggers once
+    /// shutdown has started or while another capture is already running.
+    pub(crate) fn try_acquire(&self) -> AcquireOutcome<'_> {
+        let mut inner = self.lock_inner();
+        if self.is_shutting_down_locked(&inner) {
+            return AcquireOutcome::ShuttingDown;
+        }
+        if inner.active.is_some() {
+            return AcquireOutcome::InProgress;
+        }
+        inner.next_id = inner.next_id.wrapping_add(1);
+        let id = inner.next_id;
+        let cancel = CancellationToken::new();
+        let (done_tx, done_rx) = watch::channel(false);
+        inner.active = Some(ActiveCapture {
+            id,
+            cancel: cancel.clone(),
+            done_rx,
+        });
+        AcquireOutcome::Acquired(CaptureSlotGuard {
+            tracker: self,
+            id,
+            cancel,
+            done_tx,
+        })
+    }
+
+    /// True while a screenshot OCR run currently holds the single-flight slot.
+    #[cfg(test)]
+    pub(crate) fn is_in_flight(&self) -> bool {
+        self.lock_inner().active.is_some()
+    }
+
+    /// Cancel any active screenshot OCR run and await its cleanup/slot release
+    /// up to `drain_timeout`. Returns immediately when idle.
+    pub(crate) async fn cancel_and_drain(
+        &self,
+        drain_timeout: Duration,
+    ) -> ScreenshotOcrShutdownReport {
+        let (cancel, mut done_rx) = {
+            let mut inner = self.lock_inner();
+            let Some((cancel, done_rx)) = inner
+                .active
+                .as_ref()
+                .map(|active| (active.cancel.clone(), active.done_rx.clone()))
+            else {
+                return ScreenshotOcrShutdownReport {
+                    cancelled: false,
+                    drained: true,
+                };
+            };
+            inner.shutdown_holds = inner.shutdown_holds.saturating_add(1);
+            (cancel, done_rx)
+        };
+        let _hold = ShutdownHoldGuard { tracker: self };
+        cancel.cancel();
+        let drained = tokio::time::timeout(drain_timeout, async move {
+            let _ = done_rx.wait_for(|&done| done).await;
+        })
+        .await
+        .is_ok();
+        ScreenshotOcrShutdownReport {
+            cancelled: true,
+            drained,
+        }
+    }
+
+    #[cfg(test)]
+    pub(crate) fn begin_shutdown(&self) {
+        self.lock_inner().shutting_down = true;
+    }
+
+    #[cfg(test)]
+    pub(crate) fn end_shutdown(&self) {
+        self.lock_inner().shutting_down = false;
     }
 }
 
-impl Drop for InFlightGuard {
-    fn drop(&mut self) {
-        IN_FLIGHT.store(false, Ordering::SeqCst);
+/// RAII guard for an active screenshot OCR run. Dropping releases the
+/// single-flight slot and notifies any awaiting shutdown drain — on every exit
+/// path (success, cancel, error, or panic unwind).
+pub(crate) struct CaptureSlotGuard<'a> {
+    tracker: &'a ScreenshotOcrTracker,
+    id: u64,
+    cancel: CancellationToken,
+    done_tx: watch::Sender<bool>,
+}
+
+impl CaptureSlotGuard<'_> {
+    pub(crate) fn cancel_token(&self) -> CancellationToken {
+        self.cancel.clone()
     }
+}
+
+impl Drop for CaptureSlotGuard<'_> {
+    fn drop(&mut self) {
+        {
+            let mut inner = self.tracker.lock_inner();
+            if inner.active.as_ref().is_some_and(|run| run.id == self.id) {
+                inner.active = None;
+            }
+        }
+        // Notify AFTER releasing the tracker mutex so waiters waking up
+        // immediately observe an idle slot.
+        let _ = self.done_tx.send(true);
+    }
+}
+
+struct ShutdownHoldGuard<'a> {
+    tracker: &'a ScreenshotOcrTracker,
+}
+
+impl Drop for ShutdownHoldGuard<'_> {
+    fn drop(&mut self) {
+        let mut inner = self.tracker.lock_inner();
+        inner.shutdown_holds = inner.shutdown_holds.saturating_sub(1);
+    }
+}
+
+static SCREENSHOT_OCR_TRACKER: LazyLock<ScreenshotOcrTracker> =
+    LazyLock::new(ScreenshotOcrTracker::new_with_global_exit_gate);
+
+fn global_tracker() -> &'static ScreenshotOcrTracker {
+    &SCREENSHOT_OCR_TRACKER
+}
+
+/// Cancel any active screenshot OCR capture/OCR run and wait up to `timeout`
+/// for its cleanup (subprocess kill+reap, temp PNG shred, overlay/pill
+/// dismissal, slot release) to finish. Safe no-op when idle.
+pub(crate) async fn cancel_and_drain_for_shutdown(
+    timeout: Duration,
+) -> ScreenshotOcrShutdownReport {
+    global_tracker().cancel_and_drain(timeout).await
+}
+
+#[cfg(test)]
+pub(crate) fn try_acquire_global_test_slot() -> AcquireOutcome<'static> {
+    global_tracker().try_acquire()
+}
+
+#[cfg(test)]
+pub(crate) fn is_global_in_flight() -> bool {
+    global_tracker().is_in_flight()
 }
 
 /// Label of the always-on-top "recognizing text…" pill shown while the
@@ -192,13 +407,42 @@ pub fn wants_capture_ocr(argv: &[String]) -> bool {
 }
 
 /// Fire a capture from a non-command context (global hotkey handler,
-/// single-instance callback). Spawns detached; results/errors surface as
-/// [`OCR_EVENT`] events the frontend toasts on.
+/// single-instance callback). Claims the shutdown-tracked slot synchronously
+/// BEFORE spawning so shutdown can never miss an in-flight background task,
+/// and rejects immediately once coordinated shutdown has started. Results /
+/// errors surface as [`OCR_EVENT`] events the frontend toasts on.
 pub fn trigger_capture(app: &tauri::AppHandle) {
     use tauri::Manager;
+    if crate::commands::restart::exit_committed() {
+        tracing::debug!("screenshot OCR trigger ignored: shutdown in progress");
+        return;
+    }
+    if app.try_state::<AppState>().is_none() {
+        emit_event(
+            app,
+            &ScreenshotOcrEvent {
+                status: "failed".into(),
+                chars: 0,
+                error: Some("Screenshot OCR is unavailable — the app is in recovery mode.".into()),
+            },
+        );
+        return;
+    }
+    let slot = match global_tracker().try_acquire() {
+        AcquireOutcome::Acquired(slot) => slot,
+        AcquireOutcome::InProgress => {
+            tracing::debug!("screenshot OCR trigger ignored: capture already running");
+            return;
+        }
+        AcquireOutcome::ShuttingDown => {
+            tracing::debug!("screenshot OCR trigger ignored: shutdown in progress");
+            return;
+        }
+    };
     let app = app.clone();
     tauri::async_runtime::spawn(async move {
         let Some(state) = app.try_state::<AppState>() else {
+            drop(slot);
             emit_event(
                 &app,
                 &ScreenshotOcrEvent {
@@ -211,7 +455,7 @@ pub fn trigger_capture(app: &tauri::AppHandle) {
             );
             return;
         };
-        match run_capture_ocr(&app, &state).await {
+        match run_capture_ocr_with_slot(&app, &state, slot).await {
             Ok(outcome) => {
                 // A second trigger while a capture is running (double hotkey
                 // press, hotkey + CLI) is a typed no-op — no event, no toast.
@@ -227,8 +471,11 @@ pub fn trigger_capture(app: &tauri::AppHandle) {
                     },
                 );
             }
+            Err(AppError::Cancelled) => {
+                tracing::debug!("screenshot OCR cancelled by shutdown");
+            }
             Err(e) => {
-                tracing::warn!(error = %e, "screenshot OCR failed");
+                tracing::warn!(error_kind = e.kind_str(), "screenshot OCR failed");
                 emit_event(
                     &app,
                     &ScreenshotOcrEvent {
@@ -262,8 +509,12 @@ pub async fn capture_region_ocr(
     // after the fact.
     match run_capture_ocr(&app, &state).await {
         Ok(outcome) => Ok(outcome),
+        Err(AppError::Cancelled) => {
+            tracing::debug!("screenshot OCR command cancelled");
+            Err(AppError::Cancelled)
+        }
         Err(e) => {
-            tracing::warn!(error = %e, "screenshot OCR command failed");
+            tracing::warn!(error_kind = e.kind_str(), "screenshot OCR command failed");
             Err(e)
         }
     }
@@ -276,30 +527,61 @@ pub async fn capture_region_ocr(
 /// A trigger while a capture is already running is a TYPED no-op outcome
 /// (`status: "in_progress"`), never an error — the Rust hotkey path and
 /// every frontend consumer branch on the status instead of matching the
-/// error prose.
+/// error prose. Once coordinated shutdown has begun, new triggers are
+/// rejected cleanly with [`AppError::Cancelled`].
 pub async fn run_capture_ocr(
     app: &tauri::AppHandle,
     state: &AppState,
 ) -> AppResult<CaptureOcrOutcome> {
-    // The guard releases the flag on drop — including a panic unwind inside
-    // the inner call, which the previous manual reset did not survive.
-    let Some(_in_flight) = InFlightGuard::acquire() else {
-        tracing::debug!("screenshot OCR trigger ignored: capture already running");
-        return Ok(CaptureOcrOutcome {
-            status: "in_progress",
-            chars: 0,
-        });
+    // The guard releases the slot and notifies shutdown drain waiters on drop —
+    // including on cancellation or a panic unwind inside the inner call.
+    let slot = match global_tracker().try_acquire() {
+        AcquireOutcome::Acquired(slot) => slot,
+        AcquireOutcome::InProgress => {
+            tracing::debug!("screenshot OCR trigger ignored: capture already running");
+            return Ok(CaptureOcrOutcome {
+                status: "in_progress",
+                chars: 0,
+            });
+        }
+        AcquireOutcome::ShuttingDown => {
+            tracing::debug!("screenshot OCR trigger refused: shutdown in progress");
+            return Err(AppError::Cancelled);
+        }
     };
-    capture_ocr_inner(app, state).await
+    run_capture_ocr_with_slot(app, state, slot).await
+}
+
+async fn run_capture_ocr_with_slot(
+    app: &tauri::AppHandle,
+    state: &AppState,
+    slot: CaptureSlotGuard<'static>,
+) -> AppResult<CaptureOcrOutcome> {
+    let cancel = slot.cancel_token();
+    let result = capture_ocr_inner(app, state, &cancel).await;
+    // Explicitly drop AFTER `capture_ocr_inner` has unwound every resource
+    // (subprocess, temp PNG, overlay, progress pill) so shutdown drain only
+    // unblocks once cleanup is complete.
+    drop(slot);
+    result
 }
 
 async fn capture_ocr_inner(
     app: &tauri::AppHandle,
     state: &AppState,
+    cancel: &CancellationToken,
 ) -> AppResult<CaptureOcrOutcome> {
+    if cancel.is_cancelled() {
+        return Err(AppError::Cancelled);
+    }
+
     // Resolve config/model BEFORE showing any picker: a missing model must
     // fail fast with an actionable message, not after the user selects.
-    let config = crate::commands::load_app_config(&state.db, "screenshot OCR").await?;
+    let config = tokio::select! {
+        biased;
+        _ = cancel.cancelled() => return Err(AppError::Cancelled),
+        res = crate::commands::load_app_config(&state.db, "screenshot OCR") => res?,
+    };
     let ocr_model =
         crate::commands::feature_model_or_global(config.ocr_model.as_deref(), &config.ai_model);
     if ocr_model.is_empty() {
@@ -307,39 +589,63 @@ async fn capture_ocr_inner(
             "No OCR model configured. Set an OCR model (or a default AI model) in Settings → Models.".into(),
         ));
     }
-    let dispatch =
-        crate::commands::providers::capture_ai_dispatch(state, &config.ai_provider).await?;
-    crate::commands::providers::preflight_ai_dispatch(
-        state,
-        medical_core::preflight::CommandKind::Chat,
-        &config,
-        &dispatch,
-    )
-    .await?;
+    let dispatch = tokio::select! {
+        biased;
+        _ = cancel.cancelled() => return Err(AppError::Cancelled),
+        res = crate::commands::providers::capture_ai_dispatch(state, &config.ai_provider) => res?,
+    };
+    tokio::select! {
+        biased;
+        _ = cancel.cancelled() => return Err(AppError::Cancelled),
+        res = crate::commands::providers::preflight_ai_dispatch(
+            state,
+            medical_core::preflight::CommandKind::Chat,
+            &config,
+            &dispatch,
+        ) => res?,
+    };
     let provider = dispatch.provider;
 
-    // Interactive region selection. Cancel is an expected outcome, not an error.
-    let png = match crate::screen_capture::capture_region_png(app, &state.data_dir).await {
+    // Interactive region selection. User cancel (Esc) is an expected outcome,
+    // not an error; shutdown cancellation propagates `AppError::Cancelled`.
+    let png = match crate::screen_capture::capture_region_png_cancellable(
+        app,
+        &state.data_dir,
+        Some(cancel),
+    )
+    .await
+    {
         Ok(bytes) => bytes,
         Err(crate::screen_capture::RegionCaptureError::Cancelled) => {
+            if cancel.is_cancelled() {
+                return Err(AppError::Cancelled);
+            }
             return Ok(CaptureOcrOutcome {
                 status: "cancelled",
                 chars: 0,
             });
         }
-        Err(e) => return Err(AppError::Other(format!("Screen capture failed: {e}"))),
+        Err(e) => {
+            if cancel.is_cancelled() {
+                return Err(AppError::Cancelled);
+            }
+            return Err(AppError::Other(format!("Screen capture failed: {e}")));
+        }
     };
+
+    if cancel.is_cancelled() {
+        return Err(AppError::Cancelled);
+    }
 
     // Selection UIs have their own feedback, but the vision-model call is a
     // silent multi-second (up to minutes) stretch with the app in the
     // background — show the always-on-top pill until this function exits
-    // (RAII drop closes it on every path).
+    // (RAII drop closes it on every path, including shutdown cancellation).
     let _progress = ProgressIndicator::show(app);
 
-    // Local vision model only — `ocr_image_bytes` routes through the same
-    // provider stack as document OCR, and runs the shared echo cleaner
-    // (`clean_ocr_text`) on the response before returning. No new network
-    // surface.
+    // Local vision model only — `ocr_image_bytes_cancellable` routes through
+    // the same provider stack as document OCR, runs the shared echo cleaner
+    // (`clean_ocr_text`), and aborts promptly when shutdown cancels `cancel`.
     let provider_name = provider.name().to_string();
     let app_for_wait = app.clone();
     let observer = std::sync::Arc::new(move |_ev: medical_ai_providers::http_client::WaitEvent| {
@@ -351,10 +657,24 @@ async fn capture_ocr_inner(
     });
     let text = medical_ai_providers::http_client::with_wait_observer(
         observer,
-        medical_processing::ocr::ocr_image_bytes(&png, "png", &ocr_model, &provider),
+        medical_processing::ocr::ocr_image_bytes_cancellable(
+            &png,
+            "png",
+            &ocr_model,
+            &provider,
+            Some(cancel),
+        ),
     )
     .await
-    .map_err(|e| AppError::Other(format!("OCR failed: {e}")))?;
+    .map_err(|e| match e {
+        medical_processing::ocr::OcrError::Cancelled => AppError::Cancelled,
+        medical_processing::ocr::OcrError::EndpointOffline(app_err) => app_err,
+        other => AppError::Other(format!("OCR failed: {other}")),
+    })?;
+
+    if cancel.is_cancelled() {
+        return Err(AppError::Cancelled);
+    }
 
     if text.is_empty() {
         return Ok(CaptureOcrOutcome {
@@ -589,28 +909,298 @@ mod tests {
         assert!(json.contains("\"chars\":42"));
     }
 
-    /// The single-flight guard must release the flag on drop and reject
+    /// The single-flight guard must release the slot on drop and reject
     /// concurrent acquires while held — a panic between the old manual
     /// store(true) and store(false) wedged the feature until restart.
-    /// (The panic-unwind drop itself is Drop-by-construction; this is the
-    /// only test allowed to touch the static, so tests stay race-free.)
     #[test]
     fn in_flight_guard_releases_on_drop_and_rejects_while_held() {
-        assert!(!IN_FLIGHT.load(Ordering::SeqCst), "precondition: idle");
-        let guard = InFlightGuard::acquire().expect("first acquire succeeds");
+        let tracker = ScreenshotOcrTracker::new_isolated();
+        assert!(!tracker.is_in_flight(), "precondition: idle");
+        let guard = match tracker.try_acquire() {
+            AcquireOutcome::Acquired(g) => g,
+            _ => panic!("first acquire must succeed"),
+        };
         assert!(
-            IN_FLIGHT.load(Ordering::SeqCst),
-            "the flag is held while the guard is alive"
+            tracker.is_in_flight(),
+            "the slot is held while the guard is alive"
         );
         assert!(
-            InFlightGuard::acquire().is_none(),
-            "a second acquire while in flight is rejected"
+            matches!(tracker.try_acquire(), AcquireOutcome::InProgress),
+            "a second acquire while in flight is rejected as InProgress"
         );
         drop(guard);
         assert!(
-            !IN_FLIGHT.load(Ordering::SeqCst),
-            "drop releases the flag for the next capture"
+            !tracker.is_in_flight(),
+            "drop releases the slot for the next capture"
         );
+        assert!(
+            matches!(tracker.try_acquire(), AcquireOutcome::Acquired(_)),
+            "a subsequent acquire succeeds once released"
+        );
+    }
+
+    #[tokio::test]
+    async fn shutdown_when_idle_is_immediate_noop() {
+        let tracker = ScreenshotOcrTracker::new_isolated();
+        let started = std::time::Instant::now();
+        let report = tracker.cancel_and_drain(Duration::from_secs(2)).await;
+        assert_eq!(
+            report,
+            ScreenshotOcrShutdownReport {
+                cancelled: false,
+                drained: true,
+            }
+        );
+        assert!(
+            started.elapsed() < Duration::from_millis(200),
+            "idle shutdown must return immediately without sleeping"
+        );
+    }
+
+    #[tokio::test]
+    async fn shutdown_cancels_and_drains_active_capture_and_releases_slot() {
+        use std::sync::Arc;
+        use std::sync::atomic::{AtomicBool, Ordering};
+
+        let tracker = Arc::new(ScreenshotOcrTracker::new_isolated());
+        let slot = match tracker.try_acquire() {
+            AcquireOutcome::Acquired(s) => s,
+            _ => panic!("acquire must succeed"),
+        };
+        let cancel = slot.cancel_token();
+        let cleaned_up = Arc::new(AtomicBool::new(false));
+        let cleaned_up_task = Arc::clone(&cleaned_up);
+        let tmp = tempfile::tempdir().unwrap();
+        let temp_png = tmp.path().join("capture-active.png");
+        std::fs::write(&temp_png, b"synthetic-pixels").unwrap();
+        let temp_png_task = temp_png.clone();
+
+        // Hold `slot` across an async task that performs cleanup on cancel
+        // before dropping `slot`.
+        let tracker_for_drain = Arc::clone(&tracker);
+        let worker = async move {
+            cancel.cancelled().await;
+            tokio::time::sleep(Duration::from_millis(25)).await;
+            let _ = medical_security::file_crypto::shred_and_unlink(&temp_png_task);
+            cleaned_up_task.store(true, Ordering::SeqCst);
+            drop(slot);
+        };
+
+        let (_, report) = tokio::join!(
+            worker,
+            tracker_for_drain.cancel_and_drain(Duration::from_secs(2)),
+        );
+
+        assert_eq!(
+            report,
+            ScreenshotOcrShutdownReport {
+                cancelled: true,
+                drained: true,
+            }
+        );
+        assert!(
+            cleaned_up.load(Ordering::SeqCst),
+            "shutdown drain must wait until cleanup completes"
+        );
+        assert!(
+            !temp_png.exists(),
+            "temp PNG must be shredded and unlinked before drain completes"
+        );
+        assert!(
+            !tracker.is_in_flight(),
+            "in-flight slot must be released after cancellation drain"
+        );
+    }
+
+    #[tokio::test]
+    async fn shutdown_drain_is_bounded_when_task_does_not_finish() {
+        let tracker = ScreenshotOcrTracker::new_isolated();
+        let slot = match tracker.try_acquire() {
+            AcquireOutcome::Acquired(s) => s,
+            _ => panic!("acquire must succeed"),
+        };
+        let cancel = slot.cancel_token();
+
+        let started = std::time::Instant::now();
+        let report = tracker.cancel_and_drain(Duration::from_millis(60)).await;
+        assert_eq!(
+            report,
+            ScreenshotOcrShutdownReport {
+                cancelled: true,
+                drained: false,
+            }
+        );
+        assert!(
+            cancel.is_cancelled(),
+            "active token must still be cancelled"
+        );
+        assert!(
+            started.elapsed() < Duration::from_secs(1),
+            "drain must return promptly after its timeout budget"
+        );
+
+        drop(slot);
+        assert!(!tracker.is_in_flight());
+    }
+
+    #[tokio::test]
+    async fn new_requests_rejected_after_shutdown_begins_and_during_drain() {
+        let tracker = ScreenshotOcrTracker::new_isolated();
+
+        // 1. Explicit shutdown gate rejects immediately.
+        tracker.begin_shutdown();
+        assert!(
+            matches!(tracker.try_acquire(), AcquireOutcome::ShuttingDown),
+            "new requests must be refused once shutdown has begun"
+        );
+        tracker.end_shutdown();
+
+        // 2. While a drain is actively waiting on an in-flight run, any
+        //    concurrent acquire is also rejected as ShuttingDown.
+        let slot = match tracker.try_acquire() {
+            AcquireOutcome::Acquired(s) => s,
+            _ => panic!("acquire must succeed after shutdown cleared"),
+        };
+        let cancel = slot.cancel_token();
+        let saw_shutting_down = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let saw_flag = std::sync::Arc::clone(&saw_shutting_down);
+        let tracker_ref = &tracker;
+        let worker = async move {
+            cancel.cancelled().await;
+            let outcome = tracker_ref.try_acquire();
+            saw_flag.store(
+                matches!(outcome, AcquireOutcome::ShuttingDown),
+                std::sync::atomic::Ordering::SeqCst,
+            );
+            drop(slot);
+        };
+        let (_, report) = tokio::join!(worker, tracker.cancel_and_drain(Duration::from_secs(2)));
+        assert_eq!(
+            report,
+            ScreenshotOcrShutdownReport {
+                cancelled: true,
+                drained: true,
+            }
+        );
+        assert!(
+            saw_shutting_down.load(std::sync::atomic::Ordering::SeqCst),
+            "new acquires during an active shutdown drain must see ShuttingDown"
+        );
+    }
+
+    #[test]
+    fn global_tracker_respects_exit_committed_and_reopens_after_refusal() {
+        let _serial = medical_security::keychain::serial_test_lock();
+        struct ClearQuittingGuard;
+        impl Drop for ClearQuittingGuard {
+            fn drop(&mut self) {
+                crate::commands::restart::clear_quitting();
+            }
+        }
+        let _clear = ClearQuittingGuard;
+        crate::commands::restart::clear_quitting();
+
+        assert!(
+            matches!(global_tracker().try_acquire(), AcquireOutcome::Acquired(_)),
+            "idle global tracker acquires before shutdown"
+        );
+
+        crate::commands::restart::mark_quitting();
+        assert!(
+            matches!(global_tracker().try_acquire(), AcquireOutcome::ShuttingDown),
+            "global tracker must refuse new screenshot OCR once exit_committed() is true"
+        );
+
+        // If a quit is refused and QUITTING is cleared, screenshot OCR works again.
+        crate::commands::restart::clear_quitting();
+        assert!(
+            matches!(global_tracker().try_acquire(), AcquireOutcome::Acquired(_)),
+            "global tracker must reopen after a refused quit clears QUITTING"
+        );
+    }
+
+    #[tokio::test]
+    async fn cancellation_aborts_in_flight_ocr_image_bytes_cancellable_and_drains() {
+        use std::sync::Arc;
+
+        struct StalledVisionProvider;
+
+        #[async_trait::async_trait]
+        impl medical_core::traits::ai_provider::AiProvider for StalledVisionProvider {
+            fn name(&self) -> &str {
+                "stalled-test-vision"
+            }
+
+            async fn available_models(&self) -> AppResult<Vec<medical_core::types::ModelInfo>> {
+                Ok(vec![])
+            }
+
+            async fn complete(
+                &self,
+                _request: medical_core::types::ai::CompletionRequest,
+            ) -> AppResult<medical_core::types::ai::CompletionResponse> {
+                std::future::pending().await
+            }
+
+            async fn complete_stream(
+                &self,
+                _request: medical_core::types::ai::CompletionRequest,
+            ) -> AppResult<
+                Box<
+                    dyn futures_util::Stream<Item = AppResult<medical_core::types::StreamChunk>>
+                        + Send
+                        + Unpin,
+                >,
+            > {
+                std::future::pending().await
+            }
+
+            async fn complete_with_tools(
+                &self,
+                _request: medical_core::types::ai::CompletionRequest,
+                _tools: Vec<medical_core::types::ToolDef>,
+            ) -> AppResult<medical_core::types::ToolCompletionResponse> {
+                std::future::pending().await
+            }
+        }
+
+        let tracker = ScreenshotOcrTracker::new_isolated();
+        let slot = match tracker.try_acquire() {
+            AcquireOutcome::Acquired(s) => s,
+            _ => panic!("acquire must succeed"),
+        };
+        let cancel = slot.cancel_token();
+        let provider: Arc<dyn medical_core::traits::ai_provider::AiProvider> =
+            Arc::new(StalledVisionProvider);
+        let tiny_png = [0x89, b'P', b'N', b'G', 0x0d, 0x0a, 0x1a, 0x0a];
+
+        let ocr_task = async move {
+            let res = medical_processing::ocr::ocr_image_bytes_cancellable(
+                &tiny_png,
+                "png",
+                "vision-test",
+                &provider,
+                Some(&cancel),
+            )
+            .await;
+            drop(slot);
+            res
+        };
+
+        let (ocr_res, report) =
+            tokio::join!(ocr_task, tracker.cancel_and_drain(Duration::from_secs(2)));
+        assert!(
+            matches!(ocr_res, Err(medical_processing::ocr::OcrError::Cancelled)),
+            "in-flight vision OCR must abort with OcrError::Cancelled, got: {ocr_res:?}"
+        );
+        assert_eq!(
+            report,
+            ScreenshotOcrShutdownReport {
+                cancelled: true,
+                drained: true,
+            }
+        );
+        assert!(!tracker.is_in_flight());
     }
 
     /// Real-sample harness: run the cleaner on a pasted raw/failed OCR

@@ -720,10 +720,11 @@ pub(crate) async fn settle_recoverable(state: &AppState) -> Result<(), QuitRefus
     }
 
     // Step 3b — CANCEL pipelines, standalone generations, chat streams,
-    // active OCR batches, model downloads, and the standalone letter writer
-    // BEFORE `stop_sharing_inner` (accept-and-recover: boot sweeps pick up
-    // any partial artifacts on next launch, and cancelling model downloads
-    // prevents long transfers from starving shutdown).
+    // active OCR batches, screenshot OCR (and drain its subprocess / temp
+    // PNG / overlay / pill cleanup), model downloads, and the standalone
+    // letter writer BEFORE `stop_sharing_inner` (accept-and-recover: boot
+    // sweeps pick up any partial artifacts on next launch, and cancelling
+    // model downloads prevents long transfers from starving shutdown).
     let pipelines = cancel_inflight_pipelines(state);
     let generations = cancel_inflight_generations(state);
     let chat = cancel_active_chat_stream(state);
@@ -737,10 +738,15 @@ pub(crate) async fn settle_recoverable(state: &AppState) -> Result<(), QuitRefus
             );
             false
         });
+    let screenshot_ocr = super::screenshot_ocr::cancel_and_drain_for_shutdown(
+        super::screenshot_ocr::SCREENSHOT_OCR_SHUTDOWN_DRAIN_TIMEOUT,
+    )
+    .await;
     if pipelines > 0
         || generations > 0
         || chat
         || ocr_batches > 0
+        || screenshot_ocr.cancelled
         || model_downloads > 0
         || letter_writer
     {
@@ -749,9 +755,18 @@ pub(crate) async fn settle_recoverable(state: &AppState) -> Result<(), QuitRefus
             generations_cancelled = generations,
             chat_cancelled = chat,
             ocr_batches_cancelled = ocr_batches,
+            screenshot_ocr_cancelled = screenshot_ocr.cancelled,
+            screenshot_ocr_drained = screenshot_ocr.drained,
             model_downloads_cancelled = model_downloads,
             letter_writer_cancelled = letter_writer,
             "cancelled in-flight work before quit"
+        );
+    }
+    if screenshot_ocr.cancelled && !screenshot_ocr.drained {
+        tracing::warn!(
+            timeout_ms =
+                super::screenshot_ocr::SCREENSHOT_OCR_SHUTDOWN_DRAIN_TIMEOUT.as_millis() as u64,
+            "screenshot OCR cleanup drain timed out during quit — continuing"
         );
     }
 
@@ -1154,6 +1169,67 @@ mod tests {
             "settle_recoverable must cancel active letter writer runs before stopping sharing"
         );
         drop(model_slot);
+    }
+
+    #[test]
+    fn settle_cancels_and_drains_active_screenshot_ocr_and_shreds_temp_file() {
+        use std::sync::Arc;
+        use std::sync::atomic::{AtomicBool, Ordering};
+
+        let _serial = medical_security::keychain::serial_test_lock();
+        struct ClearQuittingGuard;
+        impl Drop for ClearQuittingGuard {
+            fn drop(&mut self) {
+                restart::clear_quitting();
+            }
+        }
+        let _clear = ClearQuittingGuard;
+        restart::clear_quitting();
+
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .expect("tokio runtime");
+        rt.block_on(async {
+            let state = quit_test_state().await;
+            let slot = match super::super::screenshot_ocr::try_acquire_global_test_slot() {
+                super::super::screenshot_ocr::AcquireOutcome::Acquired(s) => s,
+                _ => panic!("screenshot OCR global slot must be idle"),
+            };
+            let token = slot.cancel_token();
+            let tmp = tempfile::tempdir().unwrap();
+            let temp_png = tmp.path().join("capture-quit.png");
+            std::fs::write(&temp_png, b"synthetic-screenshot-phi").unwrap();
+            let temp_png_task = temp_png.clone();
+            let cleaned_up = Arc::new(AtomicBool::new(false));
+            let cleaned_up_task = Arc::clone(&cleaned_up);
+
+            let worker = tokio::spawn(async move {
+                token.cancelled().await;
+                tokio::time::sleep(Duration::from_millis(20)).await;
+                let _ = medical_security::file_crypto::shred_and_unlink(&temp_png_task);
+                cleaned_up_task.store(true, Ordering::SeqCst);
+                drop(slot);
+            });
+
+            settle_for_quit(&state)
+                .await
+                .expect("settle_for_quit must cancel and drain active screenshot OCR");
+            worker.await.expect("screenshot OCR worker must finish");
+
+            assert!(
+                cleaned_up.load(Ordering::SeqCst),
+                "quit settle must wait for screenshot OCR cleanup before returning"
+            );
+            assert!(
+                !temp_png.exists(),
+                "screenshot temp PNG must be shredded and unlinked before quit proceeds"
+            );
+            assert!(
+                !super::super::screenshot_ocr::is_global_in_flight(),
+                "screenshot OCR in-flight slot must be released after quit settle"
+            );
+        });
     }
 
     #[tokio::test]

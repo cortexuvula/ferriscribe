@@ -17,6 +17,8 @@
 
 use std::path::Path;
 
+use tokio_util::sync::CancellationToken;
+
 /// A rectangle in physical screen coordinates (pixels).
 ///
 /// Compiled on every platform (and exercised by unit tests everywhere) but
@@ -140,32 +142,49 @@ pub fn is_png(bytes: &[u8]) -> bool {
 /// Blocks (asynchronously) until the user finishes or cancels the selection.
 /// `data_dir` is the app data dir — used only by the macOS arm for its
 /// private capture dir.
+#[allow(dead_code)]
 pub async fn capture_region_png(
     app: &tauri::AppHandle,
     data_dir: &Path,
 ) -> Result<Vec<u8>, RegionCaptureError> {
+    capture_region_png_cancellable(app, data_dir, None).await
+}
+
+/// Cancellable variant of [`capture_region_png`]. When `cancel` fires (e.g.
+/// during coordinated app shutdown), any active capture subprocess is killed
+/// and reaped, any macOS private temp PNG is shredded and unlinked, and any
+/// X11/Windows fullscreen overlay window is destroyed before returning
+/// [`RegionCaptureError::Cancelled`].
+pub async fn capture_region_png_cancellable(
+    app: &tauri::AppHandle,
+    data_dir: &Path,
+    cancel: Option<&CancellationToken>,
+) -> Result<Vec<u8>, RegionCaptureError> {
+    if cancel.is_some_and(CancellationToken::is_cancelled) {
+        return Err(RegionCaptureError::Cancelled);
+    }
     // data_dir is only used by the macOS arm (private capture dir), app only
     // by the X11/Windows overlay arm — silence whichever is unused.
     let _ = (app, data_dir);
     #[cfg(target_os = "macos")]
     {
-        capture_macos(data_dir).await
+        capture_macos(data_dir, cancel).await
     }
     #[cfg(target_os = "linux")]
     {
         if is_wayland() {
-            capture_linux_wayland().await
+            capture_linux_wayland(cancel).await
         } else {
-            capture_overlay_x11_windows(app).await
+            capture_overlay_x11_windows(app, cancel).await
         }
     }
     #[cfg(target_os = "windows")]
     {
-        capture_overlay_x11_windows(app).await
+        capture_overlay_x11_windows(app, cancel).await
     }
     #[cfg(not(any(target_os = "macos", target_os = "linux", target_os = "windows")))]
     {
-        let _ = (app, data_dir);
+        let _ = (app, data_dir, cancel);
         Err(RegionCaptureError::Failed(
             "Screen capture is not supported on this platform".into(),
         ))
@@ -184,6 +203,38 @@ fn is_wayland() -> bool {
 // macOS: screencapture
 // ---------------------------------------------------------------------------
 
+/// RAII fallback guard for the macOS private capture file.
+///
+/// Normal and cooperatively-cancelled paths explicitly kill+reap `screencapture`,
+/// shred+unlink the file on the blocking pool, and call [`Self::disarm`]. If
+/// the capture future is dropped unexpectedly or unwinds from a panic, `Drop`
+/// performs a best-effort synchronous shred+unlink (declared BEFORE `child` so
+/// Rust drops `child` first via `kill_on_drop(true)`, then shreds the file).
+#[cfg(any(target_os = "macos", test))]
+struct CaptureTempFileGuard {
+    path: Option<std::path::PathBuf>,
+}
+
+#[cfg(any(target_os = "macos", test))]
+impl CaptureTempFileGuard {
+    fn new(path: std::path::PathBuf) -> Self {
+        Self { path: Some(path) }
+    }
+
+    fn disarm(&mut self) {
+        self.path = None;
+    }
+}
+
+#[cfg(any(target_os = "macos", test))]
+impl Drop for CaptureTempFileGuard {
+    fn drop(&mut self) {
+        if let Some(path) = self.path.take() {
+            let _ = medical_security::file_crypto::shred_and_unlink(&path);
+        }
+    }
+}
+
 /// Run the system interactive region picker and return the PNG bytes.
 ///
 /// `screencapture` is the ONE capture tool in the matrix with no stdout
@@ -192,7 +243,14 @@ fn is_wayland() -> bool {
 /// dir, file pre-created 0600, read immediately, then shredded and unlinked
 /// before this function returns (i.e. before OCR runs).
 #[cfg(target_os = "macos")]
-async fn capture_macos(data_dir: &Path) -> Result<Vec<u8>, RegionCaptureError> {
+async fn capture_macos(
+    data_dir: &Path,
+    cancel: Option<&CancellationToken>,
+) -> Result<Vec<u8>, RegionCaptureError> {
+    if cancel.is_some_and(CancellationToken::is_cancelled) {
+        return Err(RegionCaptureError::Cancelled);
+    }
+
     let dir = private_capture_dir(data_dir)?;
     // Random name; never logged. screencapture truncates and rewrites the
     // pre-created 0600 file (same inode, mode preserved).
@@ -210,12 +268,21 @@ async fn capture_macos(data_dir: &Path) -> Result<Vec<u8>, RegionCaptureError> {
         .open(&path)
         .map_err(|e| RegionCaptureError::Failed(format!("prepare capture file: {e}")))?;
     file.write_all(&[]).ok();
+    drop(file);
 
-    // Both failure modes below return BEFORE the read+shred task further
-    // down — spawn `Child` explicitly with `.kill_on_drop(true)` and await
-    // `child.kill().await` BEFORE shredding the pre-created file on timeout,
-    // so a timed-out `screencapture` can never remain interactive and write
-    // plaintext PHI PNG bytes back to `&path` after shred.
+    // Declared BEFORE `child` so if the future is dropped/panics, Rust drops
+    // `child` first (`kill_on_drop`), then shreds and unlinks `path`.
+    let mut temp_file_guard = CaptureTempFileGuard::new(path.clone());
+
+    if cancel.is_some_and(CancellationToken::is_cancelled) {
+        shred_capture_file(&path).await;
+        temp_file_guard.disarm();
+        return Err(RegionCaptureError::Cancelled);
+    }
+
+    // All failure/cancellation modes below kill+reap the child BEFORE
+    // shredding the pre-created file, so `screencapture` can never remain
+    // interactive and write plaintext PHI PNG bytes back to `&path` after shred.
     let mut child = match tokio::process::Command::new("screencapture")
         .arg("-i")
         .arg("-x")
@@ -229,12 +296,23 @@ async fn capture_macos(data_dir: &Path) -> Result<Vec<u8>, RegionCaptureError> {
         Ok(child) => child,
         Err(e) => {
             shred_capture_file(&path).await;
+            temp_file_guard.disarm();
             return Err(RegionCaptureError::Failed(format!(
                 "run screencapture: {e}"
             )));
         }
     };
-    let status = wait_for_capture_child(&mut child, CAPTURE_DEADLINE, &path).await?;
+    let status =
+        match wait_for_capture_child_cancellable(&mut child, CAPTURE_DEADLINE, &path, cancel).await
+        {
+            Ok(status) => status,
+            Err(err) => {
+                // `wait_for_capture_child_cancellable` already killed+reaped
+                // the child and shredded `path`.
+                temp_file_guard.disarm();
+                return Err(err);
+            }
+        };
 
     // Read + destroy the file before OCR regardless of outcome below. Esc
     // (cancel) exits non-zero and usually leaves an empty/absent file.
@@ -251,6 +329,11 @@ async fn capture_macos(data_dir: &Path) -> Result<Vec<u8>, RegionCaptureError> {
     })
     .await
     .map_err(|e| RegionCaptureError::Failed(format!("capture read task failed: {e}")))?;
+    temp_file_guard.disarm();
+
+    if cancel.is_some_and(CancellationToken::is_cancelled) {
+        return Err(RegionCaptureError::Cancelled);
+    }
 
     if !status.success() || !is_png(&bytes) {
         // Cancel (Esc) or an unusable/empty capture — expected, not an error.
@@ -265,16 +348,39 @@ async fn capture_macos(data_dir: &Path) -> Result<Vec<u8>, RegionCaptureError> {
     Ok(bytes)
 }
 
-/// Wait for the spawned `screencapture` child up to `deadline`. On timeout or
-/// wait failure, kill AND reap the child BEFORE shredding `path` so the child
-/// cannot subsequently write plaintext PHI PNG bytes back to disk.
+/// Wait for the spawned `screencapture` child up to `deadline` (or until
+/// `cancel` fires). On cancellation, timeout, or wait failure, kill AND reap
+/// the child BEFORE shredding `path` so the child cannot subsequently write
+/// plaintext PHI PNG bytes back to disk.
 #[cfg(target_os = "macos")]
-async fn wait_for_capture_child(
+async fn wait_for_capture_child_cancellable(
     child: &mut tokio::process::Child,
     deadline: std::time::Duration,
     path: &Path,
+    cancel: Option<&CancellationToken>,
 ) -> Result<std::process::ExitStatus, RegionCaptureError> {
-    match tokio::time::timeout(deadline, child.wait()).await {
+    if cancel.is_some_and(CancellationToken::is_cancelled) {
+        let _ = child.kill().await;
+        let _ = child.wait().await;
+        shred_capture_file(path).await;
+        return Err(RegionCaptureError::Cancelled);
+    }
+    let wait_fut = tokio::time::timeout(deadline, child.wait());
+    let outcome = match cancel {
+        Some(token) => tokio::select! {
+            biased;
+            _ = token.cancelled() => {
+                // Tokio's `Child::kill()` sends SIGKILL and awaits process exit/reap.
+                let _ = child.kill().await;
+                let _ = child.wait().await;
+                shred_capture_file(path).await;
+                return Err(RegionCaptureError::Cancelled);
+            }
+            res = wait_fut => res,
+        },
+        None => wait_fut.await,
+    };
+    match outcome {
         Err(_) => {
             // Tokio's `Child::kill()` sends SIGKILL and awaits process exit/reap.
             let _ = child.kill().await;
@@ -292,6 +398,15 @@ async fn wait_for_capture_child(
         }
         Ok(Ok(status)) => Ok(status),
     }
+}
+
+#[cfg(all(target_os = "macos", test))]
+async fn wait_for_capture_child(
+    child: &mut tokio::process::Child,
+    deadline: std::time::Duration,
+    path: &Path,
+) -> Result<std::process::ExitStatus, RegionCaptureError> {
+    wait_for_capture_child_cancellable(child, deadline, path, None).await
 }
 
 /// Best-effort shred of the pre-created capture file on the error paths
@@ -325,11 +440,16 @@ fn private_capture_dir(data_dir: &Path) -> Result<std::path::PathBuf, RegionCapt
 // ---------------------------------------------------------------------------
 
 #[cfg(target_os = "linux")]
-async fn capture_linux_wayland() -> Result<Vec<u8>, RegionCaptureError> {
+async fn capture_linux_wayland(
+    cancel: Option<&CancellationToken>,
+) -> Result<Vec<u8>, RegionCaptureError> {
+    if cancel.is_some_and(CancellationToken::is_cancelled) {
+        return Err(RegionCaptureError::Cancelled);
+    }
     // Region selection: slurp prints "x,y WxH"; Esc exits non-zero.
     // `kill_on_drop(true)` ensures a timeout or cancellation kills `slurp`
     // immediately so it cannot keep holding the Wayland pointer grab.
-    let slurp = tokio::time::timeout(
+    let slurp_fut = tokio::time::timeout(
         CAPTURE_DEADLINE,
         tokio::process::Command::new("slurp")
             .stdin(std::process::Stdio::null())
@@ -337,14 +457,25 @@ async fn capture_linux_wayland() -> Result<Vec<u8>, RegionCaptureError> {
             .stderr(std::process::Stdio::null())
             .kill_on_drop(true)
             .output(),
-    )
-    .await
+    );
+    let slurp = match cancel {
+        Some(token) => tokio::select! {
+            biased;
+            _ = token.cancelled() => return Err(RegionCaptureError::Cancelled),
+            res = slurp_fut => res,
+        },
+        None => slurp_fut.await,
+    }
     .map_err(|_| RegionCaptureError::Failed("slurp timed out".into()))?
     .map_err(|e| {
         RegionCaptureError::Failed(format!(
             "slurp not available ({e}). Install slurp and grim for region OCR — Omarchy ships both."
         ))
     })?;
+
+    if cancel.is_some_and(CancellationToken::is_cancelled) {
+        return Err(RegionCaptureError::Cancelled);
+    }
 
     let geometry = String::from_utf8_lossy(&slurp.stdout).trim().to_string();
     let rect = if !slurp.status.success() {
@@ -359,7 +490,7 @@ async fn capture_linux_wayland() -> Result<Vec<u8>, RegionCaptureError> {
 
     // Capture that region as PNG on stdout — pixels never touch disk.
     // `kill_on_drop(true)` avoids orphaning `grim` on timeout/cancellation.
-    let grim = tokio::time::timeout(
+    let grim_fut = tokio::time::timeout(
         std::time::Duration::from_secs(30),
         tokio::process::Command::new("grim")
             .arg("-g")
@@ -373,14 +504,25 @@ async fn capture_linux_wayland() -> Result<Vec<u8>, RegionCaptureError> {
             .stderr(std::process::Stdio::null())
             .kill_on_drop(true)
             .output(),
-    )
-    .await
+    );
+    let grim = match cancel {
+        Some(token) => tokio::select! {
+            biased;
+            _ = token.cancelled() => return Err(RegionCaptureError::Cancelled),
+            res = grim_fut => res,
+        },
+        None => grim_fut.await,
+    }
     .map_err(|_| RegionCaptureError::Failed("grim timed out".into()))?
     .map_err(|e| {
         RegionCaptureError::Failed(format!(
             "grim not available ({e}). Install slurp and grim for region OCR — Omarchy ships both."
         ))
     })?;
+
+    if cancel.is_some_and(CancellationToken::is_cancelled) {
+        return Err(RegionCaptureError::Cancelled);
+    }
 
     if !grim.status.success() {
         return Err(RegionCaptureError::Failed(format!(
@@ -435,6 +577,14 @@ impl OverlaySelection {
     fn install(&self, tx: tokio::sync::oneshot::Sender<Option<OverlayCssRect>>) {
         if let Ok(mut guard) = self.sender.lock() {
             *guard = Some(tx);
+        }
+    }
+
+    /// Clear any pending selection sender when capture cancels or aborts.
+    #[cfg_attr(target_os = "macos", allow(dead_code))]
+    fn clear(&self) {
+        if let Ok(mut guard) = self.sender.lock() {
+            *guard = None;
         }
     }
 }
@@ -502,20 +652,36 @@ fn destroy_overlay_window(window: tauri::WebviewWindow) {
 #[cfg(not(target_os = "macos"))]
 async fn capture_overlay_x11_windows(
     app: &tauri::AppHandle,
+    cancel: Option<&CancellationToken>,
 ) -> Result<Vec<u8>, RegionCaptureError> {
     use tauri::Manager;
 
-    let selection = app.state::<OverlaySelection>();
-    let (tx, rx) = tokio::sync::oneshot::channel::<Option<OverlayCssRect>>();
-    selection.install(tx);
+    if cancel.is_some_and(CancellationToken::is_cancelled) {
+        return Err(RegionCaptureError::Cancelled);
+    }
 
     // Compute the union of all monitors off the async runtime so blocking
     // `xcap::Monitor::all()` calls never stall Tokio workers (physical px;
     // x/y may be negative for monitors left of/above the primary).
-    let union = tokio::task::spawn_blocking(monitor_union)
-        .await
-        .map_err(|e| RegionCaptureError::Failed(format!("monitor enumeration task failed: {e}")))?
-        .map_err(RegionCaptureError::Failed)?;
+    let union_fut = tokio::task::spawn_blocking(monitor_union);
+    let union = match cancel {
+        Some(token) => tokio::select! {
+            biased;
+            _ = token.cancelled() => return Err(RegionCaptureError::Cancelled),
+            res = union_fut => res,
+        },
+        None => union_fut.await,
+    }
+    .map_err(|e| RegionCaptureError::Failed(format!("monitor enumeration task failed: {e}")))?
+    .map_err(RegionCaptureError::Failed)?;
+
+    if cancel.is_some_and(CancellationToken::is_cancelled) {
+        return Err(RegionCaptureError::Cancelled);
+    }
+
+    let selection = app.state::<OverlaySelection>();
+    let (tx, rx) = tokio::sync::oneshot::channel::<Option<OverlayCssRect>>();
+    selection.install(tx);
 
     // Destroy any stale overlay window left by an earlier abnormal teardown
     // so `.build()` never fails with a duplicate-label error.
@@ -523,7 +689,7 @@ async fn capture_overlay_x11_windows(
         let _ = stale.destroy();
     }
 
-    let window = tauri::WebviewWindowBuilder::new(
+    let window = match tauri::WebviewWindowBuilder::new(
         app,
         OVERLAY_WINDOW_LABEL,
         tauri::WebviewUrl::App(format!("index.html#{OVERLAY_URL_FRAGMENT}").into()),
@@ -540,7 +706,15 @@ async fn capture_overlay_x11_windows(
     // only once it's been placed over the monitor union below.
     .visible(false)
     .build()
-    .map_err(|e| RegionCaptureError::Failed(format!("open selection overlay: {e}")))?;
+    {
+        Ok(window) => window,
+        Err(e) => {
+            selection.clear();
+            return Err(RegionCaptureError::Failed(format!(
+                "open selection overlay: {e}"
+            )));
+        }
+    };
 
     // Guard the overlay window immediately after creation so every early
     // return, timeout, error, or future drop destroys it cleanly.
@@ -567,23 +741,43 @@ async fn capture_overlay_x11_windows(
         });
     }
 
-    let css_rect = tokio::time::timeout(OVERLAY_SELECT_TIMEOUT, rx).await;
-    let css_rect = match css_rect {
-        Ok(Ok(rect)) => rect,
-        Ok(Err(_)) => None, // submitter dropped without sending
-        Err(_) => None,     // timed out
+    let select_fut = tokio::time::timeout(OVERLAY_SELECT_TIMEOUT, rx);
+    let css_rect = match cancel {
+        Some(token) => tokio::select! {
+            biased;
+            _ = token.cancelled() => None,
+            res = select_fut => match res {
+                Ok(Ok(rect)) => rect,
+                Ok(Err(_)) | Err(_) => None,
+            },
+        },
+        None => match select_fut.await {
+            Ok(Ok(rect)) => rect,
+            Ok(Err(_)) | Err(_) => None,
+        },
     };
+    selection.clear();
 
     // Tear the overlay down (or at least hide it) before grabbing pixels so
     // the selection UI is not in the shot.
     let _ = window_guard.get().hide();
-    if css_rect.is_none() {
+    if css_rect.is_none() || cancel.is_some_and(CancellationToken::is_cancelled) {
         window_guard.destroy_now();
         return Err(RegionCaptureError::Cancelled);
     }
     let css_rect = css_rect.expect("checked is_none above");
 
-    tokio::time::sleep(OVERLAY_HIDE_GRACE).await;
+    match cancel {
+        Some(token) => tokio::select! {
+            biased;
+            _ = token.cancelled() => {
+                window_guard.destroy_now();
+                return Err(RegionCaptureError::Cancelled);
+            }
+            _ = tokio::time::sleep(OVERLAY_HIDE_GRACE) => {}
+        },
+        None => tokio::time::sleep(OVERLAY_HIDE_GRACE).await,
+    }
 
     // Map CSS px (window-relative) → physical screen px. `scale_factor` and
     // `inner_position` are fallible window queries; on failure `window_guard`
@@ -604,11 +798,24 @@ async fn capture_overlay_x11_windows(
         height: (css_rect.height * scale).round().max(1.0) as u32,
     };
 
-    let png = tokio::task::spawn_blocking(move || capture_screen_region_png(phys_rect))
-        .await
-        .map_err(|e| RegionCaptureError::Failed(format!("capture task failed: {e}")))
-        .and_then(|inner| inner);
+    let capture_fut = tokio::task::spawn_blocking(move || capture_screen_region_png(phys_rect));
+    let png = match cancel {
+        Some(token) => tokio::select! {
+            biased;
+            _ = token.cancelled() => {
+                window_guard.destroy_now();
+                return Err(RegionCaptureError::Cancelled);
+            }
+            res = capture_fut => res,
+        },
+        None => capture_fut.await,
+    }
+    .map_err(|e| RegionCaptureError::Failed(format!("capture task failed: {e}")))
+    .and_then(|inner| inner);
     window_guard.destroy_now();
+    if cancel.is_some_and(CancellationToken::is_cancelled) {
+        return Err(RegionCaptureError::Cancelled);
+    }
     tracing::debug!(
         bytes = png.as_ref().map_or(0, |v| v.len()),
         "region captured (xcap)"
@@ -1041,6 +1248,80 @@ mod tests {
         assert!(
             !path.exists(),
             "killed capture child must not write plaintext PHI back after shred"
+        );
+    }
+
+    #[cfg(target_os = "macos")]
+    #[tokio::test]
+    async fn cancelled_capture_child_is_killed_and_shredded_before_returning() {
+        let tmp = tempfile::tempdir().unwrap();
+        let path = tmp.path().join("capture-cancel.png");
+        std::fs::write(&path, b"precreated-phi-placeholder").unwrap();
+
+        let mut child = tokio::process::Command::new("/bin/sh")
+            .arg("-c")
+            .arg("sleep 0.5; printf 'LATE_PHI' > \"$1\"")
+            .arg("--")
+            .arg(&path)
+            .stdin(std::process::Stdio::null())
+            .stdout(std::process::Stdio::null())
+            .stderr(std::process::Stdio::null())
+            .kill_on_drop(true)
+            .spawn()
+            .expect("spawn test child");
+
+        let token = CancellationToken::new();
+        let trigger = token.clone();
+        tokio::spawn(async move {
+            tokio::time::sleep(std::time::Duration::from_millis(40)).await;
+            trigger.cancel();
+        });
+
+        let err = wait_for_capture_child_cancellable(
+            &mut child,
+            std::time::Duration::from_secs(30),
+            &path,
+            Some(&token),
+        )
+        .await
+        .expect_err("must cancel");
+        assert_eq!(err, RegionCaptureError::Cancelled);
+        assert!(
+            !path.exists(),
+            "temp PNG must be shredded and unlinked before cancelled wait returns"
+        );
+
+        // Ensure the killed+reaped child never writes late PHI bytes back.
+        tokio::time::sleep(std::time::Duration::from_millis(550)).await;
+        assert!(
+            !path.exists(),
+            "killed capture child must not recreate temp PNG after cancellation"
+        );
+    }
+
+    #[test]
+    fn capture_temp_file_guard_shreds_on_drop_and_respects_disarm() {
+        let tmp = tempfile::tempdir().unwrap();
+
+        let dropped_path = tmp.path().join("capture-drop.png");
+        std::fs::write(&dropped_path, b"sensitive-pixels").unwrap();
+        {
+            let _guard = CaptureTempFileGuard::new(dropped_path.clone());
+        }
+        assert!(
+            !dropped_path.exists(),
+            "dropping armed guard must shred and unlink temp capture PNG"
+        );
+
+        let disarmed_path = tmp.path().join("capture-disarmed.png");
+        std::fs::write(&disarmed_path, b"kept").unwrap();
+        {
+            let mut guard = CaptureTempFileGuard::new(disarmed_path.clone());
+            guard.disarm();
+        }
+        assert!(
+            disarmed_path.exists(),
+            "disarmed guard must not touch file on drop"
         );
     }
 
