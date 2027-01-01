@@ -1095,12 +1095,12 @@ async fn stop_capture_stream_keep_wav(
 /// Must be called while the caller's [`InFlightGuard`] is still alive so
 /// session clear/restart cannot race the transition. If `cancel_requested` was
 /// armed while processing, the slot no longer matches, or the session vanished,
-/// shreds the WAV immediately instead of restoring.
+/// shreds the WAV immediately instead of restoring and returns `false`.
 async fn restore_stopped_capture_for_retry(
     state: &AppState,
     stopped: StoppedTranslationCapture,
     wav_guard: PendingUtteranceWavGuard,
-) {
+) -> bool {
     let mut translation = state.translation.lock().await;
     let can_retain = translation.session.is_some()
         && matches!(
@@ -1114,9 +1114,11 @@ async fn restore_stopped_capture_for_retry(
     if can_retain {
         let _retained_wav = wav_guard.disarm_for_retry();
         translation.capture = TranslationCaptureSlot::StoppedPendingRetry(stopped);
+        true
     } else {
         drop(translation);
         wav_guard.shred_and_release().await;
+        false
     }
 }
 
@@ -2082,8 +2084,8 @@ pub(crate) async fn translation_capture_stop_inner(
     let validated_ai = match validate_translation_ai_ready(state).await {
         Ok(v) => v,
         Err(e) if is_retryable_ai_readiness_error(&e) => {
-            restore_stopped_capture_for_retry(state, stopped, wav_guard).await;
-            return Err(e);
+            let retained = restore_stopped_capture_for_retry(state, stopped, wav_guard).await;
+            return Err(if retained { e } else { AppError::Cancelled });
         }
         Err(e) => {
             wav_guard.shred_and_release().await;
@@ -2147,8 +2149,8 @@ pub(crate) async fn translation_capture_stop_inner(
             return Ok(CaptureStopResult::note(&note));
         }
         Err(e) if matches!(e, AppError::EndpointOffline { .. }) => {
-            restore_stopped_capture_for_retry(state, stopped, wav_guard).await;
-            return Err(e);
+            let retained = restore_stopped_capture_for_retry(state, stopped, wav_guard).await;
+            return Err(if retained { e } else { AppError::Cancelled });
         }
         Err(e) => {
             wav_guard.shred_and_release().await;
@@ -2189,9 +2191,9 @@ pub(crate) async fn translation_capture_stop_inner(
             progress.finish("complete");
             Ok(CaptureStopResult::with_entry(entry))
         }
-        Err(e) if matches!(e, AppError::EndpointOffline { .. }) => {
-            restore_stopped_capture_for_retry(state, stopped, wav_guard).await;
-            Err(e)
+        Err(e) if is_retryable_ai_readiness_error(&e) => {
+            let retained = restore_stopped_capture_for_retry(state, stopped, wav_guard).await;
+            Err(if retained { e } else { AppError::Cancelled })
         }
         Err(e) => {
             wav_guard.shred_and_release().await;
@@ -3611,6 +3613,7 @@ mod tests {
     #[derive(Clone)]
     enum ToggleAiMode {
         Offline,
+        AiProviderError,
         NonRetryableError,
         Online(String),
     }
@@ -3649,6 +3652,9 @@ mod tests {
                     reason: medical_core::error::OfflineReason::ConnectionRefused,
                     provider_name: "Ollama".into(),
                 }),
+                ToggleAiMode::AiProviderError => Err(AppError::ai_provider(
+                    "Ollama returned HTTP 404: model 'missing:latest' not found",
+                )),
                 ToggleAiMode::NonRetryableError => Err(AppError::translation(
                     "Translation was truncated at the output token limit",
                 )),
@@ -4444,11 +4450,185 @@ mod tests {
             no_speech_signal: false,
             stream_error: None,
         };
-        restore_stopped_capture_for_retry(&state, stopped, wav_guard).await;
+        let retained = restore_stopped_capture_for_retry(&state, stopped, wav_guard).await;
+        assert!(
+            !retained,
+            "restore_stopped_capture_for_retry must return false when cancel_requested is set"
+        );
 
         assert!(
             !wav_path.exists(),
             "cancelled Processing utterance must be shredded instead of restored"
+        );
+        assert!(state.translation.lock().await.capture.is_idle());
+        assert!(state.active_translation_wav.lock().unwrap().is_none());
+    }
+
+    /// Verifier-4 regression (a): an `AppError::AiProvider` returned from
+    /// `translate_and_record_with_validated` (e.g. Ollama HTTP 404 model not
+    /// found) must retain `StoppedPendingRetry` so backend and frontend share
+    /// a 1-to-1 invariant and Retry succeeds once fixed.
+    #[tokio::test]
+    async fn llm_ai_provider_error_retains_stopped_pending_retry_for_retry() {
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let wav_path = tmp.path().join("utterance-llm-ai-error.wav");
+        write_test_wav(&wav_path, 16_000, 0.25);
+
+        let config = AppConfig {
+            ai_provider: "toggle-mock".into(),
+            ai_model: "missing:latest".into(),
+            ..Default::default()
+        };
+        let ai = ToggleAiProvider::new(ToggleAiMode::AiProviderError);
+        let (state, _) = build_test_state_with_provider(config, "", ai.clone()).await;
+        let stt = CountingSttProvider::new("Where does it hurt?");
+        *state.stt_providers.lock().await =
+            Some(Arc::clone(&stt) as Arc<dyn medical_core::traits::SttProvider + Send + Sync>);
+        translation_start_session_inner(&state, "es", "en")
+            .await
+            .expect("start session");
+        seed_active_capture(&state, &wav_path, Speaker::Provider, Duration::from_secs(2)).await;
+
+        let err = translation_capture_stop_inner(&state, None)
+            .await
+            .expect_err("LLM AiProvider error must fail");
+        assert!(
+            matches!(err, AppError::AiProvider { .. }),
+            "expected AppError::AiProvider, got {err:?}"
+        );
+        assert!(
+            wav_path.exists(),
+            "LLM AiProvider error must retain WAV for Retry"
+        );
+        assert!(
+            matches!(
+                state.translation.lock().await.capture,
+                TranslationCaptureSlot::StoppedPendingRetry(_)
+            ),
+            "LLM AiProvider error must transition slot to StoppedPendingRetry"
+        );
+        assert!(!*state.recording_active.lock().await);
+
+        // Fix the provider and retry -> succeeds using the retained WAV and shreds it.
+        ai.set_mode(ToggleAiMode::Online("¿Dónde le duele?".into()));
+        let res = translation_capture_stop_inner(&state, None)
+            .await
+            .expect("retry succeeds after fixing AI provider");
+        assert_eq!(res.entry.expect("entry").translated, "¿Dónde le duele?");
+        assert!(!wav_path.exists());
+        assert!(state.translation.lock().await.capture.is_idle());
+        assert!(state.active_translation_wav.lock().unwrap().is_none());
+    }
+
+    /// Verifier-4 regression (b): when `cancel_requested = true` is armed on
+    /// `Processing` while LLM translation is in flight and LLM then returns a
+    /// retryable error (`EndpointOffline`), `translation_capture_stop_inner`
+    /// must shred the WAV, reset to `Idle`, and return `Err(AppError::Cancelled)`
+    /// (NOT leak `EndpointOffline` over an already-shredded `Idle` slot).
+    #[tokio::test]
+    async fn cancelled_processing_with_retryable_error_returns_cancelled_and_shreds_wav() {
+        struct GatedOfflineProvider {
+            entered: Arc<tokio::sync::Notify>,
+            release: Arc<tokio::sync::Notify>,
+        }
+
+        #[async_trait::async_trait]
+        impl AiProvider for GatedOfflineProvider {
+            fn name(&self) -> &str {
+                "gated-offline"
+            }
+
+            async fn available_models(&self) -> CoreResult<Vec<medical_core::types::ModelInfo>> {
+                Ok(Vec::new())
+            }
+
+            async fn complete(
+                &self,
+                _request: medical_core::types::CompletionRequest,
+            ) -> CoreResult<medical_core::types::CompletionResponse> {
+                self.entered.notify_one();
+                self.release.notified().await;
+                Err(AppError::EndpointOffline {
+                    service: medical_core::error::ServiceKind::AiProvider,
+                    endpoint: "http://127.0.0.1:11434".into(),
+                    reason: medical_core::error::OfflineReason::ConnectionRefused,
+                    provider_name: "Ollama".into(),
+                })
+            }
+
+            async fn complete_stream(
+                &self,
+                _request: medical_core::types::CompletionRequest,
+            ) -> CoreResult<
+                Box<
+                    dyn futures_util::Stream<Item = CoreResult<medical_core::types::StreamChunk>>
+                        + Send
+                        + Unpin,
+                >,
+            > {
+                Err(AppError::ai_provider("not implemented".to_string()))
+            }
+
+            async fn complete_with_tools(
+                &self,
+                _request: medical_core::types::CompletionRequest,
+                _tools: Vec<medical_core::types::ToolDef>,
+            ) -> CoreResult<medical_core::types::ToolCompletionResponse> {
+                Err(AppError::ai_provider("not implemented".to_string()))
+            }
+        }
+
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let wav_path = tmp.path().join("utterance-cancel-mid-llm.wav");
+        write_test_wav(&wav_path, 16_000, 0.25);
+
+        let entered = Arc::new(tokio::sync::Notify::new());
+        let release = Arc::new(tokio::sync::Notify::new());
+        let ai = Arc::new(GatedOfflineProvider {
+            entered: Arc::clone(&entered),
+            release: Arc::clone(&release),
+        });
+        let config = AppConfig {
+            ai_provider: "gated-offline".into(),
+            ai_model: "qwen3:1.7b".into(),
+            ..Default::default()
+        };
+        let (state, _) = build_test_state_with_provider(config, "", ai).await;
+        let state = Arc::new(state);
+        let stt = CountingSttProvider::new("Hello");
+        *state.stt_providers.lock().await =
+            Some(stt as Arc<dyn medical_core::traits::SttProvider + Send + Sync>);
+        translation_start_session_inner(&state, "es", "en")
+            .await
+            .expect("start session");
+        seed_active_capture(&state, &wav_path, Speaker::Provider, Duration::from_secs(2)).await;
+
+        let stop_state = Arc::clone(&state);
+        let stop_task =
+            tokio::spawn(async move { translation_capture_stop_inner(&stop_state, None).await });
+
+        // Wait until LLM `complete()` is running inside `Processing`.
+        entered.notified().await;
+
+        // Arm cancellation during `Processing` (e.g. concurrent cancel or shutdown).
+        translation_capture_cancel_inner(&state)
+            .await
+            .expect("cancel during Processing returns Ok");
+        assert!(is_processing_cancelled(&state, &wav_path).await);
+
+        // Release LLM to return `EndpointOffline`.
+        release.notify_one();
+        let err = stop_task
+            .await
+            .expect("stop task join")
+            .expect_err("cancelled processing must return Err");
+        assert!(
+            matches!(err, AppError::Cancelled),
+            "cancelled Processing with retryable error must return AppError::Cancelled, got {err:?}"
+        );
+        assert!(
+            !wav_path.exists(),
+            "WAV must be shredded when Processing was cancelled"
         );
         assert!(state.translation.lock().await.capture.is_idle());
         assert!(state.active_translation_wav.lock().unwrap().is_none());
