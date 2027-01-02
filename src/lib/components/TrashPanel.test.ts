@@ -880,30 +880,43 @@ describe('TrashPanel — Purge Now', () => {
     mockPreviewTrashPurge.mockReturnValueOnce(gate.promise);
     render(TrashPanel);
 
+    const blurToBody = () => {
+      // Make document.body programmatically focusable so jsdom (including 30.1.3,
+      // where .blur() on a disabled button is a no-op) reliably moves activeElement
+      // off purgeBtn onto document.body, matching real WebKit/Chromium behavior.
+      document.body.tabIndex = -1;
+      document.body.focus();
+      expect(document.activeElement).toBe(document.body);
+      expect(document.activeElement).not.toBe(purgeBtn);
+    };
+
     const purgeBtn = screen.getByRole('button', { name: 'Purge Now' }) as HTMLButtonElement;
-    purgeBtn.focus();
-    await fireEvent.click(purgeBtn);
-    expect(purgeBtn.disabled).toBe(true);
-    // Simulate real WebKit/Chromium behavior: disabling the focused button blurs to body.
-    purgeBtn.blur();
-    document.body.focus();
-    expect(document.activeElement).toBe(document.body);
+    try {
+      purgeBtn.focus();
+      await fireEvent.click(purgeBtn);
+      expect(purgeBtn.disabled).toBe(true);
+      blurToBody();
 
-    gate.resolve({ candidates: purgeCandidates, protectedCount: 0 });
-    const cancelBtn = await screen.findByRole('button', { name: 'Cancel' });
-    await fireEvent.click(cancelBtn);
-    await waitFor(() => expect(document.activeElement).toBe(purgeBtn));
+      gate.resolve({ candidates: purgeCandidates, protectedCount: 0 });
+      const cancelBtn = await screen.findByRole('button', { name: 'Cancel' });
+      await fireEvent.click(cancelBtn);
+      await waitFor(() => expect(purgeBtn.disabled).toBe(false));
+      await waitFor(() => expect(document.activeElement).toBe(purgeBtn));
 
-    // Repeat and dismiss with Escape.
-    const gate2 = deferred<{ candidates: typeof purgeCandidates; protectedCount: number }>();
-    mockPreviewTrashPurge.mockReturnValueOnce(gate2.promise);
-    await fireEvent.click(purgeBtn);
-    purgeBtn.blur();
-    document.body.focus();
-    gate2.resolve({ candidates: purgeCandidates, protectedCount: 0 });
-    await screen.findByRole('button', { name: 'Cancel' });
-    await fireEvent.keyDown(window, { key: 'Escape' });
-    await waitFor(() => expect(document.activeElement).toBe(purgeBtn));
+      // Repeat and dismiss with Escape.
+      const gate2 = deferred<{ candidates: typeof purgeCandidates; protectedCount: number }>();
+      mockPreviewTrashPurge.mockReturnValueOnce(gate2.promise);
+      await fireEvent.click(purgeBtn);
+      expect(purgeBtn.disabled).toBe(true);
+      blurToBody();
+      gate2.resolve({ candidates: purgeCandidates, protectedCount: 0 });
+      await screen.findByRole('button', { name: 'Cancel' });
+      await fireEvent.keyDown(window, { key: 'Escape' });
+      await waitFor(() => expect(purgeBtn.disabled).toBe(false));
+      await waitFor(() => expect(document.activeElement).toBe(purgeBtn));
+    } finally {
+      document.body.removeAttribute('tabindex');
+    }
   });
 
   it('H4: focus restores to Purge Now on preview error, protected-only 0-candidate, and purge error; heading when emptied', async () => {
@@ -912,49 +925,62 @@ describe('TrashPanel — Purge Now', () => {
     render(TrashPanel);
     const purgeBtn = screen.getByRole('button', { name: 'Purge Now' }) as HTMLButtonElement;
 
-    // 1. Preview error -> restores to Purge Now
-    let rejectPreview!: (e: Error) => void;
-    mockPreviewTrashPurge.mockImplementationOnce(() => new Promise((_, rej) => { rejectPreview = rej; }));
-    purgeBtn.focus();
-    await fireEvent.click(purgeBtn);
-    purgeBtn.blur();
-    document.body.focus();
-    rejectPreview(new Error('preview failed'));
-    await waitFor(() => expect(document.activeElement).toBe(purgeBtn));
+    const blurToBody = () => {
+      document.body.tabIndex = -1;
+      document.body.focus();
+      expect(document.activeElement).toBe(document.body);
+      expect(document.activeElement).not.toBe(purgeBtn);
+    };
 
-    // 2. Protected-only 0-candidate -> restores to Purge Now
-    const protGate = deferred<{ candidates: typeof purgeCandidates; protectedCount: number }>();
-    mockPreviewTrashPurge.mockReturnValueOnce(protGate.promise);
-    await fireEvent.click(purgeBtn);
-    purgeBtn.blur();
-    document.body.focus();
-    protGate.resolve({ candidates: [], protectedCount: 2 });
-    await waitFor(() => expect(document.activeElement).toBe(purgeBtn));
+    try {
+      // 1. Preview error -> restores to Purge Now
+      let rejectPreview!: (e: Error) => void;
+      mockPreviewTrashPurge.mockImplementationOnce(() => new Promise((_, rej) => { rejectPreview = rej; }));
+      purgeBtn.focus();
+      await fireEvent.click(purgeBtn);
+      expect(purgeBtn.disabled).toBe(true);
+      blurToBody();
+      rejectPreview(new Error('preview failed'));
+      await waitFor(() => expect(purgeBtn.disabled).toBe(false));
+      await waitFor(() => expect(document.activeElement).toBe(purgeBtn));
 
-    // 3. Purge failure -> restores to Purge Now
-    mockPreviewTrashPurge.mockResolvedValueOnce({ candidates: purgeCandidates, protectedCount: 0 });
-    let rejectPurge!: (e: Error) => void;
-    mockPurgeTrashNow.mockImplementationOnce(() => new Promise((_, rej) => { rejectPurge = rej; }));
-    await fireEvent.click(purgeBtn);
-    await fireEvent.click(screen.getByRole('button', { name: 'Purge 2 recordings now' }));
-    purgeBtn.blur();
-    expect(document.activeElement).toBe(document.body);
-    rejectPurge(new Error('purge failed'));
-    await waitFor(() => expect(purgeBtn.disabled).toBe(false));
-    await waitFor(() => expect(document.activeElement).toBe(purgeBtn));
+      // 2. Protected-only 0-candidate -> restores to Purge Now
+      const protGate = deferred<{ candidates: typeof purgeCandidates; protectedCount: number }>();
+      mockPreviewTrashPurge.mockReturnValueOnce(protGate.promise);
+      await fireEvent.click(purgeBtn);
+      expect(purgeBtn.disabled).toBe(true);
+      blurToBody();
+      protGate.resolve({ candidates: [], protectedCount: 2 });
+      await waitFor(() => expect(purgeBtn.disabled).toBe(false));
+      await waitFor(() => expect(document.activeElement).toBe(purgeBtn));
 
-    // 4. Empty 0-candidate preview -> moves focus to Trash heading
-    mockPreviewTrashPurge.mockResolvedValueOnce({ candidates: [], protectedCount: 0 });
-    mockLoadTrashed.mockImplementationOnce(async () => {
-      fakeStore.trashedTotal = 0;
-      fakeStore.trashedList = [];
-      return { applied: true, total: 0 };
-    });
-    await fireEvent.click(purgeBtn);
-    await waitFor(() => {
-      expect((document.activeElement as HTMLElement)?.getAttribute('data-trash-heading')).toBe('');
-    });
-    errSpy.mockRestore();
+      // 3. Purge failure -> restores to Purge Now
+      mockPreviewTrashPurge.mockResolvedValueOnce({ candidates: purgeCandidates, protectedCount: 0 });
+      let rejectPurge!: (e: Error) => void;
+      mockPurgeTrashNow.mockImplementationOnce(() => new Promise((_, rej) => { rejectPurge = rej; }));
+      await fireEvent.click(purgeBtn);
+      await fireEvent.click(screen.getByRole('button', { name: 'Purge 2 recordings now' }));
+      expect(purgeBtn.disabled).toBe(true);
+      blurToBody();
+      rejectPurge(new Error('purge failed'));
+      await waitFor(() => expect(purgeBtn.disabled).toBe(false));
+      await waitFor(() => expect(document.activeElement).toBe(purgeBtn));
+
+      // 4. Empty 0-candidate preview -> moves focus to Trash heading
+      mockPreviewTrashPurge.mockResolvedValueOnce({ candidates: [], protectedCount: 0 });
+      mockLoadTrashed.mockImplementationOnce(async () => {
+        fakeStore.trashedTotal = 0;
+        fakeStore.trashedList = [];
+        return { applied: true, total: 0 };
+      });
+      await fireEvent.click(purgeBtn);
+      await waitFor(() => {
+        expect((document.activeElement as HTMLElement)?.getAttribute('data-trash-heading')).toBe('');
+      });
+    } finally {
+      document.body.removeAttribute('tabindex');
+      errSpy.mockRestore();
+    }
   });
 
   it('M4: announces pre-existing protected rows via remainingProtected (and preview fallback) when result.protected === 0', async () => {
@@ -1005,6 +1031,29 @@ describe('TrashPanel — Purge Now', () => {
       expect(screen.getByRole('status').textContent).toBe(
         '1 recording permanently deleted. 2 recordings still encrypting were kept — try again later. 2 recordings remain in Trash.',
       ),
+    );
+
+    // When remainingProtected is omitted AND post-purge refresh did not apply
+    // (remainingAfterRefresh: null), never fall back to stale trashedTotal.
+    cleanup();
+    fakeStore.trashedTotal = 3; // stale pre-purge count
+    mockPreviewTrashPurge.mockResolvedValueOnce({
+      candidates: [purgeCandidates[0]],
+      protectedCount: 2,
+    });
+    mockPurgeTrashNow.mockResolvedValueOnce({
+      purged: 1,
+      protected: 0,
+      changed: 0,
+      cleanupPending: false,
+      cleanupBlocked: false,
+      remainingAfterRefresh: null,
+    });
+    render(TrashPanel);
+    await fireEvent.click(screen.getByRole('button', { name: 'Purge Now' }));
+    await fireEvent.click(screen.getByRole('button', { name: 'Purge 1 recording now' }));
+    await waitFor(() =>
+      expect(screen.getByRole('status').textContent).toBe('1 recording permanently deleted.'),
     );
   });
 
@@ -1132,8 +1181,21 @@ describe('TrashPanel — Purge Now', () => {
     await fireEvent.click(screen.getByRole('button', { name: 'Purge 2 recordings now' }));
     await waitFor(() => expect(screen.getByRole('alert')).toBeTruthy());
 
-    await fireEvent.click(screen.getByRole('button', { name: 'Dismiss warning' }));
+    // Live-region attributes belong on the inner alert message, NOT the wrapper
+    // containing the Dismiss button, so screen readers never read "Dismiss" as alert text.
+    const alertEl = screen.getByRole('alert');
+    expect(alertEl.getAttribute('aria-live')).toBe('assertive');
+    expect(alertEl.getAttribute('aria-atomic')).toBe('true');
+    expect(alertEl.parentElement?.getAttribute('aria-live')).toBeNull();
+
+    const dismissBtn = screen.getByRole('button', { name: 'Dismiss warning' });
+    dismissBtn.focus();
+    await fireEvent.click(dismissBtn);
     expect(screen.queryByRole('alert')).toBeNull();
+    // Dismissing restores focus instead of leaving it on document.body.
+    await waitFor(() =>
+      expect(document.activeElement).toBe(screen.getByRole('button', { name: 'Purge Now' })),
+    );
     cleanup();
 
     // Empty state icon has aria-hidden="true" and match-line does not show when trashedTotal === 0.

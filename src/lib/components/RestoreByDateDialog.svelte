@@ -120,17 +120,18 @@
     errorMsg = null;
     try {
       const actual = await recordings.restoreTrashedOnDate(chosenDay);
-      if (!mounted) return;
       const noun = actual === 1 ? 'recording' : 'recordings';
       // Actual vs preview: a purge or concurrent restore may have changed
       // the candidate set between the two calls — report both honestly.
+      // Announce even if the parent's `$effect` already auto-closed this
+      // dialog after restoring the last item in Trash (`trashedTotal === 0`).
       const missing = previewCount - actual;
       onAnnounce(
         missing > 0
           ? `${actual} ${noun} restored to Active. ${missing} ${missing === 1 ? 'was' : 'were'} no longer in Trash.`
           : `${actual} ${noun} restored to Active.`,
       );
-      onClose();
+      if (mounted) onClose();
     } catch (err) {
       console.error('Failed to restore recordings by date:', sanitizedErr(err));
       if (!mounted) return;

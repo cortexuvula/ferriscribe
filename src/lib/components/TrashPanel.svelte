@@ -68,6 +68,11 @@
     statusSeverity = 'polite';
   }
 
+  function dismissStatus() {
+    clearStatus();
+    restoreFocusAfterPurge(recordings.trashedTotal === 0);
+  }
+
   function clearPoliteStatus() {
     if (statusSeverity !== 'warning') {
       statusMessage = '';
@@ -132,14 +137,20 @@
   let previewing = $state(false);
   let purgeBtn = $state<HTMLButtonElement | undefined>(undefined);
 
-  // Reset bulk-restore dialog flags if background retention/sync empties
-  // Trash while a dialog is open, rather than hiding it behind a compound
-  // `{#if flag && trashedTotal > 0}` guard that would spontaneously reopen
-  // the dialog if a recording later enters Trash.
+  // Reset bulk-restore dialog flags if background retention/sync (or a
+  // restore of the last Trash item) empties Trash while a dialog is open,
+  // rather than hiding it behind a compound `{#if flag && trashedTotal > 0}`
+  // guard that would spontaneously reopen the dialog if a recording later
+  // enters Trash. Also move focus to the Trash heading so focus isn't
+  // dropped to document.body when the dialog unmounts.
   $effect(() => {
     if (recordings.trashedTotal === 0 && !recordings.restoring) {
+      const hadOpenDialog = showRestoreAll || showRestoreByDate;
       showRestoreAll = false;
       showRestoreByDate = false;
+      if (hadOpenDialog) {
+        restoreFocusAfterPurge(true);
+      }
     }
   });
 
@@ -251,19 +262,20 @@
 
       // M4: Report both rows that flipped mid-flight (`result.protected`) AND
       // already-encrypting rows excluded at preview time (`result.remainingProtected`,
-      // falling back to `previewProtectedCount` when rows still remain).
+      // falling back to `previewProtectedCount` ONLY when a fresh post-purge
+      // reload confirmed rows still remain — never against stale trashedTotal).
       let effectiveProtected = result.protected;
       if (typeof result.remainingProtected === 'number') {
         effectiveProtected = Math.max(result.protected, result.remainingProtected);
       } else if (
         previewProtectedCount > 0 &&
-        (remainingAfterRefresh === null ? recordings.trashedTotal > 0 : remainingAfterRefresh > 0)
+        remainingAfterRefresh !== null &&
+        remainingAfterRefresh > 0
       ) {
-        const cappedPreviewProtected =
-          remainingAfterRefresh !== null
-            ? Math.min(previewProtectedCount, remainingAfterRefresh)
-            : previewProtectedCount;
-        effectiveProtected = Math.max(result.protected, cappedPreviewProtected);
+        effectiveProtected = Math.max(
+          result.protected,
+          Math.min(previewProtectedCount, remainingAfterRefresh),
+        );
       }
 
       if (effectiveProtected > 0) {
@@ -421,18 +433,18 @@
   <div
     class="trash-status-alert-wrap"
     class:sr-only={statusSeverity !== 'warning' || statusMessage === ''}
-    aria-live="assertive"
-    aria-atomic="true"
   >
     <div
       class="trash-status trash-status--warning"
       role={statusSeverity === 'warning' && statusMessage !== '' ? 'alert' : undefined}
+      aria-live="assertive"
+      aria-atomic="true"
     >{#if statusSeverity === 'warning' && statusMessage !== ''}{#key statusSeq}<span>{statusMessage}</span>{/key}{/if}</div>
     {#if statusSeverity === 'warning' && statusMessage !== ''}
       <button
         type="button"
         class="btn-dismiss-status"
-        onclick={clearStatus}
+        onclick={dismissStatus}
         aria-label="Dismiss warning"
       >
         Dismiss

@@ -253,4 +253,47 @@ describe('TrashPanel + real RecordingsStore integration', () => {
     await new Promise((r) => setTimeout(r, 0));
     expect(screen.queryByText(/Restore all 1 recording from Trash/)).toBeNull();
   });
+
+  it('M7: restoring the LAST Trash recording via RestoreByDateDialog announces completion and focuses the Trash heading', async () => {
+    recordings.trashedList = [makeTrashed('last-one')];
+    recordings.trashedTotal = 1;
+
+    mockInvoke.mockImplementation(async (cmd: string) => {
+      switch (cmd) {
+        case 'count_recordings_deleted_between':
+          return 1;
+        case 'restore_recordings_deleted_between':
+          return { count: 1, ids: ['last-one'] };
+        case 'list_trashed_recordings':
+          return { items: [], total: 0 };
+        case 'query_recordings':
+          return [];
+        case 'count_recordings':
+          return 1;
+        case 'list_recording_creation_times':
+          return [];
+        default:
+          return null;
+      }
+    });
+
+    render(TrashPanel);
+    await fireEvent.click(screen.getByRole('button', { name: 'Restore by deletion date…' }));
+
+    const dateInput = screen.getByLabelText('Deleted on') as HTMLInputElement;
+    await fireEvent.input(dateInput, { target: { value: '2026-10-01' } });
+    await fireEvent.change(dateInput, { target: { value: '2026-10-01' } });
+
+    const confirmRestore = await screen.findByRole('button', { name: 'Restore 1 recording' });
+    await fireEvent.click(confirmRestore);
+
+    await waitFor(() => {
+      expect(screen.getByRole('status').textContent).toBe('1 recording restored to Active.');
+      expect(recordings.trashedTotal).toBe(0);
+    });
+    await waitFor(() => {
+      expect((document.activeElement as HTMLElement)?.getAttribute('data-trash-heading')).toBe('');
+    });
+    expect(document.activeElement).not.toBe(document.body);
+  });
 });
