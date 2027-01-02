@@ -1200,6 +1200,7 @@ mod tests {
         for reason in [
             QuitRefusal::RecordingActive,
             QuitRefusal::ExportInFlight,
+            QuitRefusal::PurgeInFlight,
             QuitRefusal::SaveFailed,
             QuitRefusal::RetryDraftsUnpersisted { count: 1 },
         ] {
@@ -1744,7 +1745,7 @@ mod tests {
     }
 
     #[test]
-    fn map_exit_refusal_distinguishes_retry_drafts_recording_export_and_save_failed() {
+    fn map_exit_refusal_distinguishes_retry_drafts_recording_export_purge_and_save_failed() {
         use medical_core::error::AppError;
 
         let retry_err = AppError::InvalidInput(format!(
@@ -1765,6 +1766,19 @@ mod tests {
         let export_err =
             AppError::InvalidInput(super::super::edit_barrier::EXPORT_IN_FLIGHT_REFUSAL.into());
         assert_eq!(map_exit_refusal(&export_err), QuitRefusal::ExportInFlight);
+
+        let frontier_purge_err =
+            AppError::InvalidInput(super::super::edit_barrier::PURGE_IN_FLIGHT_REFUSAL.into());
+        assert_eq!(
+            map_exit_refusal(&frontier_purge_err),
+            QuitRefusal::PurgeInFlight
+        );
+
+        let restart_purge_err = AppError::InvalidInput(restart::refusal::PURGE_IN_FLIGHT.into());
+        assert_eq!(
+            map_exit_refusal(&restart_purge_err),
+            QuitRefusal::PurgeInFlight
+        );
 
         let save_err = AppError::InvalidInput(
             "EDIT_FRONTIER_REFUSED: edits retained; save/reconcile then retry".into(),
