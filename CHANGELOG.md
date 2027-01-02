@@ -9,6 +9,34 @@ library crates version independently and are not bumped with app releases.
 Releases before 0.86.0 were recorded only as version-bump commits (e.g.
 `chore(release): vX.Y.Z`) — see `git log --oneline --grep='release' --grep='bump version'`.
 
+## [0.99.2] — 2027-01-01 — Purge Now pipeline hardening
+
+Hardens the manual "Purge Now" and Trash cleanup pipeline end-to-end across
+database storage, file shredding, cleanup draining, multi-peer sync, shutdown
+coordination, and Trash UI accessibility:
+
+### Security
+- **Unlink-before-overwrite shredding & interrupted-shred recovery (`crates/db/src/file_identity.rs`, `src-tauri/src/cleanup_drain.rs`):**
+  Switched `PinnedFile::shred_and_unlink` on Unix (`unlinkat` + link-drop check) and Windows (`FileDispositionInfo`) to unlink before zero-filling so transient unlink failures or unexpected exits never mutate file bytes in place and permanently brick `FileTarget` intents with `content_mismatch` (stranding plaintext PHI). Added safe unlink-only recovery for single-link all-zero legacy plaintext files whose identity still matches the committed proof.
+- **Hardened `orphaned_enc_sweep` & `CleanupIntent` codec (`src-tauri/src/sweeps.rs`, `crates/db/src/cleanup_intent.rs`):**
+  Excluded all `pending_file_removals` intents in `orphaned_enc_sweep` (failing closed on corrupt queues and skipping symlinks via `symlink_metadata()`), enforced the structural ban on destructive authority/evidence/metadata for `legacy-sha256:` intents in `Deserialize` and `merge_intents`, rejected path separators/`..`/NULs in `entry_name`, and deduplicated legacy array queue entries.
+- **PHI & memory hygiene (`src-tauri/src/cleanup_drain.rs`, `src-tauri/src/sharing_vocab_api/audio.rs`, `crates/db/src/ownership.rs`, `crates/db/src/lib.rs`, `src/lib/stores/{pipeline,generatedDrafts}.svelte.ts`):**
+  Wrapped AEAD verification plaintexts in `Zeroizing`, removed `PathBuf` interpolation from `OwnershipError`/`ArtifactGuardError` `Display`, added `DbError::CleanupQueue`, sanitized raw error logging in `sharing_vocab_api/audio.rs`, and evicted purged/trashed clinical drafts and pipeline state from frontend memory on purge.
+
+### Fixed
+- **Preflight deferral & canonical-alias ownership (`src-tauri/src/cleanup_drain.rs`, `src-tauri/src/sweeps.rs`, `crates/db/src/recordings.rs`):**
+  Filtered purge preflight strictly by tombstone eligibility (`deleted_at` + `encryption_pending = 0`), deferred legacy/non-finalized rows on transient guard/mount/IO/keychain failures instead of downgrading them to permanently blocked `Unbound` intents, passed canonical-alias surviving owners into the purge transaction, and broke same-path drain sort ties newest-first so same-batch shared-path purges settle in one pass without spurious `cleanupBlocked` alerts.
+- **Offline `PurgedRef` sync propagation & ledger reconciliation (`crates/db/src/migrations/m028_purge_indexes_and_ledger_watermark.rs`, `crates/db/src/content_sync.rs`, `crates/db/src/recordings.rs`, `src-tauri/src/{sharing_vocab_api,commands}/content_sync.rs`, `src-tauri/src/sweeps.rs`):**
+  Added a local/server `purged_recordings.recorded_at` arrival watermark (`purged_since_recorded`) and clamped `PURGED_PUSH_CURSOR_KEY` to `Utc::now()` so delayed offline purges propagate reliably and fast-clock peers cannot starve pushes; blocked remote resurrection of ledgered tombstones; reconciled the local ledger on explicit Restore; and broadcast SSE `notify_content_changed("*")` after server retention sweeps.
+- **Shutdown gate & sweep serialization (`src-tauri/src/{state,commands/{recordings,quit,restart,edit_barrier}}.rs`, `src/lib/stores/updater.svelte.ts`):**
+  Gated `purge_trash_now` on `exit_committed()`, tracked in-flight purges via `ActivePurgeGuard` in quit/restart preflight (`QuitRefusal::PurgeInFlight` / `RESTART_REFUSED_PURGE_IN_FLIGHT`), serialized purges with `file_sweep_lock`, cancelled active work for purged/auto-trashed recordings, allowed `/var/home` on Fedora Silverblue/Ostree, and formatted purge-in-flight restart refusals cleanly in the updater store.
+- **Trash UI focus, protected reporting & state sync (`src/lib/components/{TrashPanel,ConfirmDialog,RestoreByDateDialog}.svelte`, `src/lib/stores/{recordings,audio}.svelte.ts`, `src/lib/utils/sanitizedErr.ts`):**
+  Restored focus reliably on Cancel, Escape, preview/purge errors, and empty Trash; reported already-encrypting (`remainingProtected`) rows and PHI-safe `blockedByCategory` counts honestly; eliminated `loadTrashed()` supersede races and mid-purge unmount drops; added synchronous double-activation guards, clean post-purge `undoMoveAll()`, and `RestoreByDateDialog` Escape/unmount/last-row guards; allowlisted static `AppError::Security` in `sanitizedErr`; and aligned `list_trashed` with `list_soft_deleted_snapshot`.
+
+### Performance
+- **Faster bulk purges (`src-tauri/src/cleanup_drain.rs`, `crates/db/src/recordings.rs`, `crates/db/src/migrations/m028_purge_indexes_and_ledger_watermark.rs`):**
+  Added a streamed SHA-256 fast path in `qualify_one` for `FINALIZED` recordings (avoiding full-file WAV decryption in RAM), added partial index `idx_recordings_audio_path`, cached per-row purge statements, indexed proofs via `HashMap`, and gated `chunks_fts` `'optimize'` on actual chunk deletions.
+
 ## [0.99.1] — 2027-01-01 — OCR, Translate/TTS, Corpus Export, FHIR R4, Lifecycle & Security hardening
 
 Hardens six FerriScribe subsystems across OCR, Translate & Local TTS, Training
