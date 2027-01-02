@@ -780,4 +780,23 @@ describe('UpdaterStore — Windows safe-shutdown updater flow', () => {
       }),
     ).toContain('already in progress');
   });
+
+  it('formatRestartError maps both Trash purge-in-flight refusal strings cleanly', () => {
+    const expected =
+      'Restart paused — a permanent Trash purge is still finishing. Wait for it to finish, then try again.';
+
+    expect(
+      formatRestartError({
+        kind: 'InvalidInput',
+        message: 'RESTART_REFUSED_PURGE_IN_FLIGHT: wait for the Trash purge to finish',
+      }),
+    ).toBe(expected);
+
+    expect(
+      formatRestartError({
+        kind: 'InvalidInput',
+        message: 'EDIT_FRONTIER_REFUSED: trash purge still in progress',
+      }),
+    ).toBe(expected);
+  });
 });

@@ -229,16 +229,16 @@ pub(super) async fn content_sync_pull_handler<R: tauri::Runtime>(
                 .map_err(medical_core::error::AppError::from)?;
             let recs = load_sync_recordings(&conn, &ids)?;
             // Purge notifications ride on the same response: ledger entries
-            // newer than the client's cursor (all of them for a fresh
-            // client). A ledger read failure FAILS the pull: the client
-            // holds its cursor on pull failure and re-requests this window
-            // next cycle, whereas an empty list would let the cursor
-            // advance past notifications the client never saw — machines
-            // that missed a practice-wide deletion would keep a live copy
-            // of purged PHI forever. (The failure is logged error-only, no
-            // PHI, so a persistently broken ledger stays diagnosable.)
-            let purged = ContentSyncRepo::purged_since(&conn, since.as_deref())
-                .map_err(medical_core::error::AppError::from)?;
+            // whose server-arrival watermark (`COALESCE(recorded_at, purged_at)`)
+            // is newer than the client's cursor (all of them for a fresh
+            // client) (H3). Using `purged_since_recorded` guarantees that a
+            // delayed/offline client purge arriving with `purged_at < since`
+            // still gets delivered to peers whose pull cursor already advanced
+            // past `purged_at`. A ledger read failure FAILS the pull so the
+            // client holds its cursor and retries on the next cycle.
+            let (purged, _watermark) =
+                ContentSyncRepo::purged_since_recorded(&conn, since.as_deref())
+                    .map_err(medical_core::error::AppError::from)?;
             Ok((recs, has_more, purged))
         })();
         res.map_err(|e| {

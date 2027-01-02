@@ -204,6 +204,15 @@ export interface TrashPurgeResult {
    *  edit state and prune stale Trash rows on reload failure). Optional for
    *  compatibility with mocks/older payloads. */
   purgedIds?: string[];
+  /** Authoritative count of mid-encryption trashed rows still in Trash
+   *  immediately after the purge transaction commits (covers both rows
+   *  excluded at preview time and rows that became protected mid-flight).
+   *  Optional for compatibility with mocks/older payloads. */
+  remainingProtected?: number;
+  /** PHI-safe per-category counts of blocked cleanup intents (diagnostic
+   *  metadata only — never paths or PHI). Optional for compatibility with
+   *  mocks/older payloads. */
+  blockedByCategory?: Record<string, number>;
 }
 
 /** Payload emitted by the backend `"recordings-retention-updated"` event

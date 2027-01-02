@@ -515,6 +515,42 @@ class PipelineStore {
     };
   }
 
+  /** Evict in-memory pipeline state and cancel pending cleanup timers for
+   *  trashed or permanently purged recordings so RecordTab never offers
+   *  actions (Regenerate, Copy, Speed Read, Retry) for deleted recordings. */
+  evictRecordings(ids: Iterable<string>): void {
+    const idSet = new Set(ids);
+    if (idSet.size === 0) return;
+
+    let changedActive = false;
+    for (const id of idSet) {
+      const pending = this.pendingCleanups.get(id);
+      if (pending) {
+        clearTimeout(pending);
+        this.pendingCleanups.delete(id);
+      }
+      this.activeRunIds.delete(id);
+      if (id in this.state.active) {
+        changedActive = true;
+      }
+    }
+
+    const dropCurrent =
+      this.state.current !== null && idSet.has(this.state.current.recordingId);
+    if (!changedActive && !dropCurrent) return;
+
+    const nextActive = changedActive
+      ? Object.fromEntries(
+          Object.entries(this.state.active).filter(([k]) => !idSet.has(k)),
+        )
+      : this.state.active;
+    this.state = {
+      ...this.state,
+      current: dropCurrent ? null : this.state.current,
+      active: nextActive,
+    };
+  }
+
   /** Reset the store to its initial state. Primarily useful in tests; also
    *  appropriate for a full user-data wipe. Cancels any pending cleanups. */
   reset() {

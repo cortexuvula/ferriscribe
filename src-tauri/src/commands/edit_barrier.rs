@@ -14,6 +14,10 @@ use uuid::Uuid;
 pub(crate) const EXPORT_IN_FLIGHT_REFUSAL: &str =
     "EDIT_FRONTIER_REFUSED: file export still writing";
 
+/// Machine-readable refusal prefix when a manual Trash purge is in flight at exit (M2).
+pub(crate) const PURGE_IN_FLIGHT_REFUSAL: &str =
+    "EDIT_FRONTIER_REFUSED: trash purge still in progress";
+
 /// Non-editor utility webview windows that never mount the clinical editor
 /// or register edit-coordinator sessions. Excluding them from the frontier
 /// webview check prevents screenshot OCR overlays/pills from blocking quit,
@@ -241,6 +245,9 @@ pub(crate) async fn prepare_restart(
         ));
     }
     let gate = ExitGate;
+    // M2: give any in-flight `purge_trash_now` a brief bounded window to finish
+    // before freezing the editor frontier so quick purges finish cleanly.
+    crate::state::wait_for_active_purges_bounded(state, Duration::from_secs(2)).await;
     let mut lease = prepare_exit(app, state).await?;
     // Only recoverable work may proceed on timeout, never edit durability.
     let sharing_was_running = state.sharing.read().await.is_some();
@@ -296,6 +303,13 @@ pub(crate) async fn prepare_exit(
     }
     if super::quit::file_export_in_flight() > 0 {
         return Err(AppError::InvalidInput(EXPORT_IN_FLIGHT_REFUSAL.into()));
+    }
+    if state
+        .active_purges
+        .load(std::sync::atomic::Ordering::SeqCst)
+        > 0
+    {
+        return Err(AppError::InvalidInput(PURGE_IN_FLIGHT_REFUSAL.into()));
     }
     let coordinator = Arc::clone(&state.edit_coordinator);
     let labels = editor_webview_labels(app);

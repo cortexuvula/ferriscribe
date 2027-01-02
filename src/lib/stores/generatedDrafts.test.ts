@@ -427,4 +427,27 @@ describe('generatedDrafts store — R5 Apply binds the DISPLAYED (adopted) ident
 
     expect(order).toEqual(['select-start', 'select-end', 'load-start']);
   });
+
+  it('M6: evictRecordings clears state, cached PHI inspections, and pending apply ops for evicted recording IDs', async () => {
+    const d = draft({ draftId: 'draft-evict', recordingId: 'rec-1' });
+    listMock.mockResolvedValueOnce([d]);
+    await generatedDrafts.load();
+    expect(generatedDrafts.reviewable).toHaveLength(1);
+    const inspected = generatedDrafts.inspect(generatedDrafts.reviewable[0]!);
+    expect(inspected).not.toBeNull();
+
+    // Evicting an unrelated recording leaves rec-1 untouched.
+    generatedDrafts.evictRecordings(['rec-other']);
+    expect(generatedDrafts.reviewable).toHaveLength(1);
+
+    // Evicting rec-1 clears state and invalidates cached inspection so apply() refuses without re-preview.
+    generatedDrafts.evictRecordings(['rec-1']);
+    expect(generatedDrafts.state.drafts).toEqual([]);
+    expect(generatedDrafts.state.recordingId).toBeNull();
+    errorToast.mockClear();
+    const res = await generatedDrafts.apply(d);
+    expect(res).toBeNull();
+    expect(applyApiMock).not.toHaveBeenCalled();
+    expect(errorToast).toHaveBeenCalledWith('Preview the current clinician text before Apply Draft.');
+  });
 });

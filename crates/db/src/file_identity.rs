@@ -355,38 +355,76 @@ mod imp {
             Ok(file)
         }
 
-        /// Shred the pinned PLAINTEXT object (zero-fill + fsync through a
-        /// writable handle of the SAME object), then unlink via the pinned
-        /// parent. Never used for shared objects: the caller refuses when
-        /// the link count is above one — zeroing shared bytes would damage
-        /// another owner's audio.
+        /// Unlink the pinned PLAINTEXT object via the pinned parent FIRST,
+        /// verify the link count dropped, and ONLY THEN zero-fill + fsync
+        /// the unlinked inode through a verified writable fd (when
+        /// `post_nlink == 0`).
         ///
-        /// The overwrite step is best-effort, matching the product's
-        /// existing plaintext-erasure semantics (APFS copy-on-write means
+        /// Unlink-first guarantees that a transient unlink failure (e.g.
+        /// read-only parent `EACCES`) or an unexpected process exit
+        /// mid-overwrite NEVER leaves mutated bytes on disk at the bound
+        /// path — preserving the original SHA-256 so a retry drain can
+        /// succeed cleanly (H1), and never corrupting a concurrently added
+        /// hardlink when `post_nlink > 0`.
+        ///
+        /// The overwrite step remains best-effort (APFS copy-on-write means
         /// an overwrite is never a guaranteed physical erasure): a failed
-        /// zero-fill is logged and the unlink still runs — the RETURN
-        /// value is the unlink + identity-verification result.
+        /// writable reopen or zero-fill is logged and does not override a
+        /// verified unlink.
         pub fn shred_and_unlink(self) -> Result<(), UnlinkError> {
             use std::io::Write;
             let len = {
                 let st = fstat(&self.handle).map_err(UnlinkError::PreStatFailed)?;
                 st.st_size as u64
             };
-            let overwrite = self.reopen_writable().and_then(|mut w| -> io::Result<()> {
-                w.seek(std::io::SeekFrom::Start(0))?;
-                let zeros = vec![0u8; len.min(8 * 1024 * 1024) as usize];
-                let mut written = 0u64;
-                while written < len {
-                    let n = (len - written).min(zeros.len() as u64) as usize;
-                    w.write_all(&zeros[..n])?;
-                    written += n as u64;
-                }
-                w.sync_all()
-            });
-            if let Err(e) = overwrite {
-                tracing::debug!(io_kind = ?e.kind(), "shred overwrite best-effort step failed");
+            // Open the verified writable fd BEFORE unlinking (while the
+            // directory entry still exists), WITHOUT writing any bytes yet.
+            let writable = self.reopen_writable();
+            let PinnedFile {
+                parent,
+                entry_c,
+                handle,
+                pre_nlink,
+                ..
+            } = self;
+            // SAFETY: dir fd + entry name are owned by this function (live
+            // for the call); `unlinkat` performs no user-controlled pointer
+            // writes.
+            let rc = unsafe { libc::unlinkat(parent.as_raw_fd(), entry_c.as_ptr(), 0) };
+            if rc != 0 {
+                // Unlink failed before any bytes were mutated: original
+                // SHA-256 stays intact for retry.
+                return Err(UnlinkError::UnlinkOs(io::Error::last_os_error()));
             }
-            self.unlink()
+            let post_st = fstat(&handle).map_err(UnlinkError::PostUnlinkStatFailed)?;
+            let post_nlink = post_st.st_nlink as u64;
+            if post_nlink >= pre_nlink {
+                return Err(UnlinkError::PostUnlinkLinkCountUnchanged {
+                    pre_nlink,
+                    post_nlink,
+                });
+            }
+            // Only overwrite once the inode has ZERO remaining directory
+            // links (`post_nlink == 0`), so shared hardlinks are never
+            // zeroed and a crash mid-shred reclaims the already-unlinked
+            // inode immediately on fd close.
+            if post_nlink == 0 {
+                let overwrite = writable.and_then(|mut w| -> io::Result<()> {
+                    w.seek(std::io::SeekFrom::Start(0))?;
+                    let zeros = vec![0u8; len.min(8 * 1024 * 1024) as usize];
+                    let mut written = 0u64;
+                    while written < len {
+                        let n = (len - written).min(zeros.len() as u64) as usize;
+                        w.write_all(&zeros[..n])?;
+                        written += n as u64;
+                    }
+                    w.sync_all()
+                });
+                if let Err(e) = overwrite {
+                    tracing::debug!(io_kind = ?e.kind(), "shred overwrite best-effort step failed");
+                }
+            }
+            Ok(())
         }
 
         fn verify_link_removed_on(handle: &File, pre_nlink: u64) -> Result<(), UnlinkError> {
@@ -574,28 +612,80 @@ mod imp {
             Ok(())
         }
 
-        /// Best-effort zero-fill + flush on the verified writable handle,
-        /// then delete via handle-verified `unlink`.
+        /// Mark the verified handle for deletion (`FileDispositionInfo`)
+        /// BEFORE performing best-effort zero-fill + flush on the SAME
+        /// handle.
+        ///
+        /// Setting `FileDispositionInfo` first guarantees that:
+        /// 1. If opening with `DELETE` or setting disposition fails (e.g.
+        ///    AV sharing violation), ZERO bytes are mutated — the original
+        ///    SHA-256 stays intact so a retry drain can succeed cleanly.
+        /// 2. If the process crashes or exits mid-overwrite, Windows
+        ///    deletes the file as soon as handles close (H1).
+        ///
+        /// If opening with `FILE_WRITE_DATA` fails (e.g. read-only file
+        /// where `DELETE` still succeeds), falls back to handle-verified
+        /// `self.unlink()` without mutating bytes.
         pub fn shred_and_unlink(self) -> Result<(), UnlinkError> {
-            let len = {
-                let info = get_file_info(&self.handle).map_err(UnlinkError::PreStatFailed)?;
-                ((info.nFileSizeHigh as u64) << 32) | (info.nFileSizeLow as u64)
-            };
-            let overwrite = self.reopen_writable().and_then(|mut w| -> io::Result<()> {
-                w.seek(SeekFrom::Start(0))?;
-                let zeros = vec![0u8; len.min(8 * 1024 * 1024) as usize];
-                let mut written = 0u64;
-                while written < len {
-                    let n = (len - written).min(zeros.len() as u64) as usize;
-                    w.write_all(&zeros[..n])?;
-                    written += n as u64;
+            let del_write = std::fs::OpenOptions::new()
+                .access_mode(DELETE | FILE_WRITE_DATA | FILE_READ_ATTRIBUTES)
+                .share_mode(SHARE_ALL)
+                .custom_flags(FILE_FLAG_OPEN_REPARSE_POINT)
+                .open(&self.bound_path);
+            let mut del_write_handle = match del_write {
+                Ok(h) => h,
+                Err(e) => {
+                    tracing::debug!(
+                        io_kind = ?e.kind(),
+                        "shred writable+delete open failed; falling back to delete-only unlink"
+                    );
+                    return self.unlink();
                 }
-                w.sync_all()
-            });
-            if let Err(e) = overwrite {
-                tracing::debug!(io_kind = ?e.kind(), "shred overwrite best-effort step failed");
+            };
+            let mine = get_file_info(&self.handle).map_err(UnlinkError::PreStatFailed)?;
+            let other = get_file_info(&del_write_handle).map_err(UnlinkError::PreStatFailed)?;
+            if !is_regular_non_reparse(&other) || !same_object(&mine, &other) {
+                return Err(UnlinkError::IdentityChangedBeforeDelete);
             }
-            self.unlink()
+            let disp = FILE_DISPOSITION_INFO { DeleteFile: 1 };
+            // SAFETY: `disp` is a valid `FILE_DISPOSITION_INFO` struct for the
+            // duration of the call and `del_write_handle` is a live `File`
+            // handle opened with `DELETE` access.
+            let ok = unsafe {
+                SetFileInformationByHandle(
+                    del_write_handle.as_raw_handle() as HANDLE,
+                    FileDispositionInfo,
+                    (&disp as *const FILE_DISPOSITION_INFO).cast(),
+                    std::mem::size_of::<FILE_DISPOSITION_INFO>() as u32,
+                )
+            };
+            if ok == 0 {
+                return Err(UnlinkError::UnlinkOs(io::Error::last_os_error()));
+            }
+            // Disposition is committed: only zero-fill single-link files so
+            // shared hardlinks are never damaged.
+            if other.nNumberOfLinks <= 1 {
+                let len = ((other.nFileSizeHigh as u64) << 32) | (other.nFileSizeLow as u64);
+                let overwrite = (|| -> io::Result<()> {
+                    del_write_handle.seek(SeekFrom::Start(0))?;
+                    let zeros = vec![0u8; len.min(8 * 1024 * 1024) as usize];
+                    let mut written = 0u64;
+                    while written < len {
+                        let n = (len - written).min(zeros.len() as u64) as usize;
+                        del_write_handle.write_all(&zeros[..n])?;
+                        written += n as u64;
+                    }
+                    del_write_handle.sync_all()
+                })();
+                if let Err(e) = overwrite {
+                    tracing::debug!(io_kind = ?e.kind(), "shred overwrite best-effort step failed");
+                }
+            }
+            // Drop both handles before returning so the directory entry is
+            // removed before the caller checks filesystem state.
+            drop(del_write_handle);
+            drop(self.handle);
+            Ok(())
         }
     }
 }
@@ -813,5 +903,86 @@ mod tests {
         assert_eq!(id_a.file_id, id_b.file_id, "same object, two names");
         assert_eq!(id_a.nlink, 2);
         assert_eq!(id_b.nlink, 2);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn h1_shred_and_unlink_failed_unlink_preserves_original_bytes_and_sha_for_retry() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let dir = tmp();
+        let subdir = dir.path().join("locked_parent");
+        std::fs::create_dir(&subdir).unwrap();
+        let path = subdir.join("visit.wav");
+        let payload = b"RIFF original plaintext payload that must survive failed unlink";
+        std::fs::write(&path, payload).unwrap();
+
+        let mut pinned_before = PinnedFile::open(&path).unwrap();
+        let (orig_sha, orig_len, _) = pinned_before.hash_and_classify().unwrap();
+        let orig_id = pinned_before.identity().unwrap();
+        drop(pinned_before);
+
+        // Make parent directory read+execute only (no write -> unlinkat fails EACCES)
+        // while the file itself remains writable (so pre-H1 overwrite-first would
+        // have zeroed the file and bricked the FileTarget SHA proof!).
+        let pinned = PinnedFile::open(&path).unwrap();
+        std::fs::set_permissions(&subdir, std::fs::Permissions::from_mode(0o555)).unwrap();
+
+        let res = pinned.shred_and_unlink();
+        // Restore write permission immediately so tempdir cleanup always succeeds
+        // even if an assertion fails below.
+        std::fs::set_permissions(&subdir, std::fs::Permissions::from_mode(0o755)).unwrap();
+
+        // Running as root bypasses 0o555 EACCES; only assert failure for non-root.
+        if unsafe { libc::geteuid() } != 0 {
+            assert!(
+                matches!(res, Err(UnlinkError::UnlinkOs(_))),
+                "unlink in read-only parent must fail with UnlinkOs, got {res:?}"
+            );
+            assert!(path.exists(), "file must still exist after failed unlink");
+            assert_eq!(
+                std::fs::read(&path).unwrap(),
+                payload,
+                "H1: failed unlink must NOT mutate file bytes"
+            );
+            let mut retry_pin = PinnedFile::open(&path).unwrap();
+            let (retry_sha, retry_len, _) = retry_pin.hash_and_classify().unwrap();
+            let retry_id = retry_pin.identity().unwrap();
+            assert_eq!(retry_sha, orig_sha, "SHA-256 must match proof on retry");
+            assert_eq!(retry_len, orig_len, "length must match proof on retry");
+            assert_eq!(retry_id.file_id, orig_id.file_id, "inode unchanged");
+
+            // Once parent permissions recover, retry shred_and_unlink succeeds cleanly.
+            retry_pin
+                .shred_and_unlink()
+                .expect("retry shred_and_unlink");
+            assert!(!path.exists(), "file removed on retry");
+        }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn h1_shred_and_unlink_does_not_overwrite_concurrent_hardlink() {
+        let dir = tmp();
+        let path = dir.path().join("pinned_hl.wav");
+        let alias = dir.path().join("alias_hl.wav");
+        let payload = b"RIFF shared hardlink bytes";
+        std::fs::write(&path, payload).unwrap();
+
+        let pinned = PinnedFile::open(&path).unwrap();
+        std::fs::hard_link(&path, &alias).unwrap();
+
+        assert!(matches!(
+            pinned.shred_and_unlink(),
+            Err(UnlinkError::PostUnlinkLinkCountUnchanged {
+                pre_nlink: 1,
+                post_nlink: 1,
+            })
+        ));
+        assert_eq!(
+            std::fs::read(&alias).unwrap(),
+            payload,
+            "unlink-first must not zero bytes when a concurrent hardlink survives"
+        );
     }
 }

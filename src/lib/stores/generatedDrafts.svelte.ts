@@ -290,6 +290,39 @@ class GeneratedDraftsStore {
     }
   }
 
+  /** Evict all in-memory draft summaries, cached clinical-text inspections
+   *  (PHI), and pending apply operations for trashed or permanently purged
+   *  recordings. Bumps `loadEpoch` when the active list belongs to an
+   *  evicted recording so an in-flight `load()` cannot repopulate it. */
+  evictRecordings(ids: Iterable<string>): void {
+    const idSet = new Set(ids);
+    if (idSet.size === 0) return;
+
+    for (const [draftId, inspection] of this.inspections) {
+      if (idSet.has(inspection.recordingId)) {
+        this.inspections.delete(draftId);
+      }
+    }
+    for (const [key, req] of this.pendingApplyOps) {
+      if (idSet.has(req.expectedRecordingId)) {
+        this.pendingApplyOps.delete(key);
+      }
+    }
+
+    const evictStateRecording =
+      this.state.recordingId !== null && idSet.has(this.state.recordingId);
+    const hasMatchingDraft = this.state.drafts.some((d) => idSet.has(d.recordingId));
+    if (evictStateRecording) {
+      this.loadEpoch += 1;
+      this.state = { drafts: [], loading: false, recordingId: null };
+    } else if (hasMatchingDraft) {
+      this.state = {
+        ...this.state,
+        drafts: this.state.drafts.filter((d) => !idSet.has(d.recordingId)),
+      };
+    }
+  }
+
   /** Test-only reset. */
   resetForTests(): void {
     this.loadEpoch = 0;

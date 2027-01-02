@@ -329,6 +329,9 @@ pub mod refusal {
     pub const SAVE_FAILED: &str = "RESTART_REFUSED_SAVE_FAILED";
     /// Generated retry drafts could not be persisted.
     pub const RETRY_DRAFTS_UNPERSISTED: &str = "RESTART_REFUSED_RETRY_DRAFTS_UNPERSISTED";
+    /// A permanent Trash purge is still finishing (M2).
+    pub const PURGE_IN_FLIGHT: &str =
+        "RESTART_REFUSED_PURGE_IN_FLIGHT: wait for the Trash purge to finish";
 }
 
 /// Flush one pending debounced editor edit by invoking the same save
@@ -358,6 +361,9 @@ pub(crate) async fn ensure_safe_to_restart(state: &AppState) -> Result<(), AppEr
         return Err(AppError::InvalidInput(
             refusal::RECORDING_ACTIVE.to_string(),
         ));
+    }
+    if state.active_purges.load(Ordering::SeqCst) > 0 {
+        return Err(AppError::InvalidInput(refusal::PURGE_IN_FLIGHT.to_string()));
     }
 
     // C2: retry-draft barrier — try to persist all in-memory generated

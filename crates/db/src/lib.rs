@@ -177,6 +177,11 @@ pub enum DbError {
     /// into the opaque `Other(String)` catch-all.
     #[error("I/O error: {0}")]
     Io(#[from] std::io::Error),
+    /// Durable cleanup-intent queue (`pending_file_removals`) decode,
+    /// validation, or serialization failure. Carries a static PHI-safe
+    /// category label only — never raw queue bytes, filenames, or paths.
+    #[error("cleanup queue rejected: {0}")]
+    CleanupQueue(&'static str),
     /// Catch-all for other database errors.
     #[error("{0}")]
     Other(String),
@@ -224,6 +229,7 @@ impl DbError {
             DbError::UuidParse(_, _) => "uuid_parse",
             DbError::Identity(_) => "content_identity",
             DbError::Io(_) => "io",
+            DbError::CleanupQueue(_) => "cleanup_queue",
             DbError::Other(_) => "other",
         }
     }

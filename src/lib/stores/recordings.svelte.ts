@@ -4,6 +4,8 @@ import { audio } from './audio.svelte';
 import { editLedger } from './editLedger.svelte';
 import { editorFrontier } from './editorFrontier';
 import { editParticipant } from './editParticipant';
+import { generatedDrafts } from './generatedDrafts.svelte';
+import { pipeline } from './pipeline.svelte';
 import type { SyncSummary } from '../api/contentSync';
 import type { Recording, RecordingSummary, TrashedRecordingSummary } from '../types';
 import { formatError } from '../types/errors';
@@ -43,6 +45,21 @@ import { sanitizedErr } from '../utils/sanitizedErr';
 /// appends more on "Load more". A full page means there may be more; a short
 /// page means we've reached the end.
 const PAGE_SIZE = 50;
+
+/** Outcome of `loadTrashed()`: `applied` is true ONLY when this request won
+ *  the `trashedRequestId` token check and wrote fresh rows/total to the store
+ *  (false on error or when superseded by a newer `loadTrashed()`). */
+export interface LoadTrashedOutcome {
+  applied: boolean;
+  total: number | null;
+}
+
+/** Store-level outcome of `purgeTrashNow()`: the backend `TrashPurgeResult`
+ *  plus `remainingAfterRefresh`, which is non-null ONLY when the post-purge
+ *  `loadTrashed()` refresh won the token check and applied cleanly. */
+export interface PurgeTrashNowOutcome extends TrashPurgeResult {
+  remainingAfterRefresh: number | null;
+}
 
 /** True ONLY when an error specifically indicates the recording does not exist
  *  or has been moved to Trash — never for transient read races (`Content
@@ -598,15 +615,15 @@ class RecordingsStore {
    *  transactions). Returns the ACTUAL restored count, which may be lower
    *  if a purge intervened. */
   async undoMoveAll(): Promise<number> {
-    const ids = this.lastDeletedAllIds;
-    if (!ids || ids.length === 0) {
-      throw new Error('No move-all to undo');
-    }
     if (this.restoring) {
       throw new Error('A restore is already in progress');
     }
     if (this.purging) {
       throw new Error('A Trash purge is already in progress');
+    }
+    const ids = this.lastDeletedAllIds;
+    if (!ids || ids.length === 0) {
+      return 0;
     }
     this.restoring = true;
     try {
@@ -628,7 +645,7 @@ class RecordingsStore {
   /// request-id discipline identical to load(): stale responses are
   /// discarded, and a failure sets `trashedError` (rendered as a retryable
   /// error — never as an empty trash).
-  async loadTrashed(limit = PAGE_SIZE, offset = 0): Promise<void> {
+  async loadTrashed(limit = PAGE_SIZE, offset = 0): Promise<LoadTrashedOutcome> {
     const token = ++this.trashedRequestId;
     // A new first page supersedes any in-flight load-more (mirrors load()).
     this.trashedLoadingMore = false;
@@ -637,15 +654,17 @@ class RecordingsStore {
     this.trashedLoadMoreError = null;
     try {
       const { items, total } = await listTrashedRecordings(limit, offset);
-      if (token !== this.trashedRequestId) return;
+      if (token !== this.trashedRequestId) return { applied: false, total: null };
       this.trashedList = items;
       this.trashedTotal = total;
       this.trashedHasMore = items.length >= limit && this.trashedList.length < total;
+      return { applied: true, total };
     } catch (err) {
       console.error('Failed to load Trash:', sanitizedErr(err));
       if (token === this.trashedRequestId) {
         this.trashedError = sanitizedErr(err);
       }
+      return { applied: false, total: null };
     } finally {
       if (token === this.trashedRequestId) this.trashedLoading = false;
     }
@@ -895,24 +914,30 @@ class RecordingsStore {
     return [];
   }
 
-  /// Cancel pending autosave timers and evict in-memory editor state for
-  /// recordings moved to Trash so trashed rows never fire doomed saves or
+  /// Cancel pending autosave timers and evict in-memory editor, draft, and
+  /// pipeline state for recordings moved to Trash so trashed rows never fire
+  /// doomed saves, retain PHI inspections, offer stale RecordTab actions, or
   /// deadlock the closing edit-frontier barrier (Undo targets remain intact).
   private evictTrashedRecordings(ids: readonly string[]): void {
     if (ids.length === 0) return;
     editorFrontier.evictRecordings(ids);
     editLedger.evictRecordings(ids);
+    generatedDrafts.evictRecordings(ids);
+    pipeline.evictRecordings(ids);
   }
 
   /// Evict all frontend in-memory state for permanently purged recordings:
   /// editor frontier timers/tokens/identities, edit ledger PHI entries &
-  /// close-barrier blockers, stale Undo targets, audio's lastRecordingId,
-  /// and any stale selection pointing at a purged ID.
+  /// close-barrier blockers, cached conflict-draft inspections, stale pipeline
+  /// state, stale Undo targets, audio's lastRecordingId, and any stale
+  /// selection pointing at a purged ID.
   private evictPurgedRecordings(ids: readonly string[]): void {
     if (ids.length === 0) return;
     const idSet = new Set(ids);
     editorFrontier.evictRecordings(ids);
     editLedger.evictRecordings(ids);
+    generatedDrafts.evictRecordings(ids);
+    pipeline.evictRecordings(ids);
     if (this.lastDeleted !== null && idSet.has(this.lastDeleted.id)) {
       this.lastDeleted = null;
     }
@@ -942,7 +967,7 @@ class RecordingsStore {
   /// token bump also kills any in-flight stale trash read). If the
   /// follow-up reload fails, known purged rows and counts are pruned so
   /// stale Trash UI never lingers behind the error state.
-  async purgeTrashNow(candidates: TrashPurgeCandidate[]): Promise<TrashPurgeResult> {
+  async purgeTrashNow(candidates: TrashPurgeCandidate[]): Promise<PurgeTrashNowOutcome> {
     if (this.purging) throw new Error('A Trash purge is already in progress');
     if (this.restoring) throw new Error('A restore is already in progress');
     this.purging = true;
@@ -953,8 +978,8 @@ class RecordingsStore {
       this.fenceMutationCompletion();
       const purgedIds = this.resolvePurgedIds(result, candidates);
       this.evictPurgedRecordings(purgedIds);
-      await this.loadTrashed();
-      if (this.trashedError === null && this.trashedTotal === 0) {
+      const refresh = await this.loadTrashed();
+      if (refresh.applied && refresh.total === 0) {
         this.lastDeleted = null;
         this.lastDeletedAllIds = null;
       } else if (this.trashedError !== null && (purgedIds.length > 0 || result.purged > 0)) {
@@ -969,7 +994,10 @@ class RecordingsStore {
         this.trashedTotal = Math.max(0, this.trashedTotal - decrement);
         this.trashedHasMore = this.trashedList.length < this.trashedTotal;
       }
-      return result;
+      return {
+        ...result,
+        remainingAfterRefresh: refresh.applied ? refresh.total : null,
+      };
     } finally {
       this.purging = false;
     }

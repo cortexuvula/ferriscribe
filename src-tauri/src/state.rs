@@ -459,6 +459,32 @@ pub struct PendingEdit {
     pub value: String,
 }
 
+/// Briefly await any in-flight `purge_trash_now` operations up to `timeout`
+/// before coordinated quit/close/restart proceeds (M2). Returns `true` when no
+/// active purges remain, or `false` if at least one purge is still running
+/// after `timeout` expires.
+pub async fn wait_for_active_purges_bounded(
+    state: &AppState,
+    timeout: std::time::Duration,
+) -> bool {
+    use std::sync::atomic::Ordering;
+    if state.active_purges.load(Ordering::SeqCst) == 0 {
+        return true;
+    }
+    let deadline = tokio::time::Instant::now() + timeout;
+    loop {
+        // Register the waiter BEFORE re-checking the counter so a concurrent
+        // drop cannot slip between load and await.
+        let notified = state.purge_done_notify.notified();
+        if state.active_purges.load(Ordering::SeqCst) == 0 {
+            return true;
+        }
+        if tokio::time::timeout_at(deadline, notified).await.is_err() {
+            return state.active_purges.load(Ordering::SeqCst) == 0;
+        }
+    }
+}
+
 /// Clear `pending_edit` if it references any of `purged_ids`.
 ///
 /// Called immediately after permanent purge commits (`purge_trash_now`,
@@ -516,8 +542,17 @@ pub struct AppState {
     /// Root data directory (`~/{data}/rust-medical-assistant/`). Recordings,
     /// models, and config subdirectories live under here.
     pub data_dir: PathBuf,
-    /// Serializes boot file recovery with the periodic retention tick on blocking workers.
+    /// Serializes boot file recovery with the periodic retention tick and
+    /// manual Purge Now on blocking workers.
     pub file_sweep_lock: Arc<std::sync::Mutex<()>>,
+    /// Number of manual `purge_trash_now` operations currently in flight (M2).
+    /// Coordinated quit, window close, and update restart briefly await this
+    /// counter reaching 0 (via `purge_done_notify`) and refuse if still active
+    /// so `_exit(0)` never fires mid-`shred_and_unlink` and `flush_pending_edit`
+    /// cannot race a committing purge.
+    pub active_purges: Arc<std::sync::atomic::AtomicUsize>,
+    /// Notified whenever `active_purges` transitions to `0` (M2).
+    pub purge_done_notify: Arc<tokio::sync::Notify>,
     /// Whether an audio recording is currently in progress. Checked-and-set
     /// atomically under the mutex to prevent concurrent recordings.
     pub recording_active: Arc<Mutex<bool>>,
@@ -1767,6 +1802,8 @@ impl AppState {
             keys: Arc::new(keys),
             data_dir,
             file_sweep_lock: Arc::new(std::sync::Mutex::new(())),
+            active_purges: Arc::new(std::sync::atomic::AtomicUsize::new(0)),
+            purge_done_notify: Arc::new(tokio::sync::Notify::new()),
             recording_active: Arc::new(Mutex::new(false)),
             pending_edit: Arc::new(Mutex::new(None)),
             edit_coordinator,

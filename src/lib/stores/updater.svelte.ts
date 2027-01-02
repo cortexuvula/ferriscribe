@@ -41,6 +41,12 @@ export function formatRestartError(
   if (raw.includes('EDIT_FRONTIER_REFUSED: recording/export active')) {
     return 'Restart paused — a recording or file export is still active. Finish it first, then try again.';
   }
+  if (
+    raw.includes('RESTART_REFUSED_PURGE_IN_FLIGHT') ||
+    raw.includes('EDIT_FRONTIER_REFUSED: trash purge still in progress')
+  ) {
+    return 'Restart paused — a permanent Trash purge is still finishing. Wait for it to finish, then try again.';
+  }
   if (raw.includes('EDIT_FRONTIER_REFUSED')) {
     return 'Restart paused — pending edits could not be saved yet. Check the editor, save your work, then try again.';
   }

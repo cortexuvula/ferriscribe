@@ -1138,19 +1138,24 @@ async fn run_sync<R: tauri::Runtime>(
         .await;
     }
 
-    // ── Push local permanent-purge notifications (#6-HIGH-4) ───────────
+    // ── Push local permanent-purge notifications (#6-HIGH-4 + H3) ────
     // Client-side purges (Purge Now or auto-purge) delete the row from
     // `recordings`, so `changed_since` above cannot see them if the client
-    // was offline when the recording was soft-deleted and purged. Push any
-    // `purged_recordings` entries newer than `PURGED_PUSH_CURSOR_KEY` and
-    // advance the cursor ONLY after the server accepts them.
-    let pending_purged: Vec<medical_db::content_sync::PurgedRef> = {
+    // was offline when the recording was soft-deleted and purged. Query by
+    // local arrival watermark (`purged_since_recorded`) and clamp the next
+    // cursor to `Utc::now()` so a fast-clock peer `PurgedRef` (`now + 1h`)
+    // can NEVER starve subsequent local purges from pushing.
+    let (pending_purged, max_watermark): (
+        Vec<medical_db::content_sync::PurgedRef>,
+        Option<String>,
+    ) = {
         let p_db = Arc::clone(&db);
         tokio::task::spawn_blocking(
-            move || -> AppResult<Vec<medical_db::content_sync::PurgedRef>> {
+            move || -> AppResult<(Vec<medical_db::content_sync::PurgedRef>, Option<String>)> {
                 let conn = p_db.conn()?;
                 let cursor = get_purged_push_cursor(&conn).map_err(AppError::from)?;
-                ContentSyncRepo::purged_since(&conn, cursor.as_deref()).map_err(AppError::from)
+                ContentSyncRepo::purged_since_recorded(&conn, cursor.as_deref())
+                    .map_err(AppError::from)
             },
         )
         .await
@@ -1158,13 +1163,24 @@ async fn run_sync<R: tauri::Runtime>(
     };
     if !pending_purged.is_empty() {
         let purged_count = pending_purged.len();
-        // `purged_since` returns entries sorted chronologically under
-        // `cmp_lww_timestamps`, so `.last()` is the newest timestamp even across
-        // mixed `Z` / `+00:00` / subsecond RFC 3339 formats.
-        let max_purged_at = pending_purged.last().map(|p| p.purged_at.clone());
+        // Clamp any future arrival watermark (e.g. pre-m028 row with NULL
+        // `recorded_at` and fast-clock `purged_at`) to local `Utc::now()` so
+        // `PURGED_PUSH_CURSOR_KEY` can never pin in the future.
+        let next_purged_cursor = max_watermark.map(|ts| {
+            let local_now = chrono::Utc::now();
+            match parse_sync_cursor_timestamp(&ts) {
+                Some(dt) if dt > local_now => {
+                    tracing::warn!(
+                        "sync purged push cursor clamped to local now — future ledger timestamp (clock skew?)"
+                    );
+                    local_now.to_rfc3339()
+                }
+                _ => ts,
+            }
+        });
         match remote.push_with_purged(Vec::new(), pending_purged).await {
             Ok(_) => {
-                if let Some(ts) = max_purged_at {
+                if let Some(ts) = next_purged_cursor {
                     let c_db = Arc::clone(&db);
                     tokio::task::spawn_blocking(move || -> AppResult<()> {
                         let conn = c_db.conn()?;
@@ -1940,7 +1956,8 @@ fn verify_and_finalize_binding(
 ) -> AppResult<()> {
     let ciphertext = std::fs::read(target).map_err(AppError::Io)?;
     match medical_security::file_crypto::decrypt_bytes(&ciphertext) {
-        Ok(_) => {
+        Ok(plaintext) => {
+            let _scrub = zeroize::Zeroizing::new(plaintext);
             let evidence = VerifiedAeadEvidence::from_fully_authenticated_ciphertext(&ciphertext);
             AudioArtifactsRepo::finalize(conn, uuid, generation, &evidence, category)
                 .map_err(AppError::from)?;
@@ -4155,5 +4172,152 @@ mod tests {
         let err = read_local_audio_for_upload(&db, tmp.path(), &good_rec.id.to_string())
             .expect_err("tampered finalized ciphertext must fail digest check");
         assert!(err.to_string().contains("digest mismatch"));
+    }
+
+    /// H3: A fast-clock peer `PurgedRef` (`purged_at = now + 1h`) pulled into
+    /// local `purged_recordings` (and even a legacy pre-m028 row with
+    /// `recorded_at IS NULL` and future `purged_at`) must NEVER pin
+    /// `PURGED_PUSH_CURSOR_KEY` into the future and starve subsequent local
+    /// offline purges from pushing on `run_sync`.
+    #[tokio::test]
+    async fn h3_fast_clock_peer_purged_ref_never_starves_local_purged_push() {
+        use wiremock::matchers::{method, path};
+        use wiremock::{Mock, MockServer, ResponseTemplate};
+
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let db = Arc::new(Database::open_in_memory().expect("db"));
+        let fast_peer_id = uuid::Uuid::new_v4();
+        let legacy_future_id = uuid::Uuid::new_v4();
+        let future_ts = (chrono::Utc::now() + chrono::Duration::hours(2)).to_rfc3339();
+        {
+            let conn = db.conn().expect("conn");
+            // 1. Peer purge ref applied via `apply_purged_refs` (gets local
+            //    `recorded_at = now`, logical `purged_at = now + 2h`).
+            ContentSyncRepo::apply_purged_refs(
+                &conn,
+                &[medical_db::content_sync::PurgedRef {
+                    id: fast_peer_id.to_string(),
+                    purged_at: future_ts.clone(),
+                }],
+            )
+            .expect("apply fast-clock peer ref");
+            // 2. Legacy pre-m028 row with NULL `recorded_at` and future `purged_at`.
+            conn.execute(
+                "INSERT INTO purged_recordings (id, purged_at, recorded_at) VALUES (?1, ?2, NULL)",
+                rusqlite::params![legacy_future_id.to_string(), future_ts],
+            )
+            .expect("seed legacy future row");
+        }
+
+        let server = MockServer::start().await;
+        let uri = server.uri();
+        let host_port = uri.trim_start_matches("http://");
+        let (host, port_str) = host_port.split_once(':').expect("host:port");
+        let port: u16 = port_str.parse().expect("port");
+        let paired = PairedConnection {
+            lan: None,
+            tailscale: Some(host.to_string()),
+            ports: medical_sharing::qr::PairPorts {
+                ollama: 0,
+                whisper: 0,
+                pairing: 0,
+                lmstudio: None,
+                omlx: None,
+                vocab: Some(port),
+            },
+            label: "test-server".into(),
+            tls_fingerprint: None,
+        };
+        let client = Arc::new(reqwest::Client::new());
+        let remote = crate::content_remote::ContentRemote::from_test_loopback(
+            &paired,
+            Some("test-token".into()),
+            client,
+        )
+        .expect("remote");
+
+        Mock::given(method("GET"))
+            .and(path("/v1/content/sync"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+                "recordings": [],
+                "server_time": chrono::Utc::now().to_rfc3339(),
+                "has_more": false,
+                "purged": []
+            })))
+            .mount(&server)
+            .await;
+
+        Mock::given(method("POST"))
+            .and(path("/v1/content/sync"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+                "conflicts": [],
+                "server_time": chrono::Utc::now().to_rfc3339()
+            })))
+            .mount(&server)
+            .await;
+
+        let app = tauri::test::mock_app();
+        // Round 1 pushes the existing peer/legacy entries; cursor must be
+        // clamped <= local now (NEVER pinned at `now + 2h`).
+        run_sync(Arc::clone(&db), tmp.path(), &remote, app.handle())
+            .await
+            .expect("round 1 ok");
+
+        let cursor_after_r1 = {
+            let conn = db.conn().expect("conn");
+            get_purged_push_cursor(&conn)
+                .expect("cursor")
+                .expect("cursor set")
+        };
+        let cursor_dt = parse_sync_cursor_timestamp(&cursor_after_r1).expect("parse cursor");
+        assert!(
+            cursor_dt <= chrono::Utc::now() + chrono::Duration::seconds(5),
+            "H3: cursor must not be pinned in the future: {cursor_after_r1}"
+        );
+
+        // Sleep 10 ms so local purge timestamp is strictly newer than clamped cursor.
+        tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+
+        // Now perform a local offline purge on this client.
+        let local_purged_id = uuid::Uuid::new_v4();
+        {
+            let conn = db.conn().expect("conn");
+            let mut rec = medical_core::types::recording::Recording::new(
+                "local-after-skew.wav",
+                tmp.path().join("local-after-skew.wav"),
+            );
+            rec.id = local_purged_id;
+            RecordingsRepo::insert(&conn, &rec).expect("insert");
+            RecordingsRepo::soft_delete(&conn, &local_purged_id).expect("soft delete");
+            let (snapshot, _) = RecordingsRepo::list_soft_deleted_snapshot(&conn).expect("snap");
+            RecordingsRepo::purge_soft_deleted_snapshot_with_ledger_qualified(
+                &conn,
+                &snapshot,
+                &[],
+            )
+            .expect("local purge");
+        }
+
+        // Round 2 MUST push `local_purged_id` to POST /v1/content/sync.
+        run_sync(Arc::clone(&db), tmp.path(), &remote, app.handle())
+            .await
+            .expect("round 2 ok");
+
+        let requests = server.received_requests().await.expect("requests");
+        let pushed_local = requests.iter().any(|req| {
+            req.method == wiremock::http::Method::POST
+                && req.url.path() == "/v1/content/sync"
+                && serde_json::from_slice::<serde_json::Value>(&req.body)
+                    .ok()
+                    .and_then(|v| v["purged"].as_array().cloned())
+                    .is_some_and(|arr| {
+                        arr.iter()
+                            .any(|item| item["id"].as_str() == Some(&local_purged_id.to_string()))
+                    })
+        });
+        assert!(
+            pushed_local,
+            "H3: local purge after fast-clock peer ref MUST be pushed on next sync"
+        );
     }
 }

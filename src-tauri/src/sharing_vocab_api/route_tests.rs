@@ -4234,4 +4234,102 @@ mod content_sync_atomicity_and_clear_tests {
             assert_eq!(rec.soap_note, None, "null field clear must apply via LWW");
         }
     }
+
+    /// H3: Multi-peer delayed offline purge propagation — Client A purges X
+    /// offline at `T1`, Peer B edits Y at `T2 > T1`, Client C pulls (advancing
+    /// cursor to `T2`), then Client A reconnects and pushes `PurgedRef(X, T1)`.
+    /// When Client C next pulls with `since = T2`, the server's
+    /// `content_sync_pull_handler` (using `purged_since_recorded`) MUST still
+    /// deliver `PurgedRef(X, T1)` so Client C converges.
+    #[tokio::test]
+    async fn h3_delayed_offline_purge_push_propagates_to_peer_with_newer_pull_cursor() {
+        let app = test_app().await;
+        let rec_x = uuid::Uuid::new_v4();
+        let rec_y = uuid::Uuid::new_v4();
+        let t1 = "2026-08-01T10:00:01Z";
+        let t2 = "2026-08-01T10:00:05Z";
+
+        // Seed X (created earlier) and Y (edited at T2) on the server.
+        let (s_seed, _) = req(
+            &app,
+            "POST",
+            "/v1/content/sync",
+            authed(&app),
+            Some(json!({
+                "recordings": [
+                    {
+                        "id": rec_x.to_string(),
+                        "filename": "x.wav",
+                        "duration_seconds": 10.0,
+                        "created_at": "2026-08-01T09:00:00Z",
+                        "updated_at": "2026-08-01T09:00:00Z",
+                        "deleted_at": null,
+                        "patient_name": null,
+                        "file_size_bytes": null,
+                        "stt_provider": null,
+                        "ai_provider": null,
+                        "fields": {}
+                    },
+                    {
+                        "id": rec_y.to_string(),
+                        "filename": "y.wav",
+                        "duration_seconds": 10.0,
+                        "created_at": "2026-08-01T09:00:00Z",
+                        "updated_at": t2,
+                        "deleted_at": null,
+                        "patient_name": null,
+                        "file_size_bytes": null,
+                        "stt_provider": null,
+                        "ai_provider": null,
+                        "fields": {}
+                    }
+                ],
+                "purged": []
+            })),
+        )
+        .await;
+        assert_eq!(s_seed, StatusCode::OK);
+
+        // Client C pulls and advances its pull cursor to `t2`.
+        let (s_pull1, p1) = req(&app, "GET", "/v1/content/sync", authed(&app), None).await;
+        assert_eq!(s_pull1, StatusCode::OK);
+        assert_eq!(p1["recordings"].as_array().unwrap().len(), 2);
+
+        // Client A reconnects later and pushes its offline purge of X with the
+        // OLDER logical timestamp `t1 < t2`.
+        let (s_push_purge, _) = req(
+            &app,
+            "POST",
+            "/v1/content/sync",
+            authed(&app),
+            Some(json!({
+                "recordings": [],
+                "purged": [{
+                    "id": rec_x.to_string(),
+                    "purged_at": t1
+                }]
+            })),
+        )
+        .await;
+        assert_eq!(s_push_purge, StatusCode::OK);
+
+        // Client C pulls with `since = t2` (strictly newer than `t1`).
+        let (s_pull2, p2) = req(
+            &app,
+            "GET",
+            &format!("/v1/content/sync?since={t2}"),
+            authed(&app),
+            None,
+        )
+        .await;
+        assert_eq!(s_pull2, StatusCode::OK);
+        let purged = p2["purged"].as_array().expect("purged array");
+        assert!(
+            purged.iter().any(|entry| {
+                entry["id"].as_str() == Some(&rec_x.to_string())
+                    && entry["purged_at"].as_str() == Some(t1)
+            }),
+            "H3: delayed offline purge (t1 < since) must still be delivered via arrival watermark, got: {p2}"
+        );
+    }
 }

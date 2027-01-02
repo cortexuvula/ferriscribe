@@ -503,20 +503,20 @@ impl VectorsRepo {
     /// repair rebuilds a derived index, it never weakens failure semantics,
     /// and it never touches surviving rows of other documents.
     pub fn delete_by_document(conn: &Connection, document_id: &str) -> DbResult<u32> {
-        conn.execute(
-            "INSERT INTO chunks_fts(rowid, content)
-             SELECT c.rowid, c.content
-               FROM document_chunks c
-              WHERE c.document_id = ?1
-                AND NOT EXISTS (
-                    SELECT 1 FROM chunks_fts_docsize d WHERE d.rowid = c.rowid
-                )",
-            [document_id],
-        )?;
-        let deleted = conn.execute(
-            "DELETE FROM document_chunks WHERE document_id = ?1",
-            [document_id],
-        )?;
+        {
+            let mut repair = conn.prepare_cached(
+                "INSERT INTO chunks_fts(rowid, content)
+                 SELECT c.rowid, c.content
+                   FROM document_chunks c
+                  WHERE c.document_id = ?1
+                    AND NOT EXISTS (
+                        SELECT 1 FROM chunks_fts_docsize d WHERE d.rowid = c.rowid
+                    )",
+            )?;
+            repair.execute([document_id])?;
+        }
+        let mut del = conn.prepare_cached("DELETE FROM document_chunks WHERE document_id = ?1")?;
+        let deleted = del.execute([document_id])?;
         Ok(deleted as u32)
     }
 }

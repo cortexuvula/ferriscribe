@@ -52,11 +52,11 @@ impl AuditRepo {
         resource: &str,
         details: Option<&str>,
     ) -> DbResult<i64> {
-        conn.execute(
+        let mut stmt = conn.prepare_cached(
             "INSERT INTO audit_log (action, actor, resource, details)
              VALUES (?1, ?2, ?3, ?4)",
-            rusqlite::params![action, actor, resource, details],
         )?;
+        stmt.execute(rusqlite::params![action, actor, resource, details])?;
         Ok(conn.last_insert_rowid())
     }
 

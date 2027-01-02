@@ -1,4 +1,5 @@
 <script lang="ts">
+  import { onDestroy } from 'svelte';
   import { pushOverlay, isTopmostOverlay, trapTabWithin } from '../stores/overlay';
   import { recordings } from '../stores/recordings.svelte';
   import { sanitizedErr } from '../utils/sanitizedErr';
@@ -26,6 +27,10 @@
   /// counts, and a slow count for date A landing after date B's would
   /// display A's N under B's heading.
   let previewRequestId = 0;
+  let mounted = true;
+  onDestroy(() => {
+    mounted = false;
+  });
 
   let root: HTMLElement | undefined = $state();
   let unregister: (() => void) | null = null;
@@ -83,11 +88,11 @@
     previewCount = null;
     try {
       const count = await recordings.countTrashedOnDate(chosenDay);
-      if (token !== previewRequestId) return;
+      if (!mounted || token !== previewRequestId) return;
       previewCount = count;
       phase = 'preview';
     } catch (err) {
-      if (token !== previewRequestId) return;
+      if (!mounted || token !== previewRequestId) return;
       console.error('Failed to count trashed recordings by date:', sanitizedErr(err));
       errorMsg = "Couldn't count recordings. Try again.";
       phase = 'idle';
@@ -118,15 +123,18 @@
       const noun = actual === 1 ? 'recording' : 'recordings';
       // Actual vs preview: a purge or concurrent restore may have changed
       // the candidate set between the two calls — report both honestly.
+      // Announce even if the parent's `$effect` already auto-closed this
+      // dialog after restoring the last item in Trash (`trashedTotal === 0`).
       const missing = previewCount - actual;
       onAnnounce(
         missing > 0
           ? `${actual} ${noun} restored to Active. ${missing} ${missing === 1 ? 'was' : 'were'} no longer in Trash.`
           : `${actual} ${noun} restored to Active.`,
       );
-      onClose();
+      if (mounted) onClose();
     } catch (err) {
       console.error('Failed to restore recordings by date:', sanitizedErr(err));
+      if (!mounted) return;
       // Keep the date + dialog — but the stored preview may be stale (the
       // purge that caused the mismatch may have happened before a retry),
       // so it is invalidated and re-queried here: the next Restore click
@@ -139,7 +147,7 @@
   function handleKeydown(e: KeyboardEvent) {
     if (!root) return;
     if (e.key === 'Escape') {
-      if (!isTopmostOverlay(root)) return;
+      if (phase === 'restoring' || !isTopmostOverlay(root)) return;
       onClose();
       return;
     }

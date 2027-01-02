@@ -340,4 +340,31 @@ describe('AudioStore', () => {
       vi.useRealTimers();
     }
   });
+
+  it('clearLastRecordingIf resets stopped state to idle when matching, while leaving live capture and unrelated recordings untouched', async () => {
+    await audio.startRecording();
+    await audio.stop();
+    expect(audio.state.state).toBe('stopped');
+    expect(audio.state.lastRecordingId).toBe('rec-123');
+    expect(audio.state.lastRecordingHealth).not.toBeNull();
+
+    // Non-matching ID leaves stopped state intact.
+    audio.clearLastRecordingIf(['other-id']);
+    expect(audio.state.state).toBe('stopped');
+    expect(audio.state.lastRecordingId).toBe('rec-123');
+
+    // Matching ID clears id + health and resets 'stopped' -> 'idle'.
+    audio.clearLastRecordingIf(['rec-123']);
+    expect(audio.state.state).toBe('idle');
+    expect(audio.state.lastRecordingId).toBeNull();
+    expect(audio.state.lastRecordingHealth).toBeNull();
+
+    // Live capture ('recording' / 'paused') is never cleared.
+    await audio.startRecording();
+    expect(audio.state.state).toBe('recording');
+    audio.clearLastRecordingIf(['rec-123']);
+    expect(audio.state.state).toBe('recording');
+    expect(audio.state.lastRecordingId).toBe('rec-123');
+    audio.destroy();
+  });
 });
