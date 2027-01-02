@@ -883,20 +883,36 @@ pub fn retention_sweep_tick_full<R: tauri::Runtime>(
     if (purged_count > 0 || trashed_count > 0)
         && let Some(app) = app_handle
     {
-        use tauri::Emitter as _;
+        use tauri::{Emitter as _, Manager as _};
+        let purged_id_strs: Vec<String> = tick_outcome
+            .purged_ids
+            .iter()
+            .map(|id| id.to_string())
+            .collect();
+        let trashed_id_strs: Vec<String> = tick_outcome
+            .trashed_ids
+            .iter()
+            .map(|id| id.to_string())
+            .collect();
+        // L6d + M9: cancel any in-flight pipelines/generations for newly
+        // purged or auto-trashed recordings, and broadcast SSE content-change
+        // notifications when this machine is acting as the Office Server.
+        if let Some(state) = app.try_state::<crate::state::AppState>() {
+            let mut affected_ids = Vec::with_capacity(purged_id_strs.len() + trashed_id_strs.len());
+            affected_ids.extend(purged_id_strs.iter().cloned());
+            affected_ids.extend(trashed_id_strs.iter().cloned());
+            crate::commands::recordings::cancel_active_work_for_recordings(
+                &state.pipeline_cancels,
+                &state.generation_locks,
+                &affected_ids,
+            );
+            state.notify_content_changed("*");
+        }
         let payload = RecordingsRetentionUpdatedEvent {
             purged_count,
             trashed_count,
-            purged_ids: tick_outcome
-                .purged_ids
-                .iter()
-                .map(|id| id.to_string())
-                .collect(),
-            trashed_ids: tick_outcome
-                .trashed_ids
-                .iter()
-                .map(|id| id.to_string())
-                .collect(),
+            purged_ids: purged_id_strs,
+            trashed_ids: trashed_id_strs,
         };
         if let Err(e) = app.emit("recordings-retention-updated", &payload) {
             tracing::warn!(
@@ -979,14 +995,21 @@ fn purge_tombstone_batch(
     // the row's current binding before binding it to the immutable
     // intent; unqualified rows get explicit unbound intents.
     let qualified = crate::cleanup_drain::qualify_cleanup_proofs(conn, data_dir, &ids);
-    // #6-LOW-12: defer legacy FE1 candidates that hit a transient keychain
-    // error so they stay in Trash for retry on the next tick instead of
-    // downgrading permanently into unrecoverable plain `Unbound` intents.
-    let eligible_ids: Vec<uuid::Uuid> = if qualified.deferred_keychain_ids.is_empty() {
+    // H2 / #6-LOW-12: defer legacy/non-finalized candidates that hit any
+    // transient preflight failure (locked keychain, busy artifact guard,
+    // unmounted parent directory, transient IO) so they stay in Trash for
+    // retry on the next tick instead of downgrading permanently into
+    // unrecoverable plain `Unbound` intents.
+    let eligible_ids: Vec<uuid::Uuid> = if qualified.deferred_transient.is_empty() {
         ids
     } else {
+        let deferred_ids: std::collections::HashSet<Uuid> = qualified
+            .deferred_transient
+            .iter()
+            .map(|(id, _)| *id)
+            .collect();
         ids.into_iter()
-            .filter(|id| !qualified.deferred_keychain_ids.contains(id))
+            .filter(|id| !deferred_ids.contains(id))
             .collect()
     };
     if eligible_ids.is_empty() {
@@ -1000,24 +1023,27 @@ fn purge_tombstone_batch(
     // stale copies of these recordings. Id + timestamp only — no PHI.
     // The richer outcome carries the CURRENT committed (id, audio_path)
     // pairs and the durable immutable cleanup intents — never the stale
-    // listing.
-    let outcome = match RecordingsRepo::purge_soft_deleted_older_than_with_ledger_outcome_qualified(
-        conn,
-        &eligible_ids,
-        trash_days,
-        chrono::Utc::now(),
-        &qualified.proofs,
-    ) {
-        Ok(outcome) => outcome,
-        Err(e) => {
-            tracing::warn!(
-                error_kind = db_error_kind(&e),
-                sqlite_extended_code = db_error_sqlite_code(&e),
-                "tombstone sweeper failed"
-            );
-            return Vec::new();
-        }
-    };
+    // listing. L5a: canonical-alias surviving owners discovered during
+    // preflight are excluded so no stale Blocked intent is enqueued.
+    let outcome =
+        match RecordingsRepo::purge_soft_deleted_older_than_with_ledger_outcome_qualified_excluding(
+            conn,
+            &eligible_ids,
+            trash_days,
+            chrono::Utc::now(),
+            &qualified.proofs,
+            &qualified.alias_owned_paths,
+        ) {
+            Ok(outcome) => outcome,
+            Err(e) => {
+                tracing::warn!(
+                    error_kind = db_error_kind(&e),
+                    sqlite_extended_code = db_error_sqlite_code(&e),
+                    "tombstone sweeper failed"
+                );
+                return Vec::new();
+            }
+        };
 
     let purged_ids: Vec<uuid::Uuid> = outcome.purged.iter().map(|(id, _)| *id).collect();
     // #6-MED-7: clean up legacy `orphaned_transcripts/{id}.{enc,txt}` for
@@ -1067,6 +1093,49 @@ pub struct TrashPurgeOutcome {
     /// or the obligation is legacy-unbound with a present file. Bounded
     /// categories/counts only — never paths, PHI, or error payloads.
     pub cleanup_blocked: bool,
+    /// Authoritative count of mid-encryption trashed rows still in Trash
+    /// immediately after the purge transaction commits (M4).
+    pub remaining_protected: u32,
+    /// PHI-safe per-category counts of blocked cleanup intents (Improvement 3).
+    pub blocked_by_category: std::collections::BTreeMap<String, u32>,
+}
+
+/// Map a batch of transient preflight deferrals on legacy/non-finalized rows
+/// to a single, actionable, PHI-safe error before any DB deletion runs (H2).
+fn transient_preflight_error(
+    deferred: &[(Uuid, crate::cleanup_drain::TransientDeferReason)],
+) -> medical_core::error::AppError {
+    use crate::cleanup_drain::TransientDeferReason;
+    if deferred
+        .iter()
+        .any(|(_, r)| *r == TransientDeferReason::KeychainUnavailable)
+    {
+        return medical_core::error::AppError::security(
+            "Keychain unavailable — cannot verify encrypted audio for purge. Please unlock your keychain and try again."
+                .to_string(),
+        );
+    }
+    if deferred
+        .iter()
+        .any(|(_, r)| *r == TransientDeferReason::ArtifactGuardBusy)
+    {
+        return medical_core::error::AppError::audio(
+            "Audio files are temporarily busy with maintenance or backup — please try again in a moment."
+                .to_string(),
+        );
+    }
+    if deferred
+        .iter()
+        .any(|(_, r)| *r == TransientDeferReason::ParentUnavailable)
+    {
+        return medical_core::error::AppError::audio(
+            "Audio storage folder is currently unavailable — reconnect the storage location and try again."
+                .to_string(),
+        );
+    }
+    medical_core::error::AppError::audio(
+        "Could not read audio files to verify purge — please try again in a moment.".to_string(),
+    )
 }
 
 /// Manual "Purge Now" (see the Trash panel): permanently delete the EXACT
@@ -1095,23 +1164,25 @@ pub fn purge_trash_snapshot(
     snapshot: &[medical_db::recordings::TrashPurgeSnapshotCandidate],
 ) -> medical_core::error::AppResult<TrashPurgeOutcome> {
     let conn = db.conn()?;
-    // Stage10 C2 qualified preflight (guarded, outside the purge tx).
-    let ids: Vec<Uuid> = snapshot.iter().map(|c| c.id).collect();
-    let qualified = crate::cleanup_drain::qualify_cleanup_proofs(&conn, data_dir, &ids);
-    // #6-LOW-12: refuse to purge a legacy FE1 candidate when the keychain is
-    // temporarily unavailable, rather than permanently downgrading it to an
-    // unrecoverable plain `Unbound` intent.
-    if !qualified.deferred_keychain_ids.is_empty() {
-        return Err(medical_core::error::AppError::security(
-            "Keychain unavailable — cannot verify encrypted audio for purge. Please unlock your keychain and try again.".to_string(),
-        ));
+    // Stage10 C2 + H2 qualified preflight (guarded, outside the purge tx,
+    // filtered by exact snapshot tombstone eligibility).
+    let qualified =
+        crate::cleanup_drain::qualify_snapshot_cleanup_proofs(&conn, data_dir, snapshot);
+    // H2 / #6-LOW-12: refuse to purge a legacy/non-finalized candidate when
+    // preflight hit a transient failure (locked keychain, busy artifact guard,
+    // unmounted parent directory, transient IO) rather than permanently
+    // downgrading it to an unrecoverable plain `Unbound` intent.
+    if !qualified.deferred_transient.is_empty() {
+        return Err(transient_preflight_error(&qualified.deferred_transient));
     }
     // Vectors + rows + ledger + FTS + durable immutable cleanup intents:
-    // one tx.
-    let outcome = RecordingsRepo::purge_soft_deleted_snapshot_with_ledger_qualified(
+    // one tx. L5a: canonical-alias surviving owners discovered during
+    // preflight are excluded so no stale Blocked intent is enqueued.
+    let outcome = RecordingsRepo::purge_soft_deleted_snapshot_with_ledger_qualified_excluding(
         &conn,
         snapshot,
         &qualified.proofs,
+        &qualified.alias_owned_paths,
     )?;
     let purged_ids: Vec<Uuid> = outcome.purged.iter().map(|(id, _)| *id).collect();
     // #6-MED-7: clean up legacy `orphaned_transcripts/{id}.{enc,txt}` for
@@ -1134,6 +1205,7 @@ pub fn purge_trash_snapshot(
     tracing::info!(
         purged = purged_ids.len(),
         protected = outcome.protected.len(),
+        remaining_protected = outcome.remaining_protected,
         changed = outcome.changed.len(),
         cleanup_pending = summary.pending > 0,
         cleanup_blocked = summary.blocked > 0,
@@ -1145,6 +1217,8 @@ pub fn purge_trash_snapshot(
         changed: outcome.changed,
         cleanup_pending: summary.pending > 0,
         cleanup_blocked: summary.blocked > 0,
+        remaining_protected: outcome.remaining_protected,
+        blocked_by_category: summary.blocked_by_category,
     })
 }
 
@@ -1189,10 +1263,20 @@ pub fn pending_file_removals_sweep(conn: &medical_db::Connection, data_dir: &Pat
 }
 
 /// Called under the mutation lease. Include tombstones, sync rows still
-/// missing a path, and aliases that resolve to the same file.
+/// missing a path, aliases that resolve to the same file, AND any queued
+/// `pending_file_removals` cleanup intents (M3 — fails closed on corrupt
+/// queue so `orphaned_enc_sweep` can never bypass Stage10 C2 `Unbound` /
+/// `Blocked` guards on `{uuid}.enc` artifacts).
 fn enc_currently_owned(db: &Database, id: Uuid, path: &Path) -> medical_db::DbResult<bool> {
     let conn = db.conn()?;
     let canonical = path.canonicalize().ok();
+    let matches_target = |candidate: &Path| -> bool {
+        candidate == path
+            || candidate.file_name() == path.file_name()
+            || canonical
+                .as_ref()
+                .is_some_and(|target| candidate.canonicalize().as_ref().ok() == Some(target))
+    };
     let mut stmt = conn.prepare("SELECT id, audio_path FROM recordings")?;
     let mut rows = stmt.query([])?;
     while let Some(row) = rows.next()? {
@@ -1202,21 +1286,45 @@ fn enc_currently_owned(db: &Database, id: Uuid, path: &Path) -> medical_db::DbRe
         let Some(stored) = row.get::<_, Option<String>>(1)?.filter(|p| !p.is_empty()) else {
             continue;
         };
-        let owner = Path::new(&stored);
-        if owner == path
-            || owner.file_name() == path.file_name()
-            || canonical
-                .as_ref()
-                .is_some_and(|target| owner.canonicalize().as_ref().ok() == Some(target))
-        {
+        if matches_target(Path::new(&stored)) {
             return Ok(true);
+        }
+    }
+    // M3: fail closed if `pending_file_removals` is unreadable/corrupt, and
+    // treat every queued cleanup intent (by recording_id, path, or target
+    // proof path) as owning the artifact so `cleanup_drain` remains the sole
+    // destructive authority over queued `{uuid}.enc` files.
+    let pending = ContentSyncRepo::get_pending_file_removals(&conn)?;
+    for intent in &pending {
+        if intent.recording_id == Some(id) || matches_target(Path::new(&intent.path)) {
+            return Ok(true);
+        }
+        match &intent.target {
+            CleanupTarget::File(proof) => {
+                let target_path = Path::new(&proof.canonical_parent).join(&proof.entry_name);
+                if matches_target(&target_path) {
+                    return Ok(true);
+                }
+            }
+            CleanupTarget::Missing {
+                canonical_parent,
+                entry_name,
+            } => {
+                if !canonical_parent.is_empty() && !entry_name.is_empty() {
+                    let target_path = Path::new(canonical_parent).join(entry_name);
+                    if matches_target(&target_path) {
+                        return Ok(true);
+                    }
+                }
+            }
+            CleanupTarget::Unbound => {}
         }
     }
     Ok(false)
 }
 
 /// Delete `.enc` sync artifacts in the recordings dir that no row's
-/// `audio_path` references.
+/// `audio_path` and no queued `pending_file_removals` intent references.
 ///
 /// `{uuid}.enc` files are written exclusively by the audio sync paths (the
 /// server-side PUT handler and the client-side fetch), each of which sets
@@ -1229,6 +1337,12 @@ fn enc_currently_owned(db: &Database, id: Uuid, path: &Path) -> medical_db::DbRe
 /// `audio_path`, so a rowless file is never servable — deleting it cannot
 /// break a live recording; a live row whose fetch crashed mid-way simply
 /// re-fetches.
+///
+/// Excludes `pending_file_removals` (M3, mirroring `orphaned_wav_sweep`'s
+/// `#6-HIGH-2` guard) and fails closed if the queue is corrupt/unreadable so
+/// `orphaned_enc_sweep` can never bypass `cleanup_drain`'s Stage10 C2
+/// `Unbound`/`Blocked` safety guards. Uses `symlink_metadata()` and skips
+/// symlinks and non-regular files.
 ///
 /// Only files whose stem parses as a UUID (our naming convention — never a
 /// user-named file) are touched, and only when modified more than 10
@@ -1249,10 +1363,13 @@ fn orphaned_enc_sweep_with_hook(
         Err(_) => return, // dir doesn't exist yet — nothing to sweep
     };
 
-    // Basenames every row references (basename compare — stored paths may
-    // be absolute while we list the dir directly). Tombstoned rows count
-    // too: their audio is the 30-day purge's business, not ours.
-    let known: std::collections::HashSet<String> = {
+    // Basenames and canonical paths referenced by ANY DB row OR ANY queued
+    // `pending_file_removals` intent (M3). Tombstoned rows count too: their
+    // audio is the purge pipeline's business, not ours.
+    let (known_names, known_canonical): (
+        std::collections::HashSet<String>,
+        std::collections::HashSet<PathBuf>,
+    ) = {
         let conn = match db.conn() {
             Ok(c) => c,
             Err(e) => {
@@ -1264,36 +1381,71 @@ fn orphaned_enc_sweep_with_hook(
                 return;
             }
         };
+        let mut names = std::collections::HashSet::new();
+        let mut canonicals = std::collections::HashSet::new();
         // Read both ownership sources in one snapshot. Synced recordings can
         // have an empty audio_path until their separate audio fetch completes.
         // Any prepare/query/decode error makes ownership uncertain: fail closed,
         // never fall back to a partial set (and never flatten away row errors).
-        match conn
+        let query_res = conn
             .prepare("SELECT id, audio_path FROM recordings")
             .and_then(|mut stmt| {
-                let mut out = std::collections::HashSet::new();
                 let rows = stmt.query_map([], |row| {
                     Ok((row.get::<_, String>(0)?, row.get::<_, Option<String>>(1)?))
                 })?;
                 for row in rows {
                     let (id, path) = row?;
-                    out.insert(format!("{id}.enc"));
-                    if let Some(name) = path.as_deref().and_then(|p| Path::new(p).file_name()) {
-                        out.insert(name.to_string_lossy().into_owned());
+                    names.insert(format!("{id}.enc"));
+                    if let Some(p) = path.as_deref().filter(|p| !p.is_empty()) {
+                        insert_known_audio_path(Path::new(p), &mut names, &mut canonicals);
                     }
                 }
-                Ok(out)
-            }) {
-            Ok(set) => set,
+                Ok(())
+            });
+        if let Err(e) = query_res {
+            tracing::warn!(
+                error_kind = rusqlite_error_kind(&e),
+                sqlite_extended_code = rusqlite_error_code(&e),
+                "orphan enc sweep: ownership query failed; skipping sweep"
+            );
+            return;
+        }
+        // M3: fail closed if `pending_file_removals` is unreadable/corrupt,
+        // and exclude every queued intent's recording ID, path, and proof path.
+        let pending = match ContentSyncRepo::get_pending_file_removals(&conn) {
+            Ok(q) => q,
             Err(e) => {
                 tracing::warn!(
-                    error_kind = rusqlite_error_kind(&e),
-                    sqlite_extended_code = rusqlite_error_code(&e),
-                    "orphan enc sweep: ownership query failed; skipping sweep"
+                    error_kind = db_error_kind(&e),
+                    sqlite_extended_code = db_error_sqlite_code(&e),
+                    "orphan enc sweep: pending_file_removals read failed; skipping sweep"
                 );
                 return;
             }
+        };
+        for intent in &pending {
+            if let Some(rid) = intent.recording_id {
+                names.insert(format!("{rid}.enc"));
+            }
+            insert_known_audio_path(Path::new(&intent.path), &mut names, &mut canonicals);
+            match &intent.target {
+                CleanupTarget::File(proof) => {
+                    let target_path = Path::new(&proof.canonical_parent).join(&proof.entry_name);
+                    insert_known_audio_path(&target_path, &mut names, &mut canonicals);
+                }
+                CleanupTarget::Missing {
+                    canonical_parent,
+                    entry_name,
+                } => {
+                    if !canonical_parent.is_empty() && !entry_name.is_empty() {
+                        let target_path = Path::new(canonical_parent).join(entry_name);
+                        insert_known_audio_path(&target_path, &mut names, &mut canonicals);
+                    }
+                }
+                CleanupTarget::Unbound => {}
+            }
         }
+        (names, canonicals)
     };
 
     after_snapshot();
@@ -1301,6 +1453,13 @@ fn orphaned_enc_sweep_with_hook(
     let mut removed = 0usize;
     for entry in dir.flatten() {
         let path = entry.path();
+        // M3: never follow symlinks or touch non-regular entries.
+        let Ok(meta) = std::fs::symlink_metadata(&path) else {
+            continue;
+        };
+        if meta.file_type().is_symlink() || !meta.is_file() {
+            continue;
+        }
         if path.extension().and_then(|e| e.to_str()) != Some("enc") {
             continue;
         }
@@ -1317,12 +1476,17 @@ fn orphaned_enc_sweep_with_hook(
             Some(n) => n.to_string_lossy().into_owned(),
             None => continue,
         };
-        if known.contains(&name) {
-            continue; // a row (live or trashed) references this file
+        if known_names.contains(&name) {
+            continue; // a row (live or trashed) or cleanup intent references this file
+        }
+        if let Ok(canon) = std::fs::canonicalize(&path)
+            && known_canonical.contains(&canon)
+        {
+            continue;
         }
         // Age guard: an in-flight fetch/upload may have written the file
         // before its row update landed.
-        let mtime = entry.metadata().and_then(|m| m.modified()).ok();
+        let mtime = meta.modified().ok();
         if let Some(t) = mtime
             && now.duration_since(t).unwrap_or(Duration::ZERO) < Duration::from_secs(600)
         {
@@ -3313,8 +3477,8 @@ mod tests {
         let (rec, other) = {
             let conn = db.conn().expect("conn");
             set_retention_days(&conn, None);
-            let rec = seed_purge_now_row(&conn, "chunks.wav", "/never/audio.wav".into(), 0);
-            let other = seed_purge_now_row(&conn, "other.wav", "/never/other.wav".into(), 0);
+            let rec = seed_purge_now_row(&conn, "chunks.wav", tmp.path().join("audio.wav"), 0);
+            let other = seed_purge_now_row(&conn, "other.wav", tmp.path().join("other.wav"), 0);
             seed_chunks(&conn, &rec.id.to_string(), 2);
             seed_chunks(&conn, &other.id.to_string(), 1);
             (rec, other)
@@ -3359,7 +3523,7 @@ mod tests {
         let rec = {
             let conn = db.conn().expect("conn");
             set_retention_days(&conn, None);
-            let rec = seed_purge_now_row(&conn, "drift.wav", "/never/drift.wav".into(), 0);
+            let rec = seed_purge_now_row(&conn, "drift.wav", tmp.path().join("drift.wav"), 0);
             seed_chunks(&conn, &rec.id.to_string(), 2);
             // Inject the drift with the LEGITIMATE FTS 'delete' command (the
             // exact state a historical de-index leaves): the chunk row
@@ -4948,6 +5112,391 @@ mod tests {
             let st = AudioArtifactsRepo::state(&conn, &rec.id).unwrap().unwrap();
             assert_eq!(st.lifecycle, AudioLifecycle::Finalized);
             assert!(st.ciphertext_sha256.is_some());
+        }
+    }
+
+    /// H1 end-to-end backend test: when `shred_and_unlink` fails on unlink
+    /// (e.g., read-only parent directory `EACCES`), the original bytes stay
+    /// intact (`cleanup_pending == true`, `cleanup_blocked == false`), and
+    /// once permissions recover `pending_file_removals_sweep` succeeds cleanly.
+    #[cfg(unix)]
+    #[test]
+    fn h1_shred_unlink_failure_recovers_via_pending_file_removals_sweep() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let rec_dir = tmp.path().join("readonly_parent");
+        std::fs::create_dir(&rec_dir).unwrap();
+        let audio = rec_dir.join("visit-ro.wav");
+        let orig_bytes = b"RIFF plaintext audio under read-only parent";
+        std::fs::write(&audio, orig_bytes).unwrap();
+
+        let db = Database::open_in_memory().expect("db");
+        let rec = {
+            let conn = db.conn().expect("conn");
+            set_retention_days(&conn, None);
+            seed_purge_now_row(&conn, "visit-ro.wav", audio.clone(), 0)
+        };
+        let (snapshot, _) = {
+            let conn = db.conn().expect("conn");
+            RecordingsRepo::list_soft_deleted_snapshot(&conn).expect("snap")
+        };
+
+        // Make parent directory read+execute only (0o500): file itself is
+        // readable/writable, so preflight qualifies it, while `unlinkat` fails
+        // with EACCES.
+        std::fs::set_permissions(&rec_dir, std::fs::Permissions::from_mode(0o500)).unwrap();
+        struct RestorePerms(PathBuf);
+        impl Drop for RestorePerms {
+            fn drop(&mut self) {
+                let _ = std::fs::set_permissions(&self.0, std::fs::Permissions::from_mode(0o700));
+            }
+        }
+        let restore_guard = RestorePerms(rec_dir.clone());
+
+        let outcome = purge_trash_snapshot(&db, tmp.path(), &snapshot).expect("purge commits");
+        assert_eq!(outcome.purged, vec![rec.id]);
+        assert!(
+            outcome.cleanup_pending,
+            "EACCES on unlink must leave cleanup pending"
+        );
+        assert!(
+            !outcome.cleanup_blocked,
+            "EACCES on unlink must NOT permanently block"
+        );
+        assert!(
+            audio.exists(),
+            "file remains on disk while parent is read-only"
+        );
+        assert_eq!(
+            std::fs::read(&audio).unwrap(),
+            orig_bytes,
+            "H1: failed unlink must preserve original bytes so retry SHA-256 matches"
+        );
+
+        // Restore write permission on parent directory and retry drain.
+        drop(restore_guard);
+        let conn = db.conn().expect("conn");
+        pending_file_removals_sweep(&conn, tmp.path());
+        assert!(!audio.exists(), "retry drain must unlink and shred cleanly");
+        assert!(
+            ContentSyncRepo::get_pending_file_removals(&conn)
+                .expect("queue")
+                .is_empty(),
+            "retry drain must ack the intent"
+        );
+    }
+
+    /// H2: Legacy (non-finalized) recordings defer on `Busy` artifact guard
+    /// and `ParentNotFound` (unmounted dir) rather than silently downgrading
+    /// into permanently-blocked plain `Unbound` intents.
+    #[test]
+    fn h2_legacy_rows_defer_on_busy_guard_and_unmounted_parent() {
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let legacy_audio = tmp.path().join("legacy-busy.wav");
+        std::fs::write(&legacy_audio, b"RIFF legacy busy test").unwrap();
+        let unmounted_audio = tmp
+            .path()
+            .join("unmounted-drive")
+            .join("legacy-unmounted.wav");
+
+        let db = Database::open_in_memory().expect("db");
+        let (busy_rec, unmounted_rec) = {
+            let conn = db.conn().expect("conn");
+            set_retention_days(&conn, None);
+            let busy_rec = seed_days_old(&conn, 100, "legacy-busy.wav", legacy_audio.clone());
+            seed_aged_tombstone(&conn, &busy_rec, 40);
+            let unmounted_rec =
+                seed_days_old(&conn, 100, "legacy-unmounted.wav", unmounted_audio.clone());
+            seed_aged_tombstone(&conn, &unmounted_rec, 40);
+            (busy_rec, unmounted_rec)
+        };
+
+        // 1. Busy artifact guard (e.g. concurrent backup holding Capture):
+        //    manual purge aborts cleanly BEFORE DB deletion; auto-purge skips it.
+        {
+            let _capture = try_acquire_artifact_guard(tmp.path(), ArtifactAccess::Capture)
+                .expect("capture guard");
+            let busy_snap = {
+                let conn = db.conn().expect("conn");
+                let (all, _) = RecordingsRepo::list_soft_deleted_snapshot(&conn).expect("snap");
+                all.into_iter()
+                    .filter(|c| c.id == busy_rec.id)
+                    .collect::<Vec<_>>()
+            };
+            let err = purge_trash_snapshot(&db, tmp.path(), &busy_snap)
+                .expect_err("busy guard on legacy row must abort manual purge");
+            assert_eq!(err.kind_str(), "Audio");
+
+            let conn = db.conn().expect("conn");
+            assert!(row_exists(&conn, busy_rec.id), "row kept in Trash");
+            assert!(legacy_audio.exists(), "audio untouched");
+            assert!(
+                ContentSyncRepo::get_pending_file_removals(&conn)
+                    .expect("queue")
+                    .is_empty(),
+                "zero plain Unbound intents enqueued"
+            );
+
+            // Auto-purge defers legacy candidate under Busy guard too.
+            let listing =
+                RecordingsRepo::list_soft_deleted_older_than(&conn, 30, chrono::Utc::now())
+                    .expect("list");
+            let purged = purge_tombstone_batch(&conn, &listing, 30, tmp.path());
+            assert!(
+                purged.is_empty(),
+                "legacy rows deferred while busy/unmounted"
+            );
+            assert!(
+                ContentSyncRepo::get_pending_file_removals(&conn)
+                    .expect("queue")
+                    .is_empty()
+            );
+        }
+
+        // 2. Unmounted parent dir (`ParentNotFound`) on legacy row:
+        //    manual purge aborts cleanly BEFORE DB deletion.
+        let unmounted_snap = {
+            let conn = db.conn().expect("conn");
+            let (all, _) = RecordingsRepo::list_soft_deleted_snapshot(&conn).expect("snap");
+            all.into_iter()
+                .filter(|c| c.id == unmounted_rec.id)
+                .collect::<Vec<_>>()
+        };
+        let err = purge_trash_snapshot(&db, tmp.path(), &unmounted_snap)
+            .expect_err("unmounted parent on legacy row must abort manual purge");
+        assert_eq!(err.kind_str(), "Audio");
+        {
+            let conn = db.conn().expect("conn");
+            assert!(row_exists(&conn, unmounted_rec.id));
+            assert!(
+                ContentSyncRepo::get_pending_file_removals(&conn)
+                    .expect("queue")
+                    .is_empty()
+            );
+        }
+    }
+
+    /// H2 eligibility filter: an already-restored legacy FE1 row still present
+    /// in a stale snapshot must NEVER be opened/decrypted or abort purging
+    /// other eligible Trash rows when the keychain is locked.
+    #[test]
+    fn h2_restored_legacy_fe1_under_locked_keychain_does_not_abort_eligible_rows() {
+        struct DenyAllKeychain;
+        impl medical_security::keychain::SecretProvider for DenyAllKeychain {
+            fn get_secret(
+                &self,
+                account: &str,
+            ) -> medical_security::keychain::KeychainResult<Option<[u8; 32]>> {
+                Err(medical_security::keychain::KeychainError::Access(format!(
+                    "locked: {account}"
+                )))
+            }
+            fn set_secret(
+                &self,
+                account: &str,
+                _secret: [u8; 32],
+            ) -> medical_security::keychain::KeychainResult<()> {
+                Err(medical_security::keychain::KeychainError::Access(format!(
+                    "locked: {account}"
+                )))
+            }
+            fn delete_secret(
+                &self,
+                account: &str,
+            ) -> medical_security::keychain::KeychainResult<()> {
+                Err(medical_security::keychain::KeychainError::Access(format!(
+                    "locked: {account}"
+                )))
+            }
+        }
+
+        let _lock = medical_security::keychain::serial_test_lock();
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let restored_fe1 = tmp.path().join("restored-fe1.wav");
+        let eligible_plain = tmp.path().join("eligible-plain.wav");
+
+        medical_security::keychain::with_test_provider(
+            medical_security::keychain::TestProvider::fixed_db_key([0x66u8; 32]),
+            || {
+                medical_security::file_crypto::encrypt_file(&restored_fe1, b"RIFF restored FE1")
+                    .expect("encrypt");
+            },
+        );
+        std::fs::write(&eligible_plain, b"RIFF eligible plain").unwrap();
+
+        let db = Database::open_in_memory().expect("db");
+        let (restored_rec, eligible_rec) = {
+            let conn = db.conn().expect("conn");
+            set_retention_days(&conn, None);
+            let r1 = seed_purge_now_row(&conn, "restored-fe1.wav", restored_fe1.clone(), 0);
+            let r2 = seed_purge_now_row(&conn, "eligible-plain.wav", eligible_plain.clone(), 0);
+            (r1, r2)
+        };
+
+        // Preview snapshot contains BOTH rows.
+        let (snapshot, _) = {
+            let conn = db.conn().expect("conn");
+            RecordingsRepo::list_soft_deleted_snapshot(&conn).expect("snap")
+        };
+        assert_eq!(snapshot.len(), 2);
+
+        // User restores the legacy FE1 row before clicking Confirm.
+        {
+            let conn = db.conn().expect("conn");
+            RecordingsRepo::restore(&conn, &restored_rec.id).expect("restore");
+        }
+
+        // Under a locked keychain, purging the stale snapshot must succeed:
+        // restored_rec is reported as `changed` (never touched by preflight),
+        // while eligible_rec is purged cleanly!
+        medical_security::keychain::with_test_provider(DenyAllKeychain, || {
+            let outcome = purge_trash_snapshot(&db, tmp.path(), &snapshot)
+                .expect("restored legacy FE1 must not abort purge of eligible rows");
+            assert_eq!(outcome.purged, vec![eligible_rec.id]);
+            assert_eq!(outcome.changed, vec![restored_rec.id]);
+            assert!(!eligible_plain.exists(), "eligible audio removed");
+            assert!(restored_fe1.exists(), "restored audio untouched");
+        });
+    }
+
+    /// L5a + M4: canonical-alias surviving owner excludes the aliased path
+    /// from `pending_file_removals` during `purge_trash_snapshot` (zero
+    /// `cleanup_blocked`, surviving file intact), and `remaining_protected`
+    /// reports pre-existing mid-encryption trashed rows honestly.
+    #[test]
+    fn l5a_alias_owner_excluded_and_m4_remaining_protected_reported() {
+        let tmp = tempfile::tempdir().expect("tempdir");
+        std::fs::create_dir(tmp.path().join("dot")).unwrap();
+        let real_audio = tmp.path().join("shared-alias.wav");
+        let alias_audio = tmp.path().join("dot/../shared-alias.wav");
+        std::fs::write(&real_audio, b"RIFF shared canonical audio").unwrap();
+
+        let db = Database::open_in_memory().expect("db");
+        let (purged_rec, active_owner, encrypting_trashed) = {
+            let conn = db.conn().expect("conn");
+            set_retention_days(&conn, None);
+            // Trashed row uses real path; surviving active owner uses canonical alias.
+            let p = seed_purge_now_row(&conn, "shared-alias.wav", real_audio.clone(), 0);
+            let active = seed_days_old(&conn, 1, "shared-alias-2.wav", alias_audio);
+            let enc = seed_purge_now_row(
+                &conn,
+                "still-encrypting.wav",
+                tmp.path().join("still-encrypting.wav"),
+                0,
+            );
+            conn.execute(
+                "UPDATE recordings SET encryption_pending = 1 WHERE id = ?1",
+                [enc.id.to_string()],
+            )
+            .unwrap();
+            (p, active, enc)
+        };
+
+        let (snapshot, preview_protected) = {
+            let conn = db.conn().expect("conn");
+            RecordingsRepo::list_soft_deleted_snapshot(&conn).expect("snap")
+        };
+        assert_eq!(preview_protected, 1);
+        assert_eq!(snapshot.len(), 1);
+        assert_eq!(snapshot[0].id, purged_rec.id);
+
+        let outcome = purge_trash_snapshot(&db, tmp.path(), &snapshot).expect("purge ok");
+        assert_eq!(outcome.purged, vec![purged_rec.id]);
+        assert!(!outcome.cleanup_pending);
+        assert!(
+            !outcome.cleanup_blocked,
+            "alias-owned path must not enqueue blocked intent"
+        );
+        assert!(outcome.blocked_by_category.is_empty());
+        assert_eq!(
+            outcome.remaining_protected, 1,
+            "M4: pre-existing encrypting trashed row must be reported in remaining_protected"
+        );
+        assert!(
+            real_audio.exists(),
+            "surviving alias owner's audio preserved"
+        );
+
+        let conn = db.conn().expect("conn");
+        assert!(row_exists(&conn, active_owner.id));
+        assert!(row_exists(&conn, encrypting_trashed.id));
+        assert!(
+            ContentSyncRepo::get_pending_file_removals(&conn)
+                .expect("queue")
+                .is_empty(),
+            "L5a: no stale Blocked intent enqueued for alias-owned path"
+        );
+    }
+
+    /// M3: `orphaned_enc_sweep` must preserve `{uuid}.enc` artifacts queued in
+    /// `pending_file_removals` (including blocked legacy/unbound intents),
+    /// skip symlinks, and fail closed when `pending_file_removals` is corrupt.
+    #[test]
+    fn m3_orphaned_enc_sweep_protects_queued_intents_symlinks_and_corrupt_queue() {
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let recordings_dir = tmp.path().join("recordings");
+        std::fs::create_dir(&recordings_dir).unwrap();
+
+        let queued_id = Uuid::new_v4();
+        let queued_enc = recordings_dir.join(format!("{queued_id}.enc"));
+        std::fs::write(&queued_enc, b"FE1 queued unbound enc").unwrap();
+        backdate(&queued_enc);
+
+        let true_orphan_id = Uuid::new_v4();
+        let true_orphan_enc = recordings_dir.join(format!("{true_orphan_id}.enc"));
+        std::fs::write(&true_orphan_enc, b"FE1 genuine orphan enc").unwrap();
+        backdate(&true_orphan_enc);
+
+        #[cfg(unix)]
+        let (symlink_target, symlink_enc) = {
+            let target = tmp.path().join("external-target.enc");
+            std::fs::write(&target, b"FE1 do not touch").unwrap();
+            let link = recordings_dir.join(format!("{}.enc", Uuid::new_v4()));
+            std::os::unix::fs::symlink(&target, &link).unwrap();
+            (target, link)
+        };
+
+        let db = Database::open_in_memory().expect("db");
+
+        // 1. Corrupt queue -> fail closed (even true_orphan_enc must survive).
+        {
+            let conn = db.conn().expect("conn");
+            conn.execute(
+                "INSERT OR REPLACE INTO sync_state (key, value) VALUES ('pending_file_removals', '{corrupt')",
+                [],
+            )
+            .unwrap();
+        }
+        orphaned_enc_sweep(&db, &recordings_dir, tmp.path());
+        assert!(
+            true_orphan_enc.exists(),
+            "corrupt pending_file_removals must fail closed"
+        );
+        assert!(queued_enc.exists());
+
+        // 2. Valid legacy unbound intent for `queued_enc` -> `queued_enc` and
+        //    symlink survive while genuine rowless orphan is cleaned up.
+        {
+            let conn = db.conn().expect("conn");
+            seed_legacy_queue(&conn, &[queued_enc.to_str().unwrap()]);
+        }
+        orphaned_enc_sweep(&db, &recordings_dir, tmp.path());
+        assert!(
+            queued_enc.exists(),
+            "M3: queued {{uuid}}.enc must never be deleted by orphaned_enc_sweep"
+        );
+        assert!(
+            !true_orphan_enc.exists(),
+            "genuine rowless unqueued .enc orphan is still cleaned"
+        );
+        #[cfg(unix)]
+        {
+            assert!(
+                std::fs::symlink_metadata(&symlink_enc).is_ok(),
+                "M3: symlink .enc must be skipped"
+            );
+            assert!(symlink_target.exists(), "symlink target untouched");
         }
     }
 }

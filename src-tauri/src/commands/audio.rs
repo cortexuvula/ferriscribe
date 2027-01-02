@@ -1362,13 +1362,16 @@ pub(crate) fn verify_and_finalize_local(
             return false;
         }
     };
-    if let Err(e) = medical_security::file_crypto::decrypt_bytes(&ciphertext) {
-        tracing::error!(
-            error_kind = crate::phi_safe_log::file_crypto_error_kind(&e),
-            io_kind = crate::phi_safe_log::file_crypto_io_kind(&e),
-            "full AEAD verification failed; NOT finalizing and NOT clearing encryption_pending"
-        );
-        return false;
+    match medical_security::file_crypto::decrypt_bytes(&ciphertext) {
+        Ok(plaintext) => drop(zeroize::Zeroizing::new(plaintext)),
+        Err(e) => {
+            tracing::error!(
+                error_kind = crate::phi_safe_log::file_crypto_error_kind(&e),
+                io_kind = crate::phi_safe_log::file_crypto_io_kind(&e),
+                "full AEAD verification failed; NOT finalizing and NOT clearing encryption_pending"
+            );
+            return false;
+        }
     }
     let evidence = VerifiedAeadEvidence::from_fully_authenticated_ciphertext(&ciphertext);
     match AudioArtifactsRepo::finalize(
@@ -1655,12 +1658,12 @@ fn enqueue_discarded_wav_cleanup(
         medical_db::file_identity::ByteClass::AeadCiphertext => {
             // Discarded captures are plaintext by construction; never classify
             // as FinalizedAead without full AEAD authentication.
-            match pinned
-                .read_all()
-                .ok()
-                .and_then(|bytes| medical_security::file_crypto::decrypt_bytes(&bytes).ok())
-            {
-                Some(_) => medical_db::cleanup_intent::CryptoKind::FinalizedAead,
+            match pinned.read_all().ok().and_then(|bytes| {
+                medical_security::file_crypto::decrypt_bytes(&bytes)
+                    .ok()
+                    .map(zeroize::Zeroizing::new)
+            }) {
+                Some(_scrub) => medical_db::cleanup_intent::CryptoKind::FinalizedAead,
                 None => {
                     tracing::warn!(
                         recording_id = %rec_id,

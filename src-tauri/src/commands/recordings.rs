@@ -492,6 +492,56 @@ pub struct TrashPurgeResult {
     /// contract with frontend for `editLedger`/`editorFrontier` eviction and
     /// stale-list pruning on refresh failure). IDs only — no PHI.
     pub purged_ids: Vec<String>,
+    /// Authoritative count of mid-encryption trashed rows still in Trash
+    /// immediately after the purge transaction commits (M4).
+    pub remaining_protected: u32,
+    /// PHI-safe per-category counts of blocked cleanup intents (Improvement 3;
+    /// static category names -> counts only, never paths or filenames).
+    pub blocked_by_category: std::collections::BTreeMap<String, u32>,
+}
+
+/// RAII tracker for an active `purge_trash_now` operation (M2).
+///
+/// Atomically refuses admission when `restart::exit_committed()` is true
+/// (using a store-then-recheck fence so a concurrent quit/restart cannot slip
+/// between the check and counter increment), and decrements + notifies
+/// shutdown waiters unconditionally on every exit path (including panics or
+/// cancellation).
+pub(crate) struct ActivePurgeGuard {
+    counter: Arc<std::sync::atomic::AtomicUsize>,
+    notify: Arc<tokio::sync::Notify>,
+}
+
+impl ActivePurgeGuard {
+    pub(crate) fn try_acquire(state: &AppState) -> AppResult<Self> {
+        use std::sync::atomic::Ordering;
+        if crate::commands::restart::exit_committed() {
+            return Err(AppError::InvalidInput(
+                "Cannot purge recordings while FerriScribe is closing or restarting.".into(),
+            ));
+        }
+        state.active_purges.fetch_add(1, Ordering::SeqCst);
+        let guard = Self {
+            counter: Arc::clone(&state.active_purges),
+            notify: Arc::clone(&state.purge_done_notify),
+        };
+        if crate::commands::restart::exit_committed() {
+            drop(guard);
+            return Err(AppError::InvalidInput(
+                "Cannot purge recordings while FerriScribe is closing or restarting.".into(),
+            ));
+        }
+        Ok(guard)
+    }
+}
+
+impl Drop for ActivePurgeGuard {
+    fn drop(&mut self) {
+        use std::sync::atomic::Ordering;
+        if self.counter.fetch_sub(1, Ordering::SeqCst) == 1 {
+            self.notify.notify_waiters();
+        }
+    }
 }
 
 /// Validate + convert the wire candidates for [`purge_trash_now`]: a
@@ -579,10 +629,27 @@ pub async fn purge_trash_now(
     state: tauri::State<'_, AppState>,
     candidates: Vec<TrashPurgeCandidateDto>,
 ) -> AppResult<TrashPurgeResult> {
+    purge_trash_now_inner(&state, candidates).await
+}
+
+pub(crate) async fn purge_trash_now_inner(
+    state: &AppState,
+    candidates: Vec<TrashPurgeCandidateDto>,
+) -> AppResult<TrashPurgeResult> {
+    // M2: refuse while shutdown/restart is committed and hold an RAII active
+    // purge counter across the DB commit, shred/unlink, and post-commit RAM
+    // eviction so `_exit(0)` never terminates mid-purge and `flush_pending_edit`
+    // cannot race a committing purge.
+    let _active_purge = ActivePurgeGuard::try_acquire(state)?;
+
     let snapshot = parse_trash_purge_candidates(candidates)?;
     let db = state.db.clone();
     let data_dir = state.data_dir.clone();
+    let sweep_lock = Arc::clone(&state.file_sweep_lock);
     let outcome = tokio::task::spawn_blocking(move || {
+        // M2: serialize against boot/retention file sweeps on blocking workers
+        // so manual Purge Now does not contend on `ArtifactAccess::Mutation`.
+        let _sweep_guard = sweep_lock.lock().unwrap_or_else(|e| e.into_inner());
         crate::sweeps::purge_trash_snapshot(&db, &data_dir, &snapshot)
     })
     .await
@@ -593,11 +660,18 @@ pub async fn purge_trash_now(
     // toast stays sanitized (sanitizedErr).
     .inspect_err(log_purge_failure_diagnostic)?;
 
-    // #6-MED-8 & #28.1: evict in-memory retry drafts, async registry edit
-    // operations, and legacy pending_edit for confirmed purged recordings
-    // immediately after commit so purged PHI is zeroized and exit barriers
-    // cannot permanently deadlock.
+    let purged_ids: Vec<String> = outcome.purged.iter().map(|id| id.to_string()).collect();
+
+    // #6-MED-8, #28.1, & L6d: evict in-memory retry drafts, async registry edit
+    // operations, and legacy pending_edit, and cancel any lingering pipeline or
+    // generation tokens for confirmed purged recordings immediately after commit
+    // so purged PHI is zeroized and exit barriers cannot permanently deadlock.
     if !outcome.purged.is_empty() {
+        cancel_active_work_for_recordings(
+            &state.pipeline_cancels,
+            &state.generation_locks,
+            &purged_ids,
+        );
         state
             .edit_coordinator
             .evict_purged_recordings(&outcome.purged);
@@ -609,7 +683,7 @@ pub async fn purge_trash_now(
 
         // #6-HIGH-4: best-effort push of purged refs to paired server so
         // offline-deleted-then-purged recordings still propagate.
-        let parts = crate::commands::content_sync::content_sync_target(&state).await;
+        let parts = crate::commands::content_sync::content_sync_target(state).await;
         crate::commands::content_sync::spawn_purged_push(
             parts,
             state.db.clone(),
@@ -617,10 +691,10 @@ pub async fn purge_trash_now(
         );
     }
 
-    let purged_ids: Vec<String> = outcome.purged.iter().map(|id| id.to_string()).collect();
     tracing::info!(
         purged = purged_ids.len(),
         protected = outcome.protected.len(),
+        remaining_protected = outcome.remaining_protected,
         changed = outcome.changed.len(),
         cleanup_pending = outcome.cleanup_pending,
         cleanup_blocked = outcome.cleanup_blocked,
@@ -636,6 +710,8 @@ pub async fn purge_trash_now(
         cleanup_pending: outcome.cleanup_pending,
         cleanup_blocked: outcome.cleanup_blocked,
         purged_ids,
+        remaining_protected: outcome.remaining_protected,
+        blocked_by_category: outcome.blocked_by_category,
     })
 }
 
@@ -1624,18 +1700,27 @@ mod tests {
     #[test]
     fn trash_purge_result_serializes_purged_ids_camel_case() {
         let id = Uuid::new_v4().to_string();
+        let mut blocked_by_category = std::collections::BTreeMap::new();
+        blocked_by_category.insert("unbound_present".to_string(), 1);
         let res = TrashPurgeResult {
             purged: 1,
             protected: 0,
+            remaining_protected: 2,
             changed: 0,
             cleanup_pending: false,
             cleanup_blocked: true,
+            blocked_by_category,
             purged_ids: vec![id.clone()],
         };
         let v = serde_json::to_value(&res).expect("serialize");
         assert_eq!(v["purged"], 1);
+        assert_eq!(v["remainingProtected"], 2);
         assert_eq!(v["cleanupPending"], false);
         assert_eq!(v["cleanupBlocked"], true);
+        assert_eq!(
+            v["blockedByCategory"],
+            serde_json::json!({ "unbound_present": 1 })
+        );
         assert_eq!(v["purgedIds"], serde_json::json!([id]));
     }
 
@@ -1769,5 +1854,151 @@ mod tests {
         assert!(g1.is_cancelled());
         assert!(!p2.is_cancelled());
         assert!(!g2.is_cancelled());
+    }
+
+    /// M2 + M4 + Improvement 3 + L6d:
+    /// - `purge_trash_now_inner` refuses cleanly when `exit_committed()` is true;
+    /// - `ActivePurgeGuard` tracks active purges, blocks quit/restart preflight,
+    ///   and wakes `wait_for_active_purges_bounded` when dropped;
+    /// - `purge_trash_now_inner` cancels active pipeline/generation tokens for
+    ///   purged recordings and serializes `remainingProtected` /
+    ///   `blockedByCategory` in camelCase.
+    #[test]
+    fn m2_purge_trash_now_shutdown_gate_active_guard_and_wire_contract() {
+        let _serial = medical_security::keychain::serial_test_lock();
+        struct ClearQuittingGuard;
+        impl Drop for ClearQuittingGuard {
+            fn drop(&mut self) {
+                crate::commands::restart::clear_quitting();
+            }
+        }
+        let _clear = ClearQuittingGuard;
+        crate::commands::restart::clear_quitting();
+
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .expect("tokio runtime");
+
+        rt.block_on(async {
+            let tmp = tempfile::tempdir().expect("tempdir");
+            let (mut state, _) =
+                crate::commands::generation::test_helpers::build_test_state_with_recording(
+                    Default::default(),
+                    "test",
+                )
+                .await;
+            state.data_dir = tmp.path().to_path_buf();
+
+            let audio = tmp.path().join("purge-m2.wav");
+            std::fs::write(&audio, b"RIFF m2 test audio").unwrap();
+            let rec = Recording::new("purge-m2.wav", audio.clone());
+            let rec_id = rec.id;
+            let deleted_at = {
+                let conn = state.db.conn().expect("conn");
+                RecordingsRepo::insert(&conn, &rec).expect("insert");
+                RecordingsRepo::soft_delete(&conn, &rec_id).expect("soft delete");
+                let (cands, _) = RecordingsRepo::list_soft_deleted_snapshot(&conn).expect("snap");
+                cands
+                    .into_iter()
+                    .find(|c| c.id == rec_id)
+                    .expect("candidate")
+                    .deleted_at
+            };
+
+            // 1. When exit_committed() is true, purge_trash_now_inner refuses
+            //    BEFORE touching DB or files.
+            crate::commands::restart::mark_quitting();
+            let err = purge_trash_now_inner(
+                &state,
+                vec![TrashPurgeCandidateDto {
+                    id: rec_id.to_string(),
+                    deleted_at: deleted_at.clone(),
+                }],
+            )
+            .await
+            .err()
+            .expect("purge_trash_now must refuse while exiting");
+            assert!(
+                matches!(err, AppError::InvalidInput(_)),
+                "expected InvalidInput refusal, got {err:?}"
+            );
+            assert!(audio.exists(), "audio untouched when refused");
+            assert_eq!(
+                state
+                    .active_purges
+                    .load(std::sync::atomic::Ordering::SeqCst),
+                0
+            );
+            crate::commands::restart::clear_quitting();
+
+            // 2. While ActivePurgeGuard is held, quit and restart preflight
+            //    both refuse, and dropping the guard wakes bounded waiters.
+            let guard = ActivePurgeGuard::try_acquire(&state).expect("acquire guard");
+            assert_eq!(
+                state
+                    .active_purges
+                    .load(std::sync::atomic::Ordering::SeqCst),
+                1
+            );
+            assert_eq!(
+                crate::commands::quit::preflight_for_quit(&state).await,
+                Err(crate::commands::quit::QuitRefusal::PurgeInFlight)
+            );
+            let restart_err = crate::commands::restart::ensure_safe_to_restart(&state)
+                .await
+                .expect_err("restart must refuse while purge active");
+            assert!(
+                restart_err
+                    .to_string()
+                    .contains(crate::commands::restart::refusal::PURGE_IN_FLIGHT),
+                "unexpected restart error: {restart_err}"
+            );
+            assert!(
+                !crate::state::wait_for_active_purges_bounded(
+                    &state,
+                    std::time::Duration::from_millis(20),
+                )
+                .await
+            );
+            drop(guard);
+            assert!(
+                crate::state::wait_for_active_purges_bounded(
+                    &state,
+                    std::time::Duration::from_millis(50),
+                )
+                .await
+            );
+
+            // 3. Normal purge succeeds, cancels lingering pipeline token (L6d),
+            //    and serializes `remainingProtected` + `blockedByCategory` in camelCase.
+            let token = tokio_util::sync::CancellationToken::new();
+            state
+                .pipeline_cancels
+                .lock()
+                .unwrap()
+                .insert(rec_id.to_string(), token.clone());
+            let result = purge_trash_now_inner(
+                &state,
+                vec![TrashPurgeCandidateDto {
+                    id: rec_id.to_string(),
+                    deleted_at,
+                }],
+            )
+            .await
+            .expect("purge succeeds");
+            assert_eq!(result.purged, 1);
+            assert_eq!(result.remaining_protected, 0);
+            assert!(result.blocked_by_category.is_empty());
+            assert!(
+                token.is_cancelled(),
+                "L6d: lingering pipeline token cancelled"
+            );
+            assert!(!audio.exists(), "audio removed");
+
+            let wire = serde_json::to_value(&result).expect("serialize");
+            assert_eq!(wire["remainingProtected"], 0);
+            assert_eq!(wire["blockedByCategory"], serde_json::json!({}));
+        });
     }
 }

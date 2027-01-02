@@ -322,6 +322,8 @@ pub(crate) enum QuitRefusal {
     RecordingActive,
     /// A file export is writing to a user-chosen path.
     ExportInFlight,
+    /// A permanent Trash purge is still finishing (M2).
+    PurgeInFlight,
     /// The pending editor edit could not be flushed.
     SaveFailed,
     /// Generated retry drafts could not be persisted before quit.
@@ -333,6 +335,7 @@ impl QuitRefusal {
         match self {
             QuitRefusal::RecordingActive => "Recording in progress".into(),
             QuitRefusal::ExportInFlight => "Export in progress".into(),
+            QuitRefusal::PurgeInFlight => "Trash purge in progress".into(),
             QuitRefusal::SaveFailed => "Could not save your last edit".into(),
             QuitRefusal::RetryDraftsUnpersisted { .. } => "Generated draft(s) not saved".into(),
         }
@@ -345,6 +348,9 @@ impl QuitRefusal {
             }
             QuitRefusal::ExportInFlight => {
                 "A file export is still writing. Try quitting again in a moment.".into()
+            }
+            QuitRefusal::PurgeInFlight => {
+                "A permanent Trash purge is still finishing. Try quitting again in a moment.".into()
             }
             QuitRefusal::SaveFailed => {
                 "Your latest edit could not be saved and is still open in the editor. \
@@ -758,6 +764,11 @@ fn map_exit_refusal(err: &medical_core::error::AppError) -> QuitRefusal {
         if msg.starts_with(super::edit_barrier::EXPORT_IN_FLIGHT_REFUSAL) {
             return QuitRefusal::ExportInFlight;
         }
+        if msg.starts_with(super::edit_barrier::PURGE_IN_FLIGHT_REFUSAL)
+            || msg.starts_with(restart::refusal::PURGE_IN_FLIGHT)
+        {
+            return QuitRefusal::PurgeInFlight;
+        }
         if let Some(rest) = msg.strip_prefix(restart::refusal::RETRY_DRAFTS_UNPERSISTED) {
             let count = rest
                 .trim_start()
@@ -785,6 +796,10 @@ async fn prepare_quit_frontier(
     app: &tauri::AppHandle,
     state: &AppState,
 ) -> Result<super::edit_barrier::ClosingLease, QuitRefusal> {
+    // M2: give any in-flight `purge_trash_now` a brief bounded window to finish
+    // shredding/evicting before checking preflight so quick purges exit
+    // smoothly while long purges refuse cleanly.
+    crate::state::wait_for_active_purges_bounded(state, Duration::from_secs(2)).await;
     preflight_for_quit(state).await?;
     super::edit_barrier::prepare_exit(app, state)
         .await
@@ -797,6 +812,9 @@ pub(crate) async fn preflight_for_quit(state: &AppState) -> Result<(), QuitRefus
     }
     if file_export_in_flight() > 0 {
         return Err(QuitRefusal::ExportInFlight);
+    }
+    if state.active_purges.load(Ordering::SeqCst) > 0 {
+        return Err(QuitRefusal::PurgeInFlight);
     }
     Ok(())
 }
@@ -821,6 +839,11 @@ pub(crate) async fn settle_recoverable_with_report(
     let exports = file_export_in_flight();
     if exports > 0 {
         return Err(QuitRefusal::ExportInFlight);
+    }
+
+    // Step 3a'' — REFUSE over an in-flight permanent Trash purge (M2).
+    if state.active_purges.load(Ordering::SeqCst) > 0 {
+        return Err(QuitRefusal::PurgeInFlight);
     }
 
     // Step 3b — CANCEL pipelines, standalone generations, chat streams,
@@ -1288,6 +1311,8 @@ mod tests {
             keys: std::sync::Arc::new(keys),
             data_dir: std::path::PathBuf::from("/tmp/quit-test-data"),
             file_sweep_lock: Default::default(),
+            active_purges: Default::default(),
+            purge_done_notify: Default::default(),
             recording_active: std::sync::Arc::new(tokio::sync::Mutex::new(false)),
             pending_edit: std::sync::Arc::new(tokio::sync::Mutex::new(None)),
             ai_providers: std::sync::Arc::new(tokio::sync::Mutex::new(

@@ -435,7 +435,8 @@ pub(super) async fn content_audio_put_handler<R: tauri::Runtime>(
                     )
                 })?;
                 match file_crypto::decrypt_bytes(&written) {
-                    Ok(_) => {
+                    Ok(plaintext) => {
+                        let _scrub = zeroize::Zeroizing::new(plaintext);
                         let evidence =
                             VerifiedAeadEvidence::from_fully_authenticated_ciphertext(&written);
                         AudioArtifactsRepo::finalize(
@@ -503,7 +504,12 @@ pub(super) async fn content_audio_put_handler<R: tauri::Runtime>(
         if status == StatusCode::CONFLICT {
             info!(id_len, "content_audio: put rejected, file exists (409)");
         } else if let Some(e) = err {
-            warn!(id_len, error = %e, "content_audio: put failed");
+            warn!(
+                id_len,
+                error_kind = crate::phi_safe_log::app_error_kind(&e),
+                sqlite_extended_code = crate::phi_safe_log::app_error_sqlite_code(&e).unwrap_or(0),
+                "content_audio: put failed"
+            );
         }
         return Err(status);
     }
